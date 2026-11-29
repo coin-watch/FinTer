@@ -1636,7 +1636,7 @@ impl PaneGridRenderer {
                                                                     .font_weight(gpui::FontWeight::BOLD)
                                                             })
                                                             .dropdown_caret(true)
-                                                            .dropdown_menu_with_anchor(Corner::BottomLeft, move |mut menu, _window, _cx| {
+                                                            .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _window, _cx| {
                                                                 for tf in all_timeframes {
                                                                     let pane_id = pane_id.clone();
                                                                     let selected = current_tf == tf;
@@ -1775,7 +1775,7 @@ impl PaneGridRenderer {
                                                         })
                                                         .dropdown_caret(true)
                                                         .dropdown_menu_with_anchor(
-                                                            Corner::BottomLeft,
+                                                            Corner::TopRight,
                                                             move |mut menu, _window, _cx| {
                                                                 for timeframe in &extra_timeframes {
                                                                     let pane_id = pane_id.clone();

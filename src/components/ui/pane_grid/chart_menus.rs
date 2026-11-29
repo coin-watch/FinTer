@@ -3,6 +3,12 @@
 //! Four separate controls sit next to the timeframe controls:
 //! `[Type] [Indicators] [Drawings] [View]`. Keeping them separate at every pane
 //! width is intentional: there is no single chart-feature overflow menu.
+//!
+//! Every dropdown here is anchored to `Corner::TopRight`: its right edge lines
+//! up with the trigger's right edge and the body opens downward and to the
+//! left, so it stays inside the pane instead of spilling over the header and
+//! the pane actions. The `Bottom*` anchors would flip the menu above the
+//! trigger, over the title bar and out of the module.
 
 use gpui::{
     AnyElement, App, Corner, ElementId, Entity, FontWeight, IntoElement, ParentElement,
@@ -110,7 +116,7 @@ pub(super) fn render_chart_controls(
         .text_color(title_fg)
         .tooltip(format!("Chart type: {}", candle_type_label(&chart_type)))
         .dropdown_caret(true)
-        .dropdown_menu_with_anchor(Corner::BottomLeft, move |mut menu, _window, _cx| {
+        .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _window, _cx| {
             for (group, entries) in CANDLE_TYPE_GROUPS {
                 menu = menu.label(group);
                 for (value, label) in entries {
@@ -214,7 +220,7 @@ pub(super) fn render_chart_controls(
         .text_color(title_fg)
         .tooltip(active_tool.map(|tool| tool.label()).unwrap_or("Drawings"))
         .dropdown_caret(true)
-        .dropdown_menu_with_anchor(Corner::BottomLeft, move |mut menu, _window, _cx| {
+        .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _window, _cx| {
             let chart = chart.clone();
             let binding = binding.clone();
 
@@ -349,7 +355,7 @@ pub(super) fn render_chart_controls(
         .text_color(title_fg)
         .tooltip("Chart view")
         .dropdown_caret(true)
-        .dropdown_menu_with_anchor(Corner::BottomLeft, move |mut menu, _window, _cx| {
+        .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _window, _cx| {
             let chart = chart.clone();
             let grid = grid.clone();
             menu = menu.item(

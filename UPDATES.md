@@ -50,6 +50,8 @@ The indicator window manages active studies, parameter editing with inline valid
 
 The four title-bar triggers keep their full names in the tooltip and menu but use short labels on the bar (for example `Solid`, `Heikin`), and indicator category tags are neutral chips: colour stays reserved for market direction, armed tools and alerts.
 
+Every chart-pane dropdown — Type, Drawings, View, the compact timeframe selector, and the extra-timeframe menu — opens directly below the button that triggered it, right-aligned to that button and drawing leftwards. The menu overlays the chart body inside the pane instead of flipping up over the title bar, out of the module, or spilling over the pane actions on the right.
+
 Existing chart layout files still load unchanged. `library_geometry` remains in the layout model for compatibility but is no longer written or used by the chart panel.
 
 ## Blank-time axis labels and crosshair
