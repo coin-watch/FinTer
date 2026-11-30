@@ -321,6 +321,7 @@ impl Render for ApiManagementView {
         v_flex()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .gap(px(16.))
             .child(
                 // Security Banner & Protocol Info
@@ -521,7 +522,7 @@ impl Render for ApiManagementView {
                                 .flex_shrink_0()
                                 .primary()
                                 .icon(Icon::new(IconName::Plus))
-                                .tooltip("Add exchange key")
+                                .label("Add key")
                                 .on_click(cx.listener(|this, _event, window, cx| {
                                     this.start_add(window, cx);
                                 }))
@@ -892,44 +893,53 @@ impl Render for ApiManagementView {
                     v_flex()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_center()
                         .py(px(48.))
                         .px(px(24.))
-                        .gap(px(14.))
                         .border_1()
                         .border_color(border_color)
                         .rounded(px(6.))
                         .bg(card_bg)
+                        // Fixed-width column: text measured at the same width it
+                        // wraps at, so the button sits below the copy instead of
+                        // overlapping its last line.
                         .child(
-                            Icon::new(IconName::SquareTerminal)
-                                .size(px(32.))
-                                .text_color(text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(text_primary)
-                                .child("No Exchange Keys Configured"),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .max_w(px(460.))
-                                .text_center()
-                                .text_xs()
-                                .text_color(text_muted)
-                                .child("Connect Binance, Bybit, OKX, or other supported exchanges to enable authenticated order execution, balance tracking, and private WebSocket streams. All credentials are encrypted at rest with AES-256-GCM."),
-                        )
-                        .child(
-                            Button::new("add-first-key-btn")
-                                .primary()
-                                .icon(Icon::new(IconName::Plus))
-                                .tooltip("Add your first exchange key")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_add(window, cx);
-                                })),
+                            v_flex()
+                                .w(px(420.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(14.))
+                                .child(
+                                    Icon::new(IconName::SquareTerminal)
+                                        .size(px(32.))
+                                        .text_color(text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(text_primary)
+                                        .child("No Exchange Keys Configured"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(text_muted)
+                                        .child("Connect Binance, Bybit, OKX, or other supported exchanges to enable authenticated order execution, balance tracking, and private WebSocket streams. All credentials are encrypted at rest with AES-256-GCM."),
+                                )
+                                .child(
+                                    Button::new("add-first-key-btn")
+                                        .primary()
+                                        .icon(Icon::new(IconName::Plus))
+                                        .label("Add key")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_add(window, cx);
+                                        })),
+                                ),
                         )
                 } else {
                     // Key Cards Grid

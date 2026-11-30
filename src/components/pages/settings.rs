@@ -863,50 +863,59 @@ fn connected_ai_providers(
         v_flex()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .items_center()
             .justify_center()
             .py(px(28.))
             .px(px(20.))
-            .gap(px(10.))
             .border_1()
             .border_color(border_color)
             .rounded(px(6.))
             .bg(card_bg)
+            // A fixed-width column keeps text measurement and wrapping in
+            // agreement; `w_full().max_w(..)` measured wider than it painted,
+            // so the button was laid out on top of the last text line.
             .child(
-                Icon::new(IconName::Bot)
-                    .size(px(28.))
-                    .text_color(text_muted),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(text_primary)
-                    .child("No AI Provider Connected"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(440.))
-                    .text_center()
-                    .text_xs()
-                    .text_color(text_muted)
-                    .child("Connect an OpenAI-compatible endpoint to let the Agent answer questions and control your workspace."),
-            )
-            .child(
-                Button::new("add-ai-provider")
-                    .primary()
-                    .icon(Icon::new(IconName::Plus))
-                    .tooltip("Add AI provider")
-                    .on_click(move |_, _, cx| {
-                        reload_agent_draft(&add_settings, cx);
-                        add_state.update(cx, |state, _| {
-                            state.editing = true;
-                            state.delete_confirm = false;
-                            state.feedback = None;
-                        });
-                        cx.refresh_windows();
-                    }),
+                v_flex()
+                    .w(px(420.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .size(px(28.))
+                            .text_color(text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(text_primary)
+                            .child("No AI Provider Connected"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_xs()
+                            .text_color(text_muted)
+                            .child("Connect an OpenAI-compatible endpoint to let the Agent answer questions and control your workspace."),
+                    )
+                    .child(
+                        Button::new("add-ai-provider")
+                            .primary()
+                            .icon(Icon::new(IconName::Plus))
+                            .label("Add provider")
+                            .on_click(move |_, _, cx| {
+                                reload_agent_draft(&add_settings, cx);
+                                add_state.update(cx, |state, _| {
+                                    state.editing = true;
+                                    state.delete_confirm = false;
+                                    state.feedback = None;
+                                });
+                                cx.refresh_windows();
+                            }),
+                    ),
             )
             .into_any_element()
     } else {

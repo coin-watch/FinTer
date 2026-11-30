@@ -28,6 +28,13 @@ old placeholder **Feeds** sidebar is gone; the Alerts panel keeps its alarm icon
 and is now labelled **Alerts**. Opening either sidebar does not mark or clear
 anything.
 
+Installing an update now shows a persistent **Installing vX…** toast, which is
+replaced by the restart-required or failure toast when the install finishes
+(the same applies to auto-install after a download). The Add actions on the AI
+Agent and APIs Management settings pages are labelled buttons instead of
+icon-only controls with hover-only tooltips, and their empty-state copy uses a
+fixed-width column so the button no longer overlaps the last wrapped text line.
+
 ## Chart live-candle reconciliation
 
 The candle feed no longer lets a late or partial gateway snapshot replace a bar that is already complete. OHLCV volume is cumulative within a bar, so an update with lower volume, or a flat zero-volume seed for a bar that already has a real range, is ignored; live volume now only grows. This fixes the case where a freshly loaded chart briefly showed correct history and then had its last bars flattened (or snapped back to a stale partial close), leaving a visible break between candles. The "latest" REST snapshot cache also dropped from five minutes to two seconds so it only coalesces panes that open together instead of replaying an in-progress bar long after it closed.

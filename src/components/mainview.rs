@@ -4495,10 +4495,28 @@ impl MainView {
                 UpdateBannerEvent::InstallRequested(path) => {
                     let path = std::path::PathBuf::from(path);
                     let mgr = this.update_manager.clone();
-                    let version = match mgr.state() {
-                        UpdateState::ReadyToInstall { ref version, .. } => version.clone(),
-                        _ => crate::data::version::APP_VERSION.to_string(),
+                    let (version, ready_signature) = match mgr.state() {
+                        UpdateState::ReadyToInstall {
+                            ref version,
+                            ref path,
+                        } => (version.clone(), Some(format!("ready:{version}:{path}"))),
+                        _ => (crate::data::version::APP_VERSION.to_string(), None),
                     };
+                    // Replace the ReadyToInstall banner with an explicit
+                    // installing state; the state-driven toast takes over again
+                    // once the manager reaches RestartRequired or Failed. Mark
+                    // the ready state as shown only when the installing toast
+                    // actually replaced it, so a render during the install does
+                    // not push the ReadyToInstall toast back over this one.
+                    let pushed = toast::singleton(Category::System, NotificationType::Info)
+                        .autohide(false)
+                        .singleton::<UpdateToast>()
+                        .title("Installing update")
+                        .message(format!("Installing v{version}…"))
+                        .push_ctx(cx);
+                    if pushed && let Some(signature) = ready_signature {
+                        this.update_toast_signature = Some(signature);
+                    }
                     cx.spawn(async move |this, cx| {
                         let result = crate::data::client::tokio_runtime()
                             .spawn_blocking(move || UpdateManager::install_update(&path))
@@ -4844,7 +4862,24 @@ impl MainView {
 
             if downloaded && auto_install {
                 if let UpdateState::ReadyToInstall { version, path } = mgr.state() {
+                    let signature = format!("ready:{version}:{path}");
+                    let install_message = format!("Installing v{version}…");
                     let path = std::path::PathBuf::from(path);
+                    // Surface the install step; the state-driven toast replaces
+                    // this once the manager reaches RestartRequired or Failed.
+                    // Mark the ready signature as shown so a render during the
+                    // install cannot put the ReadyToInstall toast back on top.
+                    let _ = this.update(cx, move |this, cx| {
+                        let pushed = toast::singleton(Category::System, NotificationType::Info)
+                            .autohide(false)
+                            .singleton::<UpdateToast>()
+                            .title("Installing update")
+                            .message(install_message)
+                            .push_ctx(cx);
+                        if pushed {
+                            this.update_toast_signature = Some(signature);
+                        }
+                    });
                     let result = crate::data::client::tokio_runtime()
                         .spawn_blocking(move || UpdateManager::install_update(&path))
                         .await;
