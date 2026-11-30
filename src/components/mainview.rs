@@ -4502,29 +4502,51 @@ impl MainView {
                         } => (version.clone(), Some(format!("ready:{version}:{path}"))),
                         _ => (crate::data::version::APP_VERSION.to_string(), None),
                     };
-                    // Replace the ReadyToInstall banner with an explicit
-                    // installing state; the state-driven toast takes over again
-                    // once the manager reaches RestartRequired or Failed. Mark
-                    // the ready state as shown only when the installing toast
-                    // actually replaced it, so a render during the install does
-                    // not push the ReadyToInstall toast back over this one.
-                    let pushed = toast::singleton(Category::System, NotificationType::Info)
-                        .autohide(false)
-                        .singleton::<UpdateToast>()
-                        .title("Installing update")
-                        .message(format!("Installing v{version}…"))
-                        .push_ctx(cx);
-                    if pushed && let Some(signature) = ready_signature {
+                    // Switch the existing update toast to its installing view.
+                    // The manager keeps the state at ReadyToInstall and reports
+                    // staged install progress, so the same content entity just
+                    // repaints instead of stacking another toast.
+                    mgr.begin_install();
+                    if let Some(signature) = ready_signature {
                         this.update_toast_signature = Some(signature);
                     }
+                    cx.notify();
+
+                    let poll_mgr = mgr.clone();
                     cx.spawn(async move |this, cx| {
+                        while poll_mgr.install_progress().is_some() {
+                            let _ = this.update(cx, |this, cx| {
+                                this.notify_update_toast(cx);
+                                cx.notify();
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(100))
+                                .await;
+                        }
+                        let _ = this.update(cx, |this, cx| {
+                            this.notify_update_toast(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+
+                    let install_mgr = mgr.clone();
+                    cx.spawn(async move |this, cx| {
+                        let progress_mgr = install_mgr.clone();
                         let result = crate::data::client::tokio_runtime()
-                            .spawn_blocking(move || UpdateManager::install_update(&path))
+                            .spawn_blocking(move || {
+                                UpdateManager::install_update(&path, move |progress| {
+                                    progress_mgr.set_install_progress(progress);
+                                })
+                            })
                             .await;
+                        install_mgr.finish_install();
                         match result {
-                            Ok(Ok(())) => mgr.mark_installed(&version),
-                            Ok(Err(error)) => mgr.fail(error.to_string()),
-                            Err(error) => mgr.fail(format!("Update install task failed: {error}")),
+                            Ok(Ok(())) => install_mgr.mark_installed(&version),
+                            Ok(Err(error)) => install_mgr.fail(error.to_string()),
+                            Err(error) => {
+                                install_mgr.fail(format!("Update install task failed: {error}"))
+                            }
                         }
                         let _ = this.update(cx, |_this, cx| cx.notify());
                     })
@@ -4863,26 +4885,38 @@ impl MainView {
             if downloaded && auto_install {
                 if let UpdateState::ReadyToInstall { version, path } = mgr.state() {
                     let signature = format!("ready:{version}:{path}");
-                    let install_message = format!("Installing v{version}…");
                     let path = std::path::PathBuf::from(path);
-                    // Surface the install step; the state-driven toast replaces
-                    // this once the manager reaches RestartRequired or Failed.
-                    // Mark the ready signature as shown so a render during the
-                    // install cannot put the ReadyToInstall toast back on top.
+                    mgr.begin_install();
+                    let poll_mgr = mgr.clone();
                     let _ = this.update(cx, move |this, cx| {
-                        let pushed = toast::singleton(Category::System, NotificationType::Info)
-                            .autohide(false)
-                            .singleton::<UpdateToast>()
-                            .title("Installing update")
-                            .message(install_message)
-                            .push_ctx(cx);
-                        if pushed {
-                            this.update_toast_signature = Some(signature);
-                        }
+                        this.update_toast_signature = Some(signature);
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            while poll_mgr.install_progress().is_some() {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.notify_update_toast(cx);
+                                    cx.notify();
+                                });
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(100))
+                                    .await;
+                            }
+                            let _ = this.update(cx, |this, cx| {
+                                this.notify_update_toast(cx);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     });
+                    let progress_mgr = mgr.clone();
                     let result = crate::data::client::tokio_runtime()
-                        .spawn_blocking(move || UpdateManager::install_update(&path))
+                        .spawn_blocking(move || {
+                            UpdateManager::install_update(&path, move |progress| {
+                                progress_mgr.set_install_progress(progress);
+                            })
+                        })
                         .await;
+                    mgr.finish_install();
                     match result {
                         Ok(Ok(())) => mgr.mark_installed(&version),
                         Ok(Err(error)) => mgr.fail(error.to_string()),

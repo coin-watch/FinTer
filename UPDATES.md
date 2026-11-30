@@ -28,7 +28,8 @@ old placeholder **Feeds** sidebar is gone; the Alerts panel keeps its alarm icon
 and is now labelled **Alerts**. Opening either sidebar does not mark or clear
 anything.
 
-Installing an update now shows a persistent **Installing vX…** toast, which is
+Installing an update now shows a persistent **Installing vX…** toast with
+staged progress (verify → backup → replace, shown as a percentage), which is
 replaced by the restart-required or failure toast when the install finishes
 (the same applies to auto-install after a download). The Add actions on the AI
 Agent and APIs Management settings pages are labelled buttons instead of

@@ -22,6 +22,8 @@ static INSTALLED_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
 pub struct UpdateManager {
     state: Arc<Mutex<UpdateState>>,
     download_progress: Arc<Mutex<DownloadProgress>>,
+    /// Staged install progress (0.0 - 1.0); `Some` while `install_update` runs.
+    install_progress: Arc<Mutex<Option<f64>>>,
     /// Bumped whenever the release channel changes. In-flight checks and
     /// downloads compare against it so results from the old channel cannot
     /// overwrite the new channel's state.
@@ -39,6 +41,7 @@ impl UpdateManager {
         Self {
             state: Arc::new(Mutex::new(UpdateState::Idle)),
             download_progress: Arc::new(Mutex::new(DownloadProgress::default())),
+            install_progress: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -47,7 +50,10 @@ impl UpdateManager {
     pub fn state(&self) -> UpdateState {
         let state = self.state.lock().unwrap().clone();
         if let UpdateState::Downloading { version, .. } = state {
-            UpdateState::Downloading { version, progress: self.download_progress.lock().unwrap().fraction }
+            UpdateState::Downloading {
+                version,
+                progress: self.download_progress.lock().unwrap().fraction,
+            }
         } else {
             state
         }
@@ -56,6 +62,27 @@ impl UpdateManager {
     /// Get download progress (for progress bar rendering).
     pub fn download_progress(&self) -> DownloadProgress {
         self.download_progress.lock().unwrap().clone()
+    }
+
+    /// Current staged install progress, if an install is running.
+    pub fn install_progress(&self) -> Option<f64> {
+        *self.install_progress.lock().unwrap()
+    }
+
+    /// Mark the start of an install so the update toast can switch to a
+    /// progress view before the blocking replace begins.
+    pub fn begin_install(&self) {
+        *self.install_progress.lock().unwrap() = Some(0.0);
+    }
+
+    /// Report staged install progress (0.0 - 1.0).
+    pub fn set_install_progress(&self, progress: f64) {
+        *self.install_progress.lock().unwrap() = Some(progress.clamp(0.0, 1.0));
+    }
+
+    /// Clear install progress once the replace succeeds or fails.
+    pub fn finish_install(&self) {
+        *self.install_progress.lock().unwrap() = None;
     }
 
     /// Switch the release channel used for future update checks.
@@ -105,8 +132,8 @@ impl UpdateManager {
             return None;
         }
 
-        let allow_any_version = crate::data::version::selected_channel()
-            != crate::data::version::default_channel();
+        let allow_any_version =
+            crate::data::version::selected_channel() != crate::data::version::default_channel();
         self.run_check(allow_any_version)
     }
 
@@ -114,8 +141,8 @@ impl UpdateManager {
     ///
     /// Blocking — call from a background thread.
     pub fn force_check(&self) -> Option<VersionInfo> {
-        let allow_any_version = crate::data::version::selected_channel()
-            != crate::data::version::default_channel();
+        let allow_any_version =
+            crate::data::version::selected_channel() != crate::data::version::default_channel();
         self.run_check(allow_any_version)
     }
 
@@ -256,13 +283,26 @@ impl UpdateManager {
     }
 
     /// Replace running executable with the updated binary.
-    pub fn install_update(update_path: &Path) -> Result<(), CoinWatchError> {
+    ///
+    /// The install itself is a sequence of blocking filesystem steps, so the
+    /// callback reports staged progress (verify → backup → replace → finish)
+    /// rather than byte-level progress.
+    pub fn install_update(
+        update_path: &Path,
+        progress: impl Fn(f64),
+    ) -> Result<(), CoinWatchError> {
+        progress(0.03);
         let current_exe = std::env::current_exe()
             .map_err(|e| CoinWatchError::Io(format!("Cannot find current executable: {e}")))?;
+        progress(0.08);
+
         let expected = update_downloader::checksum_path(update_path);
-        let checksum = std::fs::read_to_string(&expected)
-            .map_err(|e| CoinWatchError::UpdateDownload(format!("Missing verified checksum: {e}")))?;
+        let checksum = std::fs::read_to_string(&expected).map_err(|e| {
+            CoinWatchError::UpdateDownload(format!("Missing verified checksum: {e}"))
+        })?;
+        progress(0.18);
         update_downloader::verify_checksum(update_path, checksum.trim())?;
+        progress(0.32);
 
         #[cfg(unix)]
         {
@@ -273,18 +313,24 @@ impl UpdateManager {
                 let _ = std::fs::set_permissions(update_path, perms);
             }
         }
+        progress(0.38);
 
         let backup = Self::backup_current_binary()?;
+        progress(0.55);
         if let Err(error) = self_replace::self_replace(update_path) {
             let _ = std::fs::copy(&backup, &current_exe);
-            return Err(CoinWatchError::Io(format!("Executable replacement failed; backup restored: {error}")));
+            return Err(CoinWatchError::Io(format!(
+                "Executable replacement failed; backup restored: {error}"
+            )));
         }
+        progress(0.88);
 
         // Record the path *before* the process image becomes stale. This is what
         // the restart action must launch.
         if let Ok(mut installed) = INSTALLED_EXE.lock() {
             *installed = Some(current_exe);
         }
+        progress(1.0);
 
         Ok(())
     }
@@ -477,6 +523,27 @@ mod tests {
         let p = mgr.download_progress();
         assert_eq!(p.downloaded, 0);
         assert!(!p.complete);
+    }
+
+    #[test]
+    fn test_install_progress_lifecycle() {
+        let mgr = UpdateManager::new();
+        assert_eq!(mgr.install_progress(), None);
+
+        mgr.begin_install();
+        assert_eq!(mgr.install_progress(), Some(0.0));
+
+        mgr.set_install_progress(0.42);
+        assert_eq!(mgr.install_progress(), Some(0.42));
+
+        // Clamp out-of-range reports.
+        mgr.set_install_progress(1.7);
+        assert_eq!(mgr.install_progress(), Some(1.0));
+        mgr.set_install_progress(-0.5);
+        assert_eq!(mgr.install_progress(), Some(0.0));
+
+        mgr.finish_install();
+        assert_eq!(mgr.install_progress(), None);
     }
 
     #[test]

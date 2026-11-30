@@ -133,6 +133,41 @@ impl Render for UpdateBanner {
                     )
             }
             UpdateState::ReadyToInstall { version, path } => {
+                if let Some(progress) = self.update_manager.install_progress() {
+                    let pct = (progress * 100.0).round() as u32;
+                    return v_flex()
+                        .id("update-toast")
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(6.0))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(format!("Installing v{version}…")),
+                                )
+                                .child(div().text_xs().text_color(muted).child(format!("{pct}%"))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .bg(muted.opacity(0.2))
+                                .rounded(px(2.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .bg(cx.theme().primary)
+                                        .w(gpui::relative(progress as f32)),
+                                ),
+                        );
+                }
+
                 let install_path = path.clone();
 
                 v_flex()
