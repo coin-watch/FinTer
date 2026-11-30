@@ -353,7 +353,7 @@ impl Render for Notification {
                     ),
             )
             .with_animation(
-                ElementId::NamedInteger("slide-down".into(), closing as u64),
+                ElementId::NamedInteger("slide-up".into(), closing as u64),
                 Animation::new(Duration::from_secs_f64(0.25))
                     .with_easing(cubic_bezier(0.4, 0., 0.2, 1.)),
                 move |this, delta| {
@@ -365,7 +365,9 @@ impl Render for Notification {
                             .opacity(opacity)
                             .when(opacity < 0.85, |this| this.shadow_none())
                     } else {
-                        let y_offset = px(-45.) + delta * px(45.);
+                        // The list is anchored bottom-right, so new entries slide
+                        // up from below instead of down from above.
+                        let y_offset = px(45.) - delta * px(45.);
                         let opacity = delta;
                         this.top(px(0.) + y_offset)
                             .opacity(opacity)
@@ -380,7 +382,6 @@ impl Render for Notification {
 pub struct NotificationList {
     /// Notifications that will be auto hidden.
     pub(crate) notifications: VecDeque<Entity<Notification>>,
-    expanded: bool,
     _subscriptions: HashMap<NotificationId, Subscription>,
 }
 
@@ -388,7 +389,6 @@ impl NotificationList {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
         Self {
             notifications: VecDeque::new(),
-            expanded: false,
             _subscriptions: HashMap::new(),
         }
     }
@@ -469,25 +469,25 @@ impl Render for NotificationList {
     fn render(
         &mut self,
         window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> impl IntoElement {
         let size = window.viewport_size();
         let items = self.notifications.iter().rev().take(10).rev().cloned();
 
+        // Anchor bottom-right. The box sizes to its content (at most the last
+        // 10 notifications), so the stack grows upward as new toasts arrive.
+        // Do not cap the height: a max-height flex column would shrink/clip the
+        // newest toasts on short windows instead of letting the oldest ones run
+        // off the top edge.
         div()
             .absolute()
-            .top_4()
+            .bottom_4()
             .right_4()
             .max_w(size.width - px(32.))
             .child(
                 v_flex()
                     .id("notification-list")
                     .max_w_full()
-                    .h(size.height - px(8.))
-                    .on_hover(cx.listener(|view, hovered, _, cx| {
-                        view.expanded = *hovered;
-                        cx.notify()
-                    }))
                     .gap_3()
                     .children(items),
             )

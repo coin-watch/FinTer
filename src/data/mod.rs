@@ -18,6 +18,7 @@ pub mod indicators;
 pub mod layout_workspace;
 pub mod models;
 pub mod modules;
+pub mod notification_history;
 pub mod orderbook;
 pub mod orderbook_feed;
 pub mod pane_control;

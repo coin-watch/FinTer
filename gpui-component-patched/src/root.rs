@@ -292,18 +292,18 @@ impl Root {
 
         let active_sheet_placement = root.read(cx).active_sheet.clone().map(|d| d.placement);
 
-        let (mt, mr) = match active_sheet_placement {
-            Some(Placement::Right) => (None, root.read(cx).sheet_size),
-            Some(Placement::Top) => (root.read(cx).sheet_size, None),
+        let (mr, mb) = match active_sheet_placement {
+            Some(Placement::Right) => (root.read(cx).sheet_size, None),
+            Some(Placement::Bottom) => (None, root.read(cx).sheet_size),
             _ => (None, None),
         };
 
         Some(
             div()
                 .absolute()
-                .top_0()
+                .bottom_0()
                 .right_0()
-                .when_some(mt, |this, offset| this.mt(offset))
+                .when_some(mb, |this, offset| this.mb(offset))
                 .when_some(mr, |this, offset| this.mr(offset))
                 .child(root.read(cx).notification.clone()),
         )
@@ -464,17 +464,17 @@ impl Render for Root {
         // app view, sheets, and dialogs. This fork-specific change is required
         // because the upstream `Root` render never mounted it; only the unused
         // `render_notification_layer` helper did.
-        let (notification_mt, notification_mr) =
+        let (notification_mr, notification_mb) =
             match self.active_sheet.as_ref().map(|sheet| sheet.placement) {
-                Some(Placement::Right) => (None, self.sheet_size),
-                Some(Placement::Top) => (self.sheet_size, None),
+                Some(Placement::Right) => (self.sheet_size, None),
+                Some(Placement::Bottom) => (None, self.sheet_size),
                 _ => (None, None),
             };
         let notification_layer = div()
             .absolute()
-            .top_0()
+            .bottom_0()
             .right_0()
-            .when_some(notification_mt, |this, offset| this.mt(offset))
+            .when_some(notification_mb, |this, offset| this.mb(offset))
             .when_some(notification_mr, |this, offset| this.mr(offset))
             .child(self.notification.clone());
 

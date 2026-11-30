@@ -99,10 +99,18 @@ Manual checks on desktop where possible:
 The upstream `Root` render only painted the app view, sheet, and dialogs;
 `Root::render_notification_layer` existed but was never called, so
 `WindowExt::push_notification` queued toasts that were never drawn. The render
-now mounts `self.notification` as an absolute top-right overlay after the dialog
-layer (topmost), reusing the sheet offset behaviour: when a sheet is placed
-`Right`/`Top`, the layer is offset by `sheet_size` so it stays clear of the
-sheet. Exactly one notification layer is mounted per window.
+now mounts `self.notification` as an absolute **bottom-right** overlay after the
+dialog layer (topmost). When a sheet is placed `Right` or `Bottom`, the layer is
+offset by `sheet_size` on the matching margin (right / bottom) so it stays clear
+of the sheet; `Top` and `Left` need no offset. Exactly one notification layer is
+mounted per window.
+
+`NotificationList::render` is anchored `.bottom_4().right_4()`. The container no
+longer spans the viewport height: it sizes to its content (the newest 10
+notifications), so the stack grows upward and the oldest entries run off the top
+edge on short windows instead of shrinking the newest toast. New entries animate
+up from `+45px` (bottom-anchored) rather than down from `-45px`; closing still
+slides right/down and fades out.
 
 Also adds `NotificationList::contains::<T>` and
 `WindowExt::has_notification::<T>` so FinTer can detect a singleton toast that
@@ -115,7 +123,8 @@ These were already in the fork and are documented here for completeness:
 
 - `Notification::render` measures `window.viewport_size().width`, clamps the
   toast to `448px`, and shrinks to `viewport_width - 32px` with a `160px` floor.
-- `NotificationList::render` clamps its max width to the viewport and sizes its
-  scroll column to the window height.
+- `NotificationList::render` clamps its max width to the viewport, anchors the
+  stack bottom-right, and caps its height at `window_height - 8px` without
+  filling the viewport.
 
 Only the mount in `root.rs` and the read-only `contains` helper above are new.

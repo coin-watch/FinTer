@@ -14,6 +14,7 @@ pub mod file_control;
 pub mod file_editor;
 pub mod market_cap_panel;
 pub mod newsfeed_panel;
+pub mod notification_history;
 pub mod orderbook_panel;
 pub mod pane_control;
 pub mod pane_grid;

@@ -10,6 +10,24 @@ Transient feedback now uses one notification pipeline mounted by the window root
 
 User settings gate the pipelines: `enableOrderNotifications`, `enableTradeNotifications`, and `enableSystemNotifications` default to enabled when absent. Per-alert `showToast` still gates alert toasts. Feedback that must not be silently lost — direct-action validation errors, sign-in failures, file/dashboard save errors, and credit exhaustion — is always shown regardless of those toggles. The update and credit notices are persistent singletons and reappear after the backing state changes or resets; the guest notice remains dismissible once per session.
 
+## Bottom-right toasts and local notification history
+
+Transient toasts now stack in the bottom-right corner and animate upward as new
+ones arrive. The layer stays clear of right- and bottom-anchored sheets, and the
+container sizes to its content (newest 10) instead of spanning the viewport.
+
+Every toast is also appended to a local, newest-first notification history: up
+to 500 entries, de-duplicated by an optional key, with the newest events kept.
+The log is written atomically to
+`<config>/finter/notification_history.json` and never leaves the device. Muted
+categories still record to history so the log remains a complete audit trail.
+
+The left nav's **Notifications** item opens the history sidebar (count, kind
+icon/colour, local timestamp, category/kind tag, and a **Clear** button). The
+old placeholder **Feeds** sidebar is gone; the Alerts panel keeps its alarm icon
+and is now labelled **Alerts**. Opening either sidebar does not mark or clear
+anything.
+
 ## Chart live-candle reconciliation
 
 The candle feed no longer lets a late or partial gateway snapshot replace a bar that is already complete. OHLCV volume is cumulative within a bar, so an update with lower volume, or a flat zero-volume seed for a bar that already has a real range, is ignored; live volume now only grows. This fixes the case where a freshly loaded chart briefly showed correct history and then had its last bars flattened (or snapped back to a stale partial close), leaving a visible break between candles. The "latest" REST snapshot cache also dropped from five minutes to two seconds so it only coalesces panes that open together instead of replaying an in-progress bar long after it closed.

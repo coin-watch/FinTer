@@ -18,6 +18,8 @@ use gpui_component::WindowExt as _;
 use gpui_component::button::Button;
 use gpui_component::notification::{Notification, NotificationType};
 
+use crate::data::notification_history;
+
 /// What a toast is about. The three preference-gated categories map directly
 /// to the user's `enable_*_notifications` settings; `Alert` is gated per alert
 /// by the alert's own `show_toast` flag.
@@ -38,6 +40,24 @@ impl Category {
             Category::Trade => prefs.trade,
             Category::System => prefs.system,
         }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Category::Alert => "alert",
+            Category::Order => "order",
+            Category::Trade => "trade",
+            Category::System => "system",
+        }
+    }
+}
+
+fn kind_str(kind: NotificationType) -> &'static str {
+    match kind {
+        NotificationType::Info => "info",
+        NotificationType::Success => "success",
+        NotificationType::Warning => "warning",
+        NotificationType::Error => "error",
     }
 }
 
@@ -80,11 +100,17 @@ pub fn enabled(category: Category, cx: &App) -> bool {
     category.enabled(cx)
 }
 
-/// A notification plus the routing metadata needed to gate it.
+/// A notification plus the routing metadata needed to gate it and to write a
+/// readable local-history entry.
 pub struct Toast {
     category: Category,
     force: bool,
     notification: Notification,
+    kind: NotificationType,
+    title: Option<SharedString>,
+    message: Option<SharedString>,
+    history_message: Option<SharedString>,
+    history_key: Option<SharedString>,
 }
 
 impl Toast {
@@ -96,6 +122,11 @@ impl Toast {
             category,
             force: false,
             notification,
+            kind: NotificationType::Info,
+            title: None,
+            message: None,
+            history_message: None,
+            history_key: None,
         }
     }
 
@@ -107,17 +138,36 @@ impl Toast {
     }
 
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        let title = title.into();
+        self.title = Some(title.clone());
         self.notification = self.notification.title(title);
         self
     }
 
     pub fn message(mut self, message: impl Into<SharedString>) -> Self {
+        let message = message.into();
+        self.message = Some(message.clone());
         self.notification = self.notification.message(message);
         self
     }
 
     pub fn kind(mut self, kind: NotificationType) -> Self {
+        self.kind = kind;
         self.notification = self.notification.with_type(kind);
+        self
+    }
+
+    /// Override the text written to local history. Useful for content-only
+    /// toasts (for example update progress) that render an entity without a
+    /// plain `message`.
+    pub fn history_message(mut self, message: impl Into<SharedString>) -> Self {
+        self.history_message = Some(message.into());
+        self
+    }
+
+    /// Key used to deduplicate local history entries, e.g. an alert log id.
+    pub fn history_key(mut self, key: impl Into<SharedString>) -> Self {
+        self.history_key = Some(key.into());
         self
     }
 
@@ -186,28 +236,37 @@ impl Toast {
     }
 
     /// Push immediately. Returns false when the category is disabled or no
-    /// window is available.
+    /// window is available. Local history is written even when the user muted
+    /// the category (the history is an audit log).
     pub fn push(self, window: &mut Window, cx: &mut App) -> bool {
-        if !self.force && !self.category.enabled(cx) {
+        let enabled = self.force || self.category.enabled(cx);
+        let history = self.history_record();
+        if !enabled {
+            history.write();
             return false;
         }
         window.push_notification(self.notification, cx);
+        history.write();
         true
     }
 
     /// Push from an entity `Context` that has no `Window`, e.g. an async
     /// callback or a click handler. Never call from `Render`.
     pub fn push_ctx<T: 'static>(self, cx: &mut Context<T>) -> bool {
-        if !self.force && !self.category.enabled(cx) {
-            return false;
-        }
         let Some(handle) = best_window(cx) else {
             return false;
         };
+        let enabled = self.force || self.category.enabled(cx);
+        let history = self.history_record();
+        if !enabled {
+            history.write();
+            return false;
+        }
         let notification = self.notification;
         handle
             .update(cx, |_view, window, cx| {
                 window.push_notification(notification, cx);
+                history.write();
             })
             .is_ok()
     }
@@ -215,14 +274,53 @@ impl Toast {
     /// Schedule the push after the current frame. Use from `Render`; returns
     /// false when the category is disabled.
     pub fn defer(self, window: &Window, cx: &mut App) -> bool {
-        if !self.force && !self.category.enabled(cx) {
+        let enabled = self.force || self.category.enabled(cx);
+        let history = self.history_record();
+        if !enabled {
+            history.write();
             return false;
         }
         let notification = self.notification;
         window.defer(cx, move |window, cx| {
             window.push_notification(notification, cx);
+            history.write();
         });
         true
+    }
+
+    fn history_record(&self) -> HistoryRecord {
+        HistoryRecord {
+            category: self.category,
+            kind: self.kind,
+            title: self.title.clone(),
+            message: self
+                .history_message
+                .clone()
+                .or_else(|| self.message.clone())
+                .unwrap_or_default(),
+            key: self.history_key.clone(),
+        }
+    }
+}
+
+/// Owned snapshot used to write history from a deferred/async callback.
+struct HistoryRecord {
+    category: Category,
+    kind: NotificationType,
+    title: Option<SharedString>,
+    message: SharedString,
+    key: Option<SharedString>,
+}
+
+impl HistoryRecord {
+    fn write(self) {
+        notification_history::record(
+            self.category.as_str(),
+            kind_str(self.kind),
+            self.title.as_ref().map(SharedString::as_str),
+            &self.message,
+            self.key.as_ref().map(SharedString::as_str),
+        );
     }
 }
 
@@ -233,25 +331,27 @@ impl Toast {
 /// toast::system(message).error().push_ctx(cx);
 /// ```
 pub fn alert(message: impl Into<SharedString>) -> Toast {
-    Toast::custom(Category::Alert, Notification::new().message(message))
+    Toast::custom(Category::Alert, Notification::new()).message(message)
 }
 
 pub fn order(message: impl Into<SharedString>) -> Toast {
-    Toast::custom(Category::Order, Notification::new().message(message))
+    Toast::custom(Category::Order, Notification::new()).message(message)
 }
 
 pub fn trade(message: impl Into<SharedString>) -> Toast {
-    Toast::custom(Category::Trade, Notification::new().message(message))
+    Toast::custom(Category::Trade, Notification::new()).message(message)
 }
 
 pub fn system(message: impl Into<SharedString>) -> Toast {
-    Toast::custom(Category::System, Notification::new().message(message))
+    Toast::custom(Category::System, Notification::new()).message(message)
 }
 
 /// A direct-action validation warning/error. Always shown, even when the
 /// matching category is disabled.
 pub fn validation(message: impl Into<SharedString>) -> Toast {
-    Toast::custom(Category::System, Notification::new().message(message)).always()
+    Toast::custom(Category::System, Notification::new())
+        .message(message)
+        .always()
 }
 
 pub fn success(message: impl Into<SharedString>) -> Toast {
@@ -274,7 +374,7 @@ pub fn info(message: impl Into<SharedString>) -> Toast {
 /// `.singleton::<M>()` / `.persistent::<M>()` / `.keyed::<M>(key)` or with
 /// `.content(...)` for an embedded entity.
 pub fn singleton(category: Category, kind: NotificationType) -> Toast {
-    Toast::custom(category, Notification::new().with_type(kind))
+    Toast::custom(category, Notification::new()).kind(kind)
 }
 
 /// Push a persistent singleton toast with the given marker.

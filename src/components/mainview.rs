@@ -10,6 +10,7 @@ use crate::components::ui::alerts_panel::{AlertsPanel, AlertsPanelEvent};
 use crate::components::ui::delete_dashboard_dialog::{
     DeleteDashboardDialogEvent, open_delete_dashboard_dialog,
 };
+use crate::components::ui::notification_history::build_notification_history_content;
 use crate::components::ui::sidebar::{self, SidebarUserInfo};
 use crate::components::ui::title_bar::FinTerTitleBar;
 use crate::components::ui::toast::{self, Category, ToastPrefs};
@@ -17,6 +18,7 @@ use crate::components::ui::update_banner::{UpdateBanner, UpdateBannerEvent};
 use crate::data::client::ApiClient;
 use crate::data::credits::CreditStore;
 use crate::data::models::{LayoutEntry, LayoutEntryKind, Module, SettingsData};
+use crate::data::notification_history;
 use crate::data::pane_tree::PaneNode;
 use crate::data::theme::apply_theme;
 use crate::data::update_manager::UpdateManager;
@@ -66,8 +68,8 @@ pub enum Page {
 #[derive(PartialEq, Clone, Copy)]
 pub enum SecondarySidebar {
     Dashboard,
-    Feeds,
-    Notifications,
+    NotificationHistory,
+    Alerts,
     Settings,
 }
 
@@ -1263,7 +1265,7 @@ impl MainView {
         } else {
             self.active_secondary_sidebar = Some(sidebar);
 
-            if sidebar == SecondarySidebar::Notifications {
+            if sidebar == SecondarySidebar::Alerts {
                 self.ensure_alerts_panel(cx);
                 if let Some(panel) = &self.alerts_panel {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
@@ -1961,6 +1963,7 @@ impl MainView {
             // not left with an empty snapshot for the first half second.
             let _ = this.update(cx, |view, cx| view.refresh_agent_context(cx));
             let mut last_credit_rev = crate::data::credits::CreditStore::revision();
+            let mut last_notification_rev = notification_history::revision();
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(500))
@@ -1969,9 +1972,13 @@ impl MainView {
                 let credit_changed = credit_rev != last_credit_rev;
                 last_credit_rev = credit_rev;
 
+                let notification_rev = notification_history::revision();
+                let notification_changed = notification_rev != last_notification_rev;
+                last_notification_rev = notification_rev;
+
                 if this
                     .update(cx, |view, cx| {
-                        if credit_changed {
+                        if credit_changed || notification_changed {
                             cx.notify();
                         }
                         view.refresh_agent_context(cx);
@@ -4592,19 +4599,41 @@ impl MainView {
                 if self.update_toast_signature.as_deref() != Some(signature.as_str())
                     && let Some(banner) = self.update_banner.clone()
                 {
-                    let kind = match &state {
-                        UpdateState::Failed(_) => NotificationType::Error,
-                        UpdateState::ReadyToInstall { .. }
-                        | UpdateState::RestartRequired { .. } => NotificationType::Success,
-                        _ => NotificationType::Info,
+                    let (kind, history_message) = match &state {
+                        UpdateState::Available(info) => (
+                            NotificationType::Info,
+                            format!("Update {} is available.", info.version),
+                        ),
+                        UpdateState::Downloading { version, .. } => (
+                            NotificationType::Info,
+                            format!("Downloading update {version}…"),
+                        ),
+                        UpdateState::ReadyToInstall { version, .. } => (
+                            NotificationType::Success,
+                            format!("Update {version} is ready to install."),
+                        ),
+                        UpdateState::RestartRequired { version } => (
+                            NotificationType::Success,
+                            format!("Restart to finish installing update {version}."),
+                        ),
+                        UpdateState::Failed(message) => {
+                            (NotificationType::Error, format!("Update failed: {message}"))
+                        }
+                        UpdateState::Idle | UpdateState::Checking => {
+                            (NotificationType::Info, "Checking for updates…".to_string())
+                        }
                     };
                     let note = toast::singleton(Category::System, kind)
                         .autohide(false)
                         .singleton::<UpdateToast>()
+                        .history_message(history_message)
                         .content(move |_note, _window, _cx| banner.clone().into_any_element());
-                    if note.defer(window, cx) {
-                        self.update_toast_signature = Some(signature);
-                    }
+                    // `defer` writes local history even when the category is
+                    // muted, so advance the signature regardless of whether a
+                    // toast was scheduled. This keeps muted events recorded once
+                    // instead of once per render frame.
+                    let _ = note.defer(window, cx);
+                    self.update_toast_signature = Some(signature);
                 }
             }
             None => {
@@ -4696,6 +4725,12 @@ impl MainView {
                 if note.defer(window, cx) {
                     self.guest_toast_shown = true;
                     self.guest_toast_seen = false;
+                } else {
+                    // Muted categories still write local history (once). Mark
+                    // the one-time guest notice as consumed so the render loop
+                    // does not record it again on every frame.
+                    self.guest_toast_shown = true;
+                    self.guest_toast_seen = true;
                 }
             } else if !self.guest_toast_seen {
                 if toast::is_present::<GuestToast>(window, cx) {
@@ -5091,8 +5126,8 @@ impl MainView {
                                     .text_color(theme.colors.foreground)
                                     .child(match sidebar_type {
                                         SecondarySidebar::Dashboard => "Layouts",
-                                        SecondarySidebar::Feeds => "Feeds",
-                                        SecondarySidebar::Notifications => "Alerts",
+                                        SecondarySidebar::Alerts => "Alerts",
+                                        SecondarySidebar::NotificationHistory => "Notifications",
                                         SecondarySidebar::Settings => "Settings",
                                     }),
                             ),
@@ -5121,8 +5156,10 @@ impl MainView {
                     div().into_any_element() // Fallback if not initialized
                 }
             }
-            SecondarySidebar::Feeds => build_feeds_content(cx).into_any_element(),
-            SecondarySidebar::Notifications => self
+            SecondarySidebar::NotificationHistory => {
+                build_notification_history_content(cx).into_any_element()
+            }
+            SecondarySidebar::Alerts => self
                 .alerts_panel
                 .as_ref()
                 .map(|panel| panel.clone().into_any_element())
@@ -5159,41 +5196,6 @@ fn build_dashboard_content(cx: &App) -> impl IntoElement {
         ))
         .child(build_content_card("24h Change", "+2.45%", true, cx))
         .child(build_content_card("Open Positions", "3", false, cx))
-}
-
-fn build_feeds_content(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.colors.muted_foreground)
-                .child("Real-time market feeds and updates"),
-        )
-        .child(build_feed_item(
-            "BTC/USDT",
-            "Large buy order detected",
-            "2 min ago",
-            true,
-            cx,
-        ))
-        .child(build_feed_item(
-            "ETH/USDT",
-            "Price alert triggered",
-            "5 min ago",
-            false,
-            cx,
-        ))
-        .child(build_feed_item(
-            "SOL/USDT",
-            "Volume spike detected",
-            "12 min ago",
-            true,
-            cx,
-        ))
 }
 
 fn build_settings_content(cx: &App) -> impl IntoElement {
@@ -5261,47 +5263,6 @@ fn build_content_card(
                     theme.colors.sidebar_foreground
                 })
                 .child(value),
-        )
-}
-
-/// Helper to build a feed item
-fn build_feed_item(
-    symbol: &'static str,
-    message: &'static str,
-    time: &'static str,
-    is_bullish: bool,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .p(px(12.0))
-        .bg(theme.colors.sidebar_accent)
-        .border_l_2()
-        .border_color(if is_bullish {
-            gpui::rgb(0x22c55e)
-        } else {
-            gpui::rgb(0xef4444)
-        })
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.colors.muted_foreground)
-                .mb(px(4.0))
-                .child(time),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.colors.sidebar_foreground)
-                .mb(px(2.0))
-                .child(symbol),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.colors.muted_foreground)
-                .child(message),
         )
 }
 

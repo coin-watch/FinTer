@@ -63,13 +63,13 @@ const MAIN_NAV_ITEMS: &[SidebarItem] = &[
         "alerts",
         "icons/alarm-clock.svg",
         "Alerts",
-        Some(SecondarySidebar::Notifications),
+        Some(SecondarySidebar::Alerts),
     ),
     SidebarItem::new(
-        "feeds",
-        "icons/megaphone.svg",
-        "Feeds",
-        Some(SecondarySidebar::Feeds),
+        "notifications",
+        "icons/bell.svg",
+        "Notifications",
+        Some(SecondarySidebar::NotificationHistory),
     ),
 ];
 

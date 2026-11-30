@@ -789,7 +789,8 @@ impl AlertsPanel {
             );
             let toast = toast::alert(message)
                 .title("Price alert triggered")
-                .keyed::<AlertLogToast>(ElementId::Name(log.id.clone().into()));
+                .keyed::<AlertLogToast>(ElementId::Name(log.id.clone().into()))
+                .history_key(log.id.clone());
             let toast = if is_down {
                 toast.warning()
             } else {
