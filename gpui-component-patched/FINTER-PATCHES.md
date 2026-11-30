@@ -93,3 +93,29 @@ Manual checks on desktop where possible:
   baseline and independently scaled bars.
 - Pan, zoom, and toggle candle types; drawings, alerts, and position/order
   overlays still render.
+
+## `src/root.rs` — mount the notification layer
+
+The upstream `Root` render only painted the app view, sheet, and dialogs;
+`Root::render_notification_layer` existed but was never called, so
+`WindowExt::push_notification` queued toasts that were never drawn. The render
+now mounts `self.notification` as an absolute top-right overlay after the dialog
+layer (topmost), reusing the sheet offset behaviour: when a sheet is placed
+`Right`/`Top`, the layer is offset by `sheet_size` so it stays clear of the
+sheet. Exactly one notification layer is mounted per window.
+
+Also adds `NotificationList::contains::<T>` and
+`WindowExt::has_notification::<T>` so FinTer can detect a singleton toast that
+the user dismissed with the built-in close button (used for the guest-session
+toast's one-time dismissal).
+
+## `src/notification.rs` — local responsive-width edits (pre-existing)
+
+These were already in the fork and are documented here for completeness:
+
+- `Notification::render` measures `window.viewport_size().width`, clamps the
+  toast to `448px`, and shrinks to `viewport_width - 32px` with a `160px` floor.
+- `NotificationList::render` clamps its max width to the viewport and sizes its
+  scroll column to the window height.
+
+Only the mount in `root.rs` and the read-only `contains` helper above are new.

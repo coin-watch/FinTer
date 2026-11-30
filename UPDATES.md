@@ -4,6 +4,12 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Unified toast notifications
+
+Transient feedback now uses one notification pipeline mounted by the window root: price-alert triggers, order-desk results, validation errors, guest-session guidance, credit exhaustion, and update state. The old inline execution-desk toast and the dashboard credit, guest-session, and update banners were removed from the layout.
+
+User settings gate the pipelines: `enableOrderNotifications`, `enableTradeNotifications`, and `enableSystemNotifications` default to enabled when absent. Per-alert `showToast` still gates alert toasts. Feedback that must not be silently lost — direct-action validation errors, sign-in failures, file/dashboard save errors, and credit exhaustion — is always shown regardless of those toggles. The update and credit notices are persistent singletons and reappear after the backing state changes or resets; the guest notice remains dismissible once per session.
+
 ## Chart live-candle reconciliation
 
 The candle feed no longer lets a late or partial gateway snapshot replace a bar that is already complete. OHLCV volume is cumulative within a bar, so an update with lower volume, or a flat zero-volume seed for a bar that already has a real range, is ignored; live volume now only grows. This fixes the case where a freshly loaded chart briefly showed correct history and then had its last bars flattened (or snapped back to a stale partial close), leaving a visible break between candles. The "latest" REST snapshot cache also dropped from five minutes to two seconds so it only coalesces panes that open together instead of replaying an in-progress bar long after it closed.

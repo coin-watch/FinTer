@@ -27,7 +27,6 @@ static CREDIT_REVISION: AtomicU64 = AtomicU64::new(0);
 pub struct CreditStore {
     global_error: Option<CreditExhaustedInfo>,
     module_errors: HashMap<String, CreditExhaustedInfo>,
-    dismissed: bool,
 }
 
 impl CreditStore {
@@ -77,7 +76,6 @@ impl CreditStore {
         if let Ok(mut store) = Self::instance().lock() {
             store.global_error = Some(info.clone());
             store.module_errors.insert(module.to_lowercase(), info);
-            store.dismissed = false;
             CREDIT_REVISION.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -88,22 +86,6 @@ impl CreditStore {
             .lock()
             .map(|s| s.global_error.is_some())
             .unwrap_or(false)
-    }
-
-    /// Check if the dashboard-level banner was dismissed by the user.
-    pub fn is_banner_dismissed() -> bool {
-        Self::instance()
-            .lock()
-            .map(|s| s.dismissed)
-            .unwrap_or(false)
-    }
-
-    /// Dismiss the dashboard-level banner for now.
-    pub fn dismiss_banner() {
-        if let Ok(mut store) = Self::instance().lock() {
-            store.dismissed = true;
-            CREDIT_REVISION.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     /// Get the latest credit error across the dashboard.
@@ -135,7 +117,6 @@ impl CreditStore {
         if let Ok(mut store) = Self::instance().lock() {
             store.global_error = None;
             store.module_errors.clear();
-            store.dismissed = false;
             CREDIT_REVISION.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -211,15 +192,9 @@ mod tests {
         assert!(CreditStore::module_error("clock").is_none());
         assert!(CreditStore::module_error("time").is_none());
 
-        // Dismiss banner
-        assert!(!CreditStore::is_banner_dismissed());
-        CreditStore::dismiss_banner();
-        assert!(CreditStore::is_banner_dismissed());
-
         // Clear
         CreditStore::clear();
         assert!(!CreditStore::is_out_of_credits());
         assert!(CreditStore::global_error().is_none());
-        assert!(!CreditStore::is_banner_dismissed());
     }
 }

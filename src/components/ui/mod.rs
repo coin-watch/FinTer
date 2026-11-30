@@ -23,6 +23,7 @@ pub mod tape_panel;
 pub mod terminal_control;
 pub mod ticker_panel;
 pub mod title_bar;
+pub mod toast;
 pub mod update_banner;
 pub mod watchlist_panel;
 

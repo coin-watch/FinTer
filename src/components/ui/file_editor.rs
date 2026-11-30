@@ -5,6 +5,7 @@
 //! disk. Images are previewed. Other binary files show their size instead of a
 //! meaningless text dump.
 
+use crate::components::ui::toast;
 use crate::data::layout_workspace;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -28,7 +29,6 @@ pub struct FileEditor {
     text: Option<String>,
     input: Option<Entity<InputState>>,
     error: Option<String>,
-    save_error: Option<String>,
     binary_size: Option<u64>,
     is_image: bool,
     dirty: bool,
@@ -52,7 +52,6 @@ impl FileEditor {
             text: None,
             input: None,
             error: None,
-            save_error: None,
             binary_size: None,
             is_image,
             dirty: false,
@@ -69,7 +68,6 @@ impl FileEditor {
         self.is_image = is_image_path(&self.path);
         self.input = None;
         self.dirty = false;
-        self.save_error = None;
         self.load();
         cx.notify();
     }
@@ -130,7 +128,6 @@ impl FileEditor {
         cx.subscribe(&input, |this, _input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.dirty = true;
-                this.save_error = None;
                 cx.notify();
             }
         })
@@ -146,9 +143,12 @@ impl FileEditor {
         match layout_workspace::write_text(&self.path, &content) {
             Ok(()) => {
                 self.dirty = false;
-                self.save_error = None;
             }
-            Err(error) => self.save_error = Some(error.to_string()),
+            Err(error) => {
+                toast::error(format!("Could not save file: {error}"))
+                    .always()
+                    .push_ctx(cx);
+            }
         }
         cx.notify();
     }
@@ -311,17 +311,6 @@ impl Render for FileEditor {
                             .on_click(close),
                     ),
             )
-            .when_some(self.save_error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(colors.danger)
-                        .bg(colors.danger.opacity(0.08))
-                        .child(error),
-                )
-            })
             .child(body)
     }
 }

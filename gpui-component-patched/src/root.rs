@@ -1,14 +1,15 @@
 use crate::{
+    ActiveTheme, Placement,
     dialog::Dialog,
     input::InputState,
     notification::{Notification, NotificationList},
     sheet::Sheet,
-    window_border, ActiveTheme, Placement,
+    window_border,
 };
 use gpui::{
-    actions, canvas, div, prelude::FluentBuilder as _, AnyView, App, AppContext, Context,
-    DefiniteLength, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled, Window,
+    AnyView, App, AppContext, Context, DefiniteLength, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, ParentElement as _, Render, Styled, Window, actions, canvas, div,
+    prelude::FluentBuilder as _,
 };
 use std::{any::TypeId, rc::Rc};
 
@@ -65,6 +66,10 @@ pub trait WindowExt: Sized {
 
     /// Returns number of notifications.
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
+
+    /// Returns true if a notification with the singleton id `T` is currently
+    /// mounted in this window's notification layer.
+    fn has_notification<T: Sized + 'static>(&mut self, cx: &mut App) -> bool;
 
     /// Return current focused Input entity.
     fn focused_input(&mut self, cx: &mut App) -> Option<Entity<InputState>>;
@@ -195,6 +200,10 @@ impl WindowExt for Window {
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>> {
         let entity = Root::read(self, cx).notification.clone();
         Rc::new(entity.read(cx).notifications())
+    }
+
+    fn has_notification<T: Sized + 'static>(&mut self, cx: &mut App) -> bool {
+        Root::read(self, cx).notification.read(cx).contains::<T>(cx)
     }
 
     fn has_focused_input(&mut self, cx: &mut App) -> bool {
@@ -451,6 +460,24 @@ impl Render for Root {
             None
         };
 
+        // Mount the notification layer topmost so toasts are painted above the
+        // app view, sheets, and dialogs. This fork-specific change is required
+        // because the upstream `Root` render never mounted it; only the unused
+        // `render_notification_layer` helper did.
+        let (notification_mt, notification_mr) =
+            match self.active_sheet.as_ref().map(|sheet| sheet.placement) {
+                Some(Placement::Right) => (None, self.sheet_size),
+                Some(Placement::Top) => (self.sheet_size, None),
+                _ => (None, None),
+            };
+        let notification_layer = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .when_some(notification_mt, |this, offset| this.mt(offset))
+            .when_some(notification_mr, |this, offset| this.mr(offset))
+            .child(self.notification.clone());
+
         window_border().child(
             div()
                 .id("root")
@@ -464,7 +491,8 @@ impl Render for Root {
                 .text_color(cx.theme().foreground)
                 .child(self.view.clone())
                 .children(sheet_layer)
-                .children(dialog_layer),
+                .children(dialog_layer)
+                .child(notification_layer),
         )
     }
 }

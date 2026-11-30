@@ -11,6 +11,7 @@ use gpui_component::text::TextView;
 use serde_json::Value;
 
 use crate::components::ui::agent_chart::AgentChart;
+use crate::components::ui::toast;
 use crate::data::agent::{ChartRequest, MessageSegment, TradeAction, TradeActionResult};
 use crate::data::pane_control::UiActionResult;
 
@@ -61,7 +62,6 @@ pub struct AgentPanel {
     discovery_attempted: bool,
     provider: (String, String),
     loading: bool,
-    error: Option<String>,
     /// Transient status shown in the "Thinking…" bubble (for example while the
     /// Agent reads workspace files).
     status: Option<String>,
@@ -126,7 +126,6 @@ impl AgentPanel {
                 (config.base_url, config.api_key)
             },
             loading: false,
-            error: None,
             status: None,
             request_epoch: 0,
             in_flight: None,
@@ -176,7 +175,6 @@ impl AgentPanel {
         self.conversation_title.clear();
         self.history.clear();
         self.response.clear();
-        self.error = None;
         self.chart_views.clear();
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
@@ -201,7 +199,6 @@ impl AgentPanel {
                 file_receipts: m.file_receipts,
             }).collect();
             self.response.clear();
-            self.error = None;
             self.chart_views.clear();
             self.chat_scroll.scroll_to_bottom();
             cx.notify();
@@ -501,9 +498,11 @@ impl AgentPanel {
         }
         let model = self.selected_model.clone();
         if self.selected_model == "Select model" {
-            self.error = Some(
-                "Select a model first; use Refresh models to discover provider models.".into(),
-            );
+            toast::validation(
+                "Select a model first; use Refresh models to discover provider models.",
+            )
+            .error()
+            .push(window, cx);
             cx.notify();
             return;
         }
@@ -521,7 +520,6 @@ impl AgentPanel {
         }
         let mut context = self.context.clone();
         self.loading = true;
-        self.error = None;
         self.status = None;
         self.typing_target = None;
         self.in_flight = None;
@@ -664,7 +662,6 @@ impl AgentPanel {
                     let _ = this.update(cx, |panel, cx| {
                         panel.selected_model = switched.clone();
                         let _ = crate::data::agent::save_selected_model(&switched);
-                        panel.error = None;
                         cx.notify();
                     });
                 }
@@ -856,7 +853,8 @@ impl AgentPanel {
                             message.failed = true;
                             message.typing = false;
                         }
-                        panel.error = Some(error);
+                        let message = error.clone();
+                        toast::error(message).push_ctx(cx);
                         panel.persist_active_conversation();
                         cx.notify();
                         true
@@ -904,7 +902,7 @@ impl AgentPanel {
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
         if self.models_loading { return; }
-        self.discovery_attempted = true; self.models_loading = true; self.error = None; cx.notify();
+        self.discovery_attempted = true; self.models_loading = true; cx.notify();
         cx.spawn(async move |this, cx| {
             let result = crate::data::client::tokio_runtime().spawn(crate::data::agent::discover_models()).await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
             let _ = this.update(cx, |panel, cx| {
@@ -921,7 +919,11 @@ impl AgentPanel {
                         }
                         panel.models = models;
                     }
-                    Err(e) => panel.error = Some(e.to_string()),
+                    Err(e) => {
+                        toast::error(format!("Could not refresh models: {e}"))
+                            .always()
+                            .push_ctx(cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1343,13 +1345,13 @@ impl AgentPanel {
                             .on_click(move |_, _, app| {
                                 let _ = owner.update(app, |panel, cx| {
                                     panel.selected_model = value.clone();
-                                    panel.error = None;
                                     if let Err(error) =
                                         crate::data::agent::save_selected_model(&value)
                                     {
-                                        panel.error = Some(format!(
+                                        let message = format!(
                                             "Could not save the selected model: {error}"
-                                        ));
+                                        );
+                                        toast::error(message).always().push_ctx(cx);
                                     }
                                     cx.notify();
                                 });
@@ -1409,24 +1411,7 @@ impl AgentPanel {
             .child(Input::new(&input).w_full())
             .child(footer);
 
-        let mut stack = v_flex().items_center().gap(px(4.0));
-        if let Some(error) = self.error.clone() {
-            stack = stack.child(
-                div()
-                    .w(px(640.0))
-                    .max_w(relative(0.94))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(colors.popover)
-                    .border_1()
-                    .border_color(colors.danger)
-                    .text_xs()
-                    .text_color(colors.danger)
-                    .child(error),
-            );
-        }
-        stack = stack.child(card);
+        let stack = v_flex().items_center().gap(px(4.0)).child(card);
 
         div()
             .absolute()
@@ -1545,47 +1530,6 @@ impl Render for AgentPanel {
                         )
                 )
             })
-            .when_some(self.error.clone(), |this, err| {
-                this.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(colors.danger.opacity(0.12))
-                        .border_1()
-                        .border_color(colors.danger.opacity(0.35))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(colors.danger)
-                                .child(err),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(colors.danger.opacity(0.8))
-                                .hover(|s| s.text_color(colors.danger))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.error = None;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child("✕"),
-                        ),
-                )
-            })
             .child(chat_view)
             .child(div().min_w_0().flex().items_center().gap(px(6.0))
                 .child(Input::new(&input).flex_1())
@@ -1595,13 +1539,13 @@ impl Render for AgentPanel {
                         menu=menu.item(PopupMenuItem::new(short_model_label(&value, 42)).checked(checked).on_click(move |_, _, app| {
                             let _ = owner.update(app, |panel, cx| {
                                 panel.selected_model = value.clone();
-                                panel.error = None;
                                 // Persist immediately: the model choice used to
                                 // live only in memory, so every restart forced a
                                 // manual re-selection before the Agent could talk
                                 // to the provider at all.
                                 if let Err(error) = crate::data::agent::save_selected_model(&value) {
-                                    panel.error = Some(format!("Could not save the selected model: {error}"));
+                                    let message = format!("Could not save the selected model: {error}");
+                                    toast::error(message).always().push_ctx(cx);
                                 }
                                 cx.notify();
                             });

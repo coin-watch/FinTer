@@ -4,16 +4,17 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, px, App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, hsla, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::dock::{Panel, PanelEvent, PanelInfo, PanelState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::theme::ActiveTheme;
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable};
+use gpui_component::{Sizable, h_flex, v_flex};
 
+use crate::components::ui::toast;
 use crate::data::api_management;
 use crate::data::feed::TickFeed;
 use crate::data::gateway_registry::GatewayRegistry;
@@ -35,7 +36,6 @@ pub struct ExecutionPanel {
     order_type: OrderType,
     leverage: u32,
     margin: f64,
-    notification: Option<(bool /* is_error */, String)>,
     is_live_mode: bool,
     /// Explicit venue account type: spot, margin, or futures.
     market_type: MarketType,
@@ -83,7 +83,8 @@ impl ExecutionPanel {
                 let sequence = feed_for_timer.sequence();
                 let ver = TradeStore::global().lock().unwrap().version;
                 let credit_rev = crate::data::credits::CreditStore::revision();
-                let changed = sequence != last_seq || ver != last_ver || credit_rev != last_credit_rev;
+                let changed =
+                    sequence != last_seq || ver != last_ver || credit_rev != last_credit_rev;
                 last_seq = sequence;
                 last_ver = ver;
                 last_credit_rev = credit_rev;
@@ -154,7 +155,6 @@ impl ExecutionPanel {
             order_type: OrderType::Market,
             leverage: 10,
             margin: 100.0,
-            notification: None,
             // The desk opens in live mode by default; restored panes override
             // this from their saved module config.
             is_live_mode: true,
@@ -486,8 +486,10 @@ impl ExecutionPanel {
                         let is_new_error =
                             this.live_balance_error.as_deref() != Some(error.as_str());
                         this.live_balance_error = Some(error.clone());
-                        if is_new_error && this.notification.is_none() {
-                            this.notification = Some((true, format!("LIVE BALANCE: {error}")));
+                        if is_new_error {
+                            toast::system(format!("LIVE BALANCE: {error}"))
+                                .error()
+                                .push_ctx(cx);
                         }
                     }
                 }
@@ -533,11 +535,7 @@ impl ExecutionPanel {
         cx.notify();
     }
 
-    pub fn switch_exchange(
-        &mut self,
-        new_exchange: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn switch_exchange(&mut self, new_exchange: String, cx: &mut Context<Self>) {
         self.exchange = new_exchange.clone();
         self.limit_price = None;
         self.price_focused = false;
@@ -598,11 +596,7 @@ impl ExecutionPanel {
         cx.notify();
     }
 
-    pub fn switch_symbol(
-        &mut self,
-        new_symbol: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn switch_symbol(&mut self, new_symbol: String, cx: &mut Context<Self>) {
         let previous_quote = self.quote_asset().to_string();
         self.symbol = new_symbol.clone();
         self.limit_price = None;
@@ -836,24 +830,25 @@ impl ExecutionPanel {
         }
     }
 
-    pub fn execute_order(&mut self, cx: &mut Context<Self>) {
+    pub fn execute_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.active_mode();
 
         // Enforce live trading prerequisites: configured API key
         if mode == TradingMode::Live && !api_management::has_credential(&self.exchange) {
-            self.notification = Some((
-                true,
-                format!(
-                    "LIVE ORDER BLOCKED: No API key for exchange '{}'. Add API credentials in Settings -> API Keys to enable live execution.",
-                    self.exchange.to_uppercase()
-                ),
-            ));
+            toast::validation(format!(
+                "LIVE ORDER BLOCKED: No API key for exchange '{}'. Add API credentials in Settings -> API Keys to enable live execution.",
+                self.exchange.to_uppercase()
+            ))
+            .error()
+            .push(window, cx);
             cx.notify();
             return;
         }
 
         let Some(mark) = self.price() else {
-            self.notification = Some((true, "Awaiting live market price feed...".to_string()));
+            toast::validation("Awaiting live market price feed...")
+                .warning()
+                .push(window, cx);
             cx.notify();
             return;
         };
@@ -873,18 +868,16 @@ impl ExecutionPanel {
         let exec_price = match self.order_type {
             OrderType::Limit => {
                 let Some(lp) = self.limit_price else {
-                    self.notification = Some((
-                        true,
-                        "Please specify a valid limit price for the limit order.".to_string(),
-                    ));
+                    toast::validation("Please specify a valid limit price for the limit order.")
+                        .error()
+                        .push(window, cx);
                     cx.notify();
                     return;
                 };
                 if lp <= 0.0 || !lp.is_finite() {
-                    self.notification = Some((
-                        true,
-                        "Limit price must be greater than 0.".to_string(),
-                    ));
+                    toast::validation("Limit price must be greater than 0.")
+                        .error()
+                        .push(window, cx);
                     cx.notify();
                     return;
                 }
@@ -894,7 +887,9 @@ impl ExecutionPanel {
         };
 
         if exec_price <= 0.0 || !exec_price.is_finite() {
-            self.notification = Some((true, "Invalid order execution price.".to_string()));
+            toast::validation("Invalid order execution price.")
+                .error()
+                .push(window, cx);
             cx.notify();
             return;
         }
@@ -951,46 +946,43 @@ impl ExecutionPanel {
                 } else {
                     "🛡 PAPER".to_string()
                 };
-                self.notification = Some((
-                    false,
-                    format!(
-                        "{mode_prefix} [{}] {}: {type_str} {side_str} {} {base} @ ${} (Notional: ${:.2})",
-                        self.market_type.label(),
-                        order.status,
-                        Self::fmt_size(order.quantity),
-                        Self::fmt_price(exec_price),
-                        order.notional
-                    ),
-                ));
+                toast::order(format!(
+                    "{mode_prefix} [{}] {}: {type_str} {side_str} {} {base} @ ${} (Notional: ${:.2})",
+                    self.market_type.label(),
+                    order.status,
+                    Self::fmt_size(order.quantity),
+                    Self::fmt_price(exec_price),
+                    order.notional
+                ))
+                .success()
+                .push(window, cx);
             }
             Err(err) => {
-                let mode_str = if mode == TradingMode::Live { "LIVE" } else { "PAPER" };
-                self.notification = Some((
-                    true,
-                    format!("[{mode_str} · {}] {err}", self.market_type.label()),
-                ));
+                let mode_str = if mode == TradingMode::Live {
+                    "LIVE"
+                } else {
+                    "PAPER"
+                };
+                toast::order(format!("[{mode_str} · {}] {err}", self.market_type.label()))
+                    .error()
+                    .push(window, cx);
             }
         }
         cx.notify();
     }
 
-    pub fn reset_balance(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_balance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_live_mode {
-            TradeStore::global()
-                .lock()
-                .unwrap()
-                .reset_live_positions();
-            self.notification = Some((
-                false,
-                "Live trading desk reset: simulated live positions and orders cleared.".to_string(),
-            ));
+            TradeStore::global().lock().unwrap().reset_live_positions();
+            toast::system("Live trading desk reset: simulated live positions and orders cleared.")
+                .success()
+                .push(window, cx);
             self.refresh_live_balance(cx);
         } else {
             TradeStore::global().lock().unwrap().reset_paper();
-            self.notification = Some((
-                false,
-                "Virtual paper balance reset to $100,000.00 USDT.".to_string(),
-            ));
+            toast::system("Virtual paper balance reset to $100,000.00 USDT.")
+                .success()
+                .push(window, cx);
         }
         cx.notify();
     }
@@ -1019,7 +1011,11 @@ impl Render for ExecutionPanel {
             OrderType::Market => mark.unwrap_or(1.0),
         };
         let notional = self.margin * self.leverage as f64;
-        let qty = if exec_price > 0.0 { notional / exec_price } else { 0.0 };
+        let qty = if exec_price > 0.0 {
+            notional / exec_price
+        } else {
+            0.0
+        };
         let liq_price = mark.map(|p| self.calculate_liquidation(p));
 
         self.ensure_inputs(window, cx);
@@ -1190,12 +1186,14 @@ impl Render for ExecutionPanel {
                 .size_full()
                 .overflow_hidden()
                 .bg(c.background)
-                .child(crate::components::ui::credit_alert::render_credits_exhausted_empty(
-                    "Trading Desk",
-                    Some(ce),
-                    is_compact_h || is_narrow,
-                    cx.theme(),
-                ));
+                .child(
+                    crate::components::ui::credit_alert::render_credits_exhausted_empty(
+                        "Trading Desk",
+                        Some(ce),
+                        is_compact_h || is_narrow,
+                        cx.theme(),
+                    ),
+                );
         }
 
         v_flex()
@@ -1306,7 +1304,7 @@ impl Render for ExecutionPanel {
                                     .hover(|s| s.opacity(0.85))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(|this, _, window, cx| {
                                             this.is_live_mode = !this.is_live_mode;
                                             let mode = this.active_mode();
                                             TradeStore::global().lock().unwrap().active_mode = mode;
@@ -1317,21 +1315,20 @@ impl Render for ExecutionPanel {
                                                     let label = creds.first().map(|c| c.label.as_str()).unwrap_or("API Key");
                                                     let testnet = creds.first().map(|c| c.is_testnet).unwrap_or(false);
                                                     let env = if testnet { " [TESTNET]" } else { "" };
-                                                    this.notification = Some((
-                                                        false,
-                                                        format!("Switched to LIVE API Execution Mode{env} (Account: {label})"),
-                                                    ));
+                                                    toast::system(format!("Switched to LIVE API Execution Mode{env} (Account: {label})"))
+                                                        .success()
+                                                        .push(window, cx);
                                                 } else {
-                                                    this.notification = Some((
-                                                        true,
-                                                        format!("Switched to LIVE Mode (WARNING: No API key for {}. Go to Settings -> API Keys)", this.exchange.to_uppercase()),
-                                                    ));
+                                                    toast::system(format!("Switched to LIVE Mode (WARNING: No API key for {}. Go to Settings -> API Keys)", this.exchange.to_uppercase()))
+                                                        .warning()
+                                                        .push(window, cx);
                                                 }
                                             } else {
-                                                this.notification = Some((
-                                                    false,
-                                                    "Switched to VIRTUAL PAPER Simulation Mode (Risk-Free)".to_string(),
-                                                ));
+                                                toast::system(
+                                                    "Switched to VIRTUAL PAPER Simulation Mode (Risk-Free)",
+                                                )
+                                                .info()
+                                                .push(window, cx);
                                             }
                                             if this.is_live_mode {
                                                 this.refresh_live_balance(cx);
@@ -1363,77 +1360,6 @@ impl Render for ExecutionPanel {
                             }),
                     ),
             )
-            // ── Interactive Notification Toast ───────────────────────────────
-            .when_some(self.notification.clone(), |this, (is_error, msg)| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .px(if is_very_narrow { px(6.0) } else { px(10.0) })
-                        .py(if is_micro_h { px(3.0) } else { px(5.0) })
-                        .justify_between()
-                        .items_center()
-                        .gap(px(6.0))
-                        .bg(if is_error {
-                            c.danger.opacity(0.15)
-                        } else {
-                            c.bullish.opacity(0.15)
-                        })
-                        .border_b_1()
-                        .border_color(if is_error {
-                            c.danger.opacity(0.4)
-                        } else {
-                            c.bullish.opacity(0.4)
-                        })
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(6.0))
-                                .items_center()
-                                .child(
-                                    Icon::new(if is_error {
-                                        IconName::TriangleAlert
-                                    } else {
-                                        IconName::Check
-                                    })
-                                    .size(if is_micro_h { px(11.) } else { px(13.) })
-                                    .flex_shrink_0()
-                                    .text_color(if is_error { c.danger } else { c.bullish }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c.foreground)
-                                        .child(msg),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("dismiss-toast-btn")
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .px_1()
-                                .py(px(0.5))
-                                .hover(|s| s.bg(c.muted.opacity(0.6)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.notification = None;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    Icon::new(IconName::Close)
-                                        .size(px(11.))
-                                        .text_color(c.foreground),
-                                ),
-                        ),
-                )
-            })
             // ── Main Body Station ────────────────────────────────────────────
             .child({
                 let is_spot = self.market_type == MarketType::Spot;
@@ -2239,9 +2165,9 @@ impl Render for ExecutionPanel {
                     .hover(|s| s.opacity(0.92))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             this.side = Side::Long;
-                            this.execute_order(cx);
+                            this.execute_order(window, cx);
                         }),
                     )
                     .child(
@@ -2298,7 +2224,7 @@ impl Render for ExecutionPanel {
                             .hover(|s| s.opacity(0.92))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.side = Side::Short;
                                     // Never default a spot sell above the
                                     // quantity actually held.
@@ -2308,7 +2234,7 @@ impl Render for ExecutionPanel {
                                             this.margin = cap;
                                         }
                                     }
-                                    this.execute_order(cx);
+                                    this.execute_order(window, cx);
                                 }),
                             )
                     })
@@ -2506,8 +2432,8 @@ impl Render for ExecutionPanel {
                             } else {
                                 "Reset Paper"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset_balance(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_balance(window, cx);
                             })),
                     ),
             )

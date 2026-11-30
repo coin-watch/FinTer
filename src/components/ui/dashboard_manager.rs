@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::TRASH_ICON;
+use super::toast;
 
 /// Events the explorer raises to `MainView`, which owns the filesystem and the
 /// editor tabs.
@@ -68,7 +69,6 @@ pub struct DashboardManager {
     filter_input: Option<gpui::Entity<InputState>>,
     rename_path: Option<String>,
     rename_input: Option<gpui::Entity<InputState>>,
-    pub error: Option<String>,
 }
 
 impl DashboardManager {
@@ -86,7 +86,6 @@ impl DashboardManager {
             filter_input: None,
             rename_path: None,
             rename_input: None,
-            error: None,
         }
     }
 
@@ -128,13 +127,7 @@ impl DashboardManager {
     }
 
     pub fn update_error(&mut self, err: String, cx: &mut Context<Self>) {
-        self.error = Some(err);
-        cx.notify();
-    }
-
-    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        cx.notify();
+        toast::error(err).always().push_ctx(cx);
     }
 
     pub fn set_active_module(&mut self, path: String, cx: &mut Context<Self>) {
@@ -1371,42 +1364,5 @@ impl Render for DashboardManager {
                     ),
             )
             .child(tree)
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .mx(px(8.0))
-                        .mb(px(8.0))
-                        .p(px(8.0))
-                        .min_w_0()
-                        .rounded(px(4.0))
-                        .bg(colors.danger.opacity(0.1))
-                        .border_1()
-                        .border_color(colors.danger.opacity(0.25))
-                        .flex()
-                        .items_start()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.0))
-                                .text_color(colors.danger)
-                                .child(error),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .text_color(colors.danger.opacity(0.8))
-                                .hover(|s| s.text_color(colors.danger))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.clear_error(cx)),
-                                )
-                                .child("✕"),
-                        ),
-                )
-            })
     }
 }

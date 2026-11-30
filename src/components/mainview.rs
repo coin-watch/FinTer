@@ -12,8 +12,10 @@ use crate::components::ui::delete_dashboard_dialog::{
 };
 use crate::components::ui::sidebar::{self, SidebarUserInfo};
 use crate::components::ui::title_bar::FinTerTitleBar;
+use crate::components::ui::toast::{self, Category, ToastPrefs};
 use crate::components::ui::update_banner::{UpdateBanner, UpdateBannerEvent};
 use crate::data::client::ApiClient;
+use crate::data::credits::CreditStore;
 use crate::data::models::{LayoutEntry, LayoutEntryKind, Module, SettingsData};
 use crate::data::pane_tree::PaneNode;
 use crate::data::theme::apply_theme;
@@ -25,14 +27,19 @@ use gpui::{Animation, AnimationExt as _, ease_out_quint};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     Render, StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, WindowControlArea,
-    div, px, relative, rgb,
+    div, px, relative,
 };
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::notification::NotificationType;
 use gpui_component::theme::ActiveTheme;
-use gpui_component::{Icon, IconName};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Singleton ids for the three persistent system toasts owned by `MainView`.
+struct UpdateToast;
+struct CreditToast;
+struct GuestToast;
 
 /// Process-wide handle to the main workspace, used by Agent `terminal`
 /// directives from any window.
@@ -244,6 +251,16 @@ pub struct MainView {
     /// Update notification banner entity
     update_banner: Option<Entity<UpdateBanner>>,
     update_check_started: bool,
+    /// Signature of the update state currently shown as a toast.
+    update_toast_signature: Option<String>,
+    /// Signature of the credit-exhausted state currently shown as a toast.
+    credit_toast_signature: Option<String>,
+    /// Whether the guest-session toast has been pushed this session.
+    guest_toast_shown: bool,
+    /// Whether the guest-session toast has been observed mounted (used to
+    /// distinguish a user dismissal from the first frame before the deferred
+    /// push runs).
+    guest_toast_seen: bool,
     /// Whether the guest "no data" banner has been dismissed for the current session.
     guest_banner_dismissed: bool,
 }
@@ -292,6 +309,10 @@ impl MainView {
             update_manager: Arc::new(UpdateManager::new()),
             update_banner: None,
             update_check_started: false,
+            update_toast_signature: None,
+            credit_toast_signature: None,
+            guest_toast_shown: false,
+            guest_toast_seen: false,
             guest_banner_dismissed: false,
         }
     }
@@ -800,6 +821,7 @@ impl MainView {
                         .unwrap_or(false);
                     apply_theme(&theme_name, dark_mode, cx);
                     self.user_settings = Some(settings);
+                    self.sync_toast_prefs(cx);
                     self.apply_update_channel(update_channel.as_deref(), cx);
                     if let Some(home) = &self.home_page {
                         if let Some(s) = &self.user_settings {
@@ -1076,6 +1098,7 @@ impl MainView {
                     );
                     apply_theme(&theme_name, dark_mode, cx);
                     self.user_settings = Some(settings);
+                    self.sync_toast_prefs(cx);
                 }
             }
         }
@@ -1917,6 +1940,7 @@ impl MainView {
         let mut settings = self.user_settings.clone().unwrap_or_default();
         mutate(&mut settings);
         self.user_settings = Some(settings.clone());
+        self.sync_toast_prefs(cx);
 
         let homes = self.live_home_targets(cx);
         for (_, home) in homes {
@@ -3432,6 +3456,7 @@ impl MainView {
             server_url: Some(server_url),
             ..Default::default()
         });
+        self.sync_toast_prefs(cx);
         if let Some(panel) = &self.alerts_panel {
             panel.update(cx, |panel, cx| panel.clear(cx));
         }
@@ -4192,6 +4217,7 @@ impl MainView {
                             .unwrap_or(false);
                         crate::data::theme::apply_theme(&theme_name, dark_mode, cx);
                         view.user_settings = Some(settings_clone.clone());
+                        view.sync_toast_prefs(cx);
                         view.apply_update_channel(settings_clone.update_channel.as_deref(), cx);
                         if let Some(home) = &view.home_page {
                             let settings = settings_clone.clone();
@@ -4361,6 +4387,7 @@ impl MainView {
                 settings_data.additional = existing.additional.clone();
             }
             self.user_settings = Some(settings_data.clone());
+            self.sync_toast_prefs(cx);
 
             self.apply_update_channel(settings_data.update_channel.as_deref(), cx);
 
@@ -4519,6 +4546,175 @@ impl MainView {
         self.update_banner = Some(banner);
     }
 
+    /// Propagate the persisted notification preferences into the toast global.
+    /// Called after every settings load/save/change so toggles gate toasts
+    /// immediately, defaulting to enabled when the field is absent.
+    fn sync_toast_prefs(&self, cx: &mut App) {
+        let prefs = self
+            .user_settings
+            .as_ref()
+            .map(|settings| ToastPrefs {
+                order: settings.enable_order_notifications.unwrap_or(true),
+                trade: settings.enable_trade_notifications.unwrap_or(true),
+                system: settings.enable_system_notifications.unwrap_or(true),
+            })
+            .unwrap_or_default();
+        toast::set_prefs(cx, prefs);
+    }
+
+    /// Notify the embedded update-toast entity so download progress repaints
+    /// without re-pushing the notification.
+    fn notify_update_toast(&self, cx: &mut Context<Self>) {
+        if let Some(banner) = &self.update_banner {
+            banner.update(cx, |_banner, cx| cx.notify());
+        }
+    }
+
+    /// Keep the update, credit and guest singleton toasts in sync with their
+    /// backing state. Runs from `Render` and only ever schedules pushes through
+    /// `window.defer`, never pushes inline.
+    fn sync_singleton_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ── Update state ────────────────────────────────────────────────
+        let state = self.update_manager.state();
+        let update_signature = match &state {
+            UpdateState::Idle | UpdateState::Checking => None,
+            UpdateState::Available(info) => Some(format!("available:{}", info.version)),
+            UpdateState::Downloading { version, .. } => Some(format!("downloading:{version}")),
+            UpdateState::ReadyToInstall { version, path } => {
+                Some(format!("ready:{version}:{path}"))
+            }
+            UpdateState::RestartRequired { version } => Some(format!("restart:{version}")),
+            UpdateState::Failed(message) => Some(format!("failed:{message}")),
+        };
+
+        match update_signature {
+            Some(signature) => {
+                if self.update_toast_signature.as_deref() != Some(signature.as_str())
+                    && let Some(banner) = self.update_banner.clone()
+                {
+                    let kind = match &state {
+                        UpdateState::Failed(_) => NotificationType::Error,
+                        UpdateState::ReadyToInstall { .. }
+                        | UpdateState::RestartRequired { .. } => NotificationType::Success,
+                        _ => NotificationType::Info,
+                    };
+                    let note = toast::singleton(Category::System, kind)
+                        .autohide(false)
+                        .singleton::<UpdateToast>()
+                        .content(move |_note, _window, _cx| banner.clone().into_any_element());
+                    if note.defer(window, cx) {
+                        self.update_toast_signature = Some(signature);
+                    }
+                }
+            }
+            None => {
+                if self.update_toast_signature.take().is_some() {
+                    toast::defer_clear::<UpdateToast>(window, cx);
+                }
+            }
+        }
+
+        // ── Credit exhaustion ───────────────────────────────────────────
+        match CreditStore::global_error() {
+            Some(info) => {
+                let signature = format!(
+                    "{}|{}|{}|{}",
+                    info.module, info.message, info.balance, info.required
+                );
+                if self.credit_toast_signature.as_deref() != Some(signature.as_str()) {
+                    let message = info.message.clone();
+                    let billing_url = info.billing_url.clone();
+                    let note = toast::singleton(Category::System, NotificationType::Error)
+                        .always()
+                        .autohide(false)
+                        .singleton::<CreditToast>()
+                        .title("Credits exhausted")
+                        .message(message)
+                        .action(move |_note, _window, _cx| {
+                            let billing_url = billing_url.clone();
+                            Button::new("credit-toast-manage")
+                                .label("Manage credits")
+                                .small()
+                                .primary()
+                                .on_click(move |_, _, _| {
+                                    CreditStore::open_billing_page(Some(&billing_url));
+                                })
+                        });
+                    if note.defer(window, cx) {
+                        self.credit_toast_signature = Some(signature);
+                    }
+                }
+            }
+            None => {
+                if self.credit_toast_signature.take().is_some() {
+                    toast::defer_clear::<CreditToast>(window, cx);
+                }
+            }
+        }
+
+        // ── Guest session (one-time per session) ────────────────────────
+        let current_page = self.current_page;
+        let show_guest = !self.is_authenticated
+            && !self.guest_banner_dismissed
+            && (current_page == Page::Home || current_page == Page::Dashboard)
+            && (!crate::data::client::is_api_url_configured()
+                || crate::data::gateway_registry::GatewayRegistry::global().fetch_failed());
+
+        if show_guest {
+            if !self.guest_toast_shown {
+                let no_api = !crate::data::client::is_api_url_configured();
+                let message = if no_api {
+                    "No API service URL configured. Remote market data streaming is disabled until an API endpoint is connected."
+                } else {
+                    "No data could be fetched from the configured API service. Check your connection or API URL in Settings."
+                };
+                let this = cx.entity().downgrade();
+                let note = toast::singleton(Category::System, NotificationType::Info)
+                    .autohide(false)
+                    .singleton::<GuestToast>()
+                    .title("Guest session")
+                    .message(message)
+                    .action(move |_note, _window, _cx| {
+                        let this = this.clone();
+                        Button::new("guest-toast-settings")
+                            .label("Configure in Settings")
+                            .small()
+                            .primary()
+                            .on_click(move |_, window, app| {
+                                if let Some(view) = this.upgrade() {
+                                    view.update(app, |view, cx| {
+                                        view.switch_page(Page::Settings);
+                                        view.guest_banner_dismissed = true;
+                                        view.guest_toast_shown = false;
+                                        view.guest_toast_seen = false;
+                                        cx.notify();
+                                    });
+                                }
+                                toast::clear::<GuestToast>(window, app);
+                            })
+                    });
+                if note.defer(window, cx) {
+                    self.guest_toast_shown = true;
+                    self.guest_toast_seen = false;
+                }
+            } else if !self.guest_toast_seen {
+                if toast::is_present::<GuestToast>(window, cx) {
+                    self.guest_toast_seen = true;
+                }
+            } else if !toast::is_present::<GuestToast>(window, cx) {
+                // The user closed it with the notification's built-in X, or it
+                // was replaced. Preserve the old one-time dismissal semantics.
+                self.guest_banner_dismissed = true;
+                self.guest_toast_shown = false;
+                self.guest_toast_seen = false;
+            }
+        } else if self.guest_toast_shown {
+            toast::defer_clear::<GuestToast>(window, cx);
+            self.guest_toast_shown = false;
+            self.guest_toast_seen = false;
+        }
+    }
+
     /// Apply a channel selected from the Settings UI and immediately install
     /// that channel's current build, even if it is older than the running one.
     fn select_update_channel(&mut self, cx: &mut Context<Self>) {
@@ -4583,7 +4779,14 @@ impl MainView {
                     .timer(std::time::Duration::from_millis(100))
                     .await;
                 let is_downloading = matches!(mgr.state(), UpdateState::Downloading { .. });
-                if this.update(cx, |_this, cx| cx.notify()).is_err() || !is_downloading {
+                if this
+                    .update(cx, |this, cx| {
+                        this.notify_update_toast(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                    || !is_downloading
+                {
                     break;
                 }
             }
@@ -4664,6 +4867,7 @@ impl MainView {
                 this.current_page = Page::Home;
                 this.dashboard_page = None;
                 this.user_settings = None;
+                this.sync_toast_prefs(cx);
                 this.active_module = None;
                 this.settings_page = None;
                 if let Some(panel) = &this.alerts_panel {
@@ -5141,6 +5345,8 @@ impl Render for MainView {
         // shared alert snapshot even when the sidebar has never been opened.
         self.ensure_alerts_panel(cx);
         self.ensure_update_banner(cx);
+        self.sync_toast_prefs(cx);
+        self.sync_singleton_toasts(window, cx);
         if let Some(panel) = self.alerts_panel.clone() {
             panel.update(cx, |panel, cx| {
                 panel.drain_notifications(window, cx);
@@ -5598,46 +5804,28 @@ impl Render for MainView {
                 "Profile"
             };
 
-            let settings_content = div()
-                .flex_1()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .when(
-                    !matches!(
-                        self.update_manager.state(),
-                        UpdateState::Idle | UpdateState::Checking
-                    ),
-                    |this| {
-                        if let Some(banner) = self.update_banner.as_ref() {
-                            this.child(banner.clone())
+            let settings_content = div().flex_1().overflow_hidden().flex().flex_col().child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .when(current_page == Page::Settings, |this| {
+                        if let Some(settings_page) = self.settings_page.as_ref() {
+                            this.child(settings_page.clone())
                         } else {
                             this
                         }
-                    },
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .when(current_page == Page::Settings, |this| {
-                            if let Some(settings_page) = self.settings_page.as_ref() {
-                                this.child(settings_page.clone())
-                            } else {
-                                this
-                            }
-                        })
-                        .when(current_page == Page::Profile, |this| {
-                            this.child(ProfilePage::build_element(
-                                self.api_client.get_session(),
-                                self.user_settings.clone(),
-                                self.account_summary.clone(),
-                                self.account_summary_loading,
-                                self.is_authenticated,
-                                cx,
-                            ))
-                        }),
-                );
+                    })
+                    .when(current_page == Page::Profile, |this| {
+                        this.child(ProfilePage::build_element(
+                            self.api_client.get_session(),
+                            self.user_settings.clone(),
+                            self.account_summary.clone(),
+                            self.account_summary_loading,
+                            self.is_authenticated,
+                            cx,
+                        ))
+                    }),
+            );
 
             if is_macos {
                 return div()
@@ -5771,105 +5959,6 @@ impl Render for MainView {
             .detach();
         }
 
-        // Determine if update banner should be visible
-        let show_update_banner = !matches!(
-            self.update_manager.state(),
-            UpdateState::Idle | UpdateState::Checking
-        );
-
-        // Inform user if guest session has no data fetched
-        let show_guest_banner = !self.is_authenticated
-            && !self.guest_banner_dismissed
-            && (current_page == Page::Home || current_page == Page::Dashboard)
-            && (!crate::data::client::is_api_url_configured()
-                || crate::data::gateway_registry::GatewayRegistry::global().fetch_failed());
-
-        let guest_banner = if show_guest_banner {
-            let no_api = !crate::data::client::is_api_url_configured();
-            let banner_msg = if no_api {
-                "Guest session: No API service URL configured. Remote market data streaming is disabled until an API endpoint is connected."
-            } else {
-                "Guest session: No data could be fetched from the configured API service. Check your connection or API URL in Settings."
-            };
-
-            Some(
-                div()
-                    .id("guest-no-data-banner")
-                    .w_full()
-                    .min_w_0()
-                    .px(px(16.0))
-                    .py(px(7.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .bg(rgb(0x1a2638))
-                    .border_b_1()
-                    .border_color(rgb(0x2a3e5c))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                Icon::new(IconName::Info)
-                                    .size(px(14.0))
-                                    .text_color(rgb(0x60a5fa))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x93c5fd))
-                                    .child("Guest Session:"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xbfdbfe))
-                                    .truncate()
-                                    .child(banner_msg),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("guest-configure-api-btn")
-                                    .label("Configure in Settings")
-                                    .xsmall()
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.switch_page(Page::Settings);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("guest-dismiss-banner-btn")
-                                    .icon(IconName::Close)
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.guest_banner_dismissed = true;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
         // Workspace-level Agent: a floating composer at the bottom and a
         // transcript pinned to the top-right. Both are absolutely positioned
         // children of the workspace body, so the pane grid keeps its full size.
@@ -5904,15 +5993,6 @@ impl Render for MainView {
             .flex_1()
             .overflow_hidden()
             .child(title_row)
-            .children(crate::components::ui::credit_alert::DashboardCreditBanner::render_opt())
-            .children(guest_banner)
-            .when(show_update_banner, |this| {
-                if let Some(banner) = self.update_banner.as_ref() {
-                    this.child(banner.clone())
-                } else {
-                    this
-                }
-            })
             .child(
                 div()
                     .flex_1()

@@ -1,3 +1,4 @@
+use crate::components::ui::toast;
 use crate::data::client::ApiClient;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -105,7 +106,9 @@ impl LoginPage {
                         cx.emit(AuthEvent::LoggedIn);
                     }
                     Err(e) => {
-                        this.error_message = Some(format!("{}", e));
+                        // Auth/server failures are action outcomes, not field
+                        // validation; surface them through the toast pipeline.
+                        toast::error(format!("{e}")).always().push_ctx(cx);
                     }
                 }
                 cx.notify();
@@ -134,7 +137,9 @@ impl LoginPage {
                         this.info_message = Some("Registration page opened in browser.".into());
                     }
                     Err(e) => {
-                        this.error_message = Some(format!("Could not open browser: {}", e));
+                        toast::error(format!("Could not open browser: {e}"))
+                            .always()
+                            .push_ctx(cx);
                     }
                 }
                 cx.notify();
@@ -183,7 +188,9 @@ impl LoginPage {
                         this.info_message = Some("Sign in cancelled.".into());
                     }
                     Err(e) => {
-                        this.error_message = Some(format!("Google sign in failed: {}", e));
+                        toast::error(format!("Google sign in failed: {e}"))
+                            .always()
+                            .push_ctx(cx);
                         this.info_message = None;
                     }
                 }

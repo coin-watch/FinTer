@@ -14,13 +14,17 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::notification::Notification;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::theme::ActiveTheme;
 
 use super::TRASH_ICON;
-use gpui_component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use super::toast;
+use gpui_component::{Disableable, Icon, Sizable, h_flex, v_flex};
+
+/// Singleton marker for the per-alert-log toast. Combined with the log id this
+/// makes re-draining the same log replace instead of stack.
+struct AlertLogToast;
 
 use crate::components::ui::ExchangeSelectItem;
 use crate::data::alerts::{Alert, AlertLog, AlertPayload, AlertStore};
@@ -779,12 +783,20 @@ impl AlertsPanel {
         for log in notifications {
             let style = condition_style(log.display_condition(), cx);
             let message = format!("{} {} {}", log.symbol, style.glyph, format_price(log.price));
-            let notification = match log.display_condition() {
-                "crossing_down" | "less_than" | "below" => Notification::warning(message),
-                _ => Notification::success(message),
+            let is_down = matches!(
+                log.display_condition(),
+                "crossing_down" | "less_than" | "below"
+            );
+            let toast = toast::alert(message)
+                .title("Price alert triggered")
+                .keyed::<AlertLogToast>(ElementId::Name(log.id.clone().into()));
+            let toast = if is_down {
+                toast.warning()
+            } else {
+                toast.success()
             };
             window.defer(cx, move |window, cx| {
-                window.push_notification(notification.title("Price alert triggered"), cx);
+                toast.push(window, cx);
             });
         }
     }
