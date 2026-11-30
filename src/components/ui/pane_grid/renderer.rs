@@ -79,10 +79,6 @@ pub struct OrderBookViewState {
     pub _bridge: std::sync::Arc<crate::data::bridge::Bridge>,
 }
 
-pub struct AgentViewState {
-    pub entity: Entity<crate::components::ui::agent_panel::AgentPanel>,
-}
-
 pub struct TapeViewState {
     pub exchange: String,
     pub symbol: String,
@@ -130,8 +126,6 @@ pub struct PaneGridRenderer {
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, TickerViewState>>>,
     pub orderbook_views:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, OrderBookViewState>>>,
-    pub agent_views:
-        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AgentViewState>>>,
     pub tape_views:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, TapeViewState>>>,
     pub execution_views:
@@ -154,11 +148,6 @@ pub struct PaneGridRenderer {
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, ClockViewState>>>,
     pub fear_greed_views:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, FearGreedViewState>>>,
-    /// Latest cross-dashboard snapshot, retained so Agent panes created after refresh receive it.
-    agent_context: Option<serde_json::Value>,
-    /// Id of the dashboard this grid renders, so Agent panes know their default
-    /// target for `ui` directives.
-    pub dashboard_id: Option<String>,
     pub timezone: String,
     /// Global setting; individual panels cannot bypass it.
     pub sound_alerts_enabled: bool,
@@ -764,9 +753,6 @@ impl PaneGridRenderer {
             orderbook_views: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
             )),
-            agent_views: std::rc::Rc::new(
-                std::cell::RefCell::new(std::collections::HashMap::new()),
-            ),
             tape_views: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
             execution_views: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
@@ -789,8 +775,6 @@ impl PaneGridRenderer {
             fear_greed_views: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
             )),
-            agent_context: None,
-            dashboard_id: None,
             timezone: "UTC".into(),
             sound_alerts_enabled: true,
         }
@@ -845,19 +829,6 @@ impl PaneGridRenderer {
         self.tree.as_ref().and_then(|tree| find(tree, pane_id))
     }
 
-    pub fn set_agent_context(&mut self, context: serde_json::Value, cx: &mut Context<Self>) {
-        self.agent_context = Some(context);
-        let snapshot = self
-            .agent_context
-            .clone()
-            .unwrap_or(serde_json::Value::Null);
-        for state in self.agent_views.borrow().values() {
-            state
-                .entity
-                .update(cx, |panel, _| panel.set_context(snapshot.clone()));
-        }
-    }
-
     pub fn set_tree(&mut self, tree: PaneNode, cx: &mut Context<Self>) {
         fn collect_modules(
             node: &PaneNode,
@@ -894,9 +865,6 @@ impl PaneGridRenderer {
         self.orderbook_views
             .borrow_mut()
             .retain(|id, _| modules.get(id).is_some_and(|m| m == "orderbook"));
-        self.agent_views
-            .borrow_mut()
-            .retain(|id, _| modules.get(id).is_some_and(|m| m == "agent"));
         self.tape_views.borrow_mut().retain(|id, _| {
             modules
                 .get(id)
@@ -958,7 +926,7 @@ impl PaneGridRenderer {
         let theme = cx.theme().clone();
         let colors = &theme.colors;
 
-        let modules: [(&str, &str, &str, &str); 12] = [
+        let modules: [(&str, &str, &str, &str); 11] = [
             (
                 "chart",
                 "Chart",
@@ -976,12 +944,6 @@ impl PaneGridRenderer {
                 "Order Book",
                 "Level 2 market depth & ladder",
                 "icons/sort-descending.svg",
-            ),
-            (
-                "agent",
-                "Agent",
-                "AI market assistant & cross-dashboard analysis",
-                "icons/cpu.svg",
             ),
             (
                 "trades",
@@ -1411,7 +1373,6 @@ impl PaneGridRenderer {
                 }
                 let suffix = match module_type.to_lowercase().as_str() {
                     "orderbook" => Some("OB"),
-                    "agent" => None,
                     "trades" | "tape" => Some("TRADES"),
                     "execution" | "tradedesk" => Some("DESK"),
                     _ => None,
@@ -1502,7 +1463,6 @@ impl PaneGridRenderer {
                                         "chart" => self.chart_views.borrow().get(&pane_id).map(|s| DragContent::Chart(s.entity.clone())),
                                         "ticker" => self.ticker_views.borrow().get(&pane_id).map(|s| DragContent::Ticker(s.entity.clone())),
                                         "orderbook" => self.orderbook_views.borrow().get(&pane_id).map(|s| DragContent::Orderbook(s.entity.clone())),
-                                        "agent" => self.agent_views.borrow().get(&pane_id).map(|s| DragContent::Agent(s.entity.clone())),
                                         "trades" | "tape" => self.tape_views.borrow().get(&pane_id).map(|s| DragContent::Tape(s.entity.clone())),
                                         "execution" | "tradedesk" => self.execution_views.borrow().get(&pane_id).map(|s| DragContent::Execution(s.entity.clone())),
                                         "positions" => self.positions_views.borrow().get(&pane_id).map(|s| DragContent::Positions(s.clone())),
@@ -1577,9 +1537,7 @@ impl PaneGridRenderer {
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(
-                                                    if module_type.eq_ignore_ascii_case("agent") {
-                                                        "Agent".to_string()
-                                                    } else if is_empty {
+                                                    if is_empty {
                                                         "Select Module".to_string()
                                                     } else if module_type.to_lowercase() == "time" || module_type.to_lowercase() == "clock" {
                                                         current_timezone.replace('/', ", ").replace('_', " ")
@@ -1841,7 +1799,6 @@ impl PaneGridRenderer {
                                             "orderbook" => "OrderBook",
                                             "trades" | "tape" => "Tape",
                                             "execution" | "tradedesk" => "Trade",
-                                            "agent" => "AI Agent",
                                             "watchlist" => "Watchlist",
                                             "positions" => "Positions",
                                             "marketcap" => "MarketCap",
@@ -2004,13 +1961,11 @@ impl PaneGridRenderer {
                                                 let current_exchange = current_exchange.clone();
                                                 let current_symbol = current_symbol.clone();
                                                 let current_timezone = current_timezone.clone();
-                                                let agent_views = self.agent_views.clone();
-                                                move |mut menu, _window, cx| {
+                                                move |mut menu, _window, _cx| {
                                                     let module_types = [
                                                         ("chart", "Chart"),
                                                         ("ticker", "Ticker"),
                                                         ("orderbook", "Order Book"),
-                                                        ("agent", "Agent"),
                                                         ("trades", "Trades / Tape"),
                                                         ("positions", "Positions"),
                                                         ("execution", "Trade Desk"),
@@ -2055,53 +2010,6 @@ impl PaneGridRenderer {
                                                                             update_pane_config(pane_id.clone(), "timezone", serde_json::Value::String(value.clone()), window, cx);
                                                                         }),
                                                                 );
-                                                            }
-                                                        }
-                                                        "agent" => {
-                                                            menu = menu.separator().label("Conversations");
-                                                            let current_conv_id = agent_views.borrow().get(&pane_id_cfg).and_then(|s| s.entity.read(cx).current_conversation_id());
-                                                            let is_new = current_conv_id.is_none();
-                                                            let agent_view = agent_views.borrow().get(&pane_id_cfg).map(|s| s.entity.clone());
-
-                                                            {
-                                                                let agent_view = agent_view.clone();
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new("New conversation")
-                                                                        .checked(is_new)
-                                                                        .on_click(move |_event, _window, cx| {
-                                                                            if let Some(agent) = &agent_view {
-                                                                                agent.update(cx, |panel, cx| panel.start_new_conversation(cx));
-                                                                            }
-                                                                        }),
-                                                                );
-                                                            }
-
-                                                            let saved = crate::data::agent::load_all_conversations();
-                                                            if saved.is_empty() {
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new("No past conversations")
-                                                                        .disabled(true),
-                                                                );
-                                                            } else {
-                                                                for conv in saved {
-                                                                    let conv_id = conv.id.clone();
-                                                                    let is_selected = current_conv_id.as_deref() == Some(&conv_id);
-                                                                    let label = if conv.title.trim().is_empty() {
-                                                                        format!("Chat ({})", conv.updated_at)
-                                                                    } else {
-                                                                        format!("{} ({})", conv.title, conv.updated_at)
-                                                                    };
-                                                                    let agent_view = agent_view.clone();
-                                                                    menu = menu.item(
-                                                                        gpui_component::menu::PopupMenuItem::new(label)
-                                                                            .checked(is_selected)
-                                                                            .on_click(move |_event, _window, cx| {
-                                                                                if let Some(agent) = &agent_view {
-                                                                                    agent.update(cx, |panel, cx| panel.load_conversation(&conv_id, cx));
-                                                                                }
-                                                                            }),
-                                                                    );
-                                                                }
                                                             }
                                                         }
                                                         "ticker" | "orderbook" | "trades" | "tape" | "execution" | "tradedesk" => {
@@ -2335,11 +2243,17 @@ impl PaneGridRenderer {
                                                 });
 
                                                 let precision = chart_precision_for(&exchange, &symbol);
+                                                // `1s` charts are ticker-only: the bridge deliberately
+                                                // skips REST history and kline reconciliation, so paging
+                                                // or refetching here would only burn metered requests.
+                                                let ticker_only = timeframe == "1s";
                                                 let chart_panel = cx.new(|cx| {
                                                     let mut panel = crate::components::ui::chart_panel::ChartPanel::new(feed, title, tf, cx);
                                                     panel.set_precision(precision);
-                                                    panel.on_load_more = Some(load_more);
-                                                    panel.on_refresh_latest = Some(refresh_latest);
+                                                    if !ticker_only {
+                                                        panel.on_load_more = Some(load_more);
+                                                        panel.on_refresh_latest = Some(refresh_latest);
+                                                    }
                                                     let grid = grid_entity.downgrade();
                                                     let pane = pane_id.clone();
                                                     panel.on_open_indicators = Some(std::sync::Arc::new(move |window, cx| {
@@ -2480,26 +2394,6 @@ impl PaneGridRenderer {
                                         }
                                         cached_panel(ent)
                                     }
-                                }
-                                "depth" | "agent" => {
-                                    let mut agent_map = self.agent_views.borrow_mut();
-                                    if !agent_map.contains_key(&pane_id) {
-                                        let panel = cx.new(|cx| crate::components::ui::agent_panel::AgentPanel::new(cx));
-                                        let dashboard_id = self.dashboard_id.clone();
-                                        panel.update(cx, |agent, _| {
-                                            agent.set_dashboard_id(dashboard_id);
-                                            agent.set_pane_id(Some(pane_id.clone()));
-                                            if let Some(context) = self.agent_context.clone() {
-                                                agent.set_context(context);
-                                            }
-                                        });
-                                        agent_map.insert(pane_id.clone(), AgentViewState { entity: panel });
-                                    }
-                                    let ent = agent_map.get(&pane_id).unwrap().entity.clone();
-                                    if !ent.read(cx).has_size(content_w, content_h) {
-                                        ent.update(cx, |p, _| p.set_size(content_w, content_h));
-                                    }
-                                    cached_panel(ent)
                                 }
                                 "trades" | "tape" => {
                                     let config = data.config.as_object();

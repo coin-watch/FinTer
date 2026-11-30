@@ -642,10 +642,42 @@ fn reanchor_live_open(buf: &mut [OhlcvCandle], live_ts: Option<i64>) -> bool {
     true
 }
 
+/// True when a candle is a single-price, zero-range bar.
+fn is_flat_candle(candle: &OhlcvCandle) -> bool {
+    (candle.high - candle.low).abs() <= f64::EPSILON
+        && (candle.open - candle.close).abs() <= f64::EPSILON
+}
+
+/// Reject an update that carries less information than the candle already in
+/// the buffer.
+///
+/// OHLCV volume is cumulative inside a bar. The gateway also seeds the bar it
+/// is currently forming with a flat snapshot (`open == high == low == close`,
+/// `volume == 0`), and sometimes delivers that seed after REST history has
+/// already stored the finalized bar. Accepting it would replace a complete
+/// candle with a flat placeholder, which is what made a freshly loaded chart
+/// break apart a few seconds later. A stale partial snapshot (lower volume,
+/// e.g. one served from the history cache) must not roll a finalized bar back
+/// either.
+fn incoming_is_fresher(existing: &OhlcvCandle, incoming: &OhlcvCandle) -> bool {
+    if !incoming.volume.is_finite() || incoming.volume < 0.0 {
+        return false;
+    }
+    if existing.volume.is_finite() && incoming.volume < existing.volume {
+        return false;
+    }
+    if incoming.volume == 0.0 && is_flat_candle(incoming) && !is_flat_candle(existing) {
+        return false;
+    }
+    true
+}
+
 /// Merge `incoming` candles into `buf`, which is kept sorted by timestamp.
 ///
 /// For each incoming candle:
-/// - If a candle with the same timestamp exists, overwrite it (live update).
+/// - If a candle with the same timestamp exists, overwrite it (live update)
+///   unless the incoming copy is an older/partial snapshot (see
+///   [`incoming_is_fresher`]).
 /// - Otherwise insert in sorted order.
 ///
 /// For the latest forming candle, preserves real-time ticker close price and
@@ -676,7 +708,12 @@ fn merge_candles(
                         live_c.high = live_c.high.max(tp);
                         live_c.low = live_c.low.min(tp);
                     }
-                    if candle.volume.is_finite() && candle.volume >= 0.0 {
+                    // Volume is cumulative; a seed snapshot with 0 volume must
+                    // not wipe the volume already accumulated for this bar.
+                    if candle.volume.is_finite()
+                        && candle.volume > 0.0
+                        && candle.volume > live_c.volume
+                    {
                         live_c.volume = candle.volume;
                     }
                     continue;
@@ -693,10 +730,13 @@ fn merge_candles(
                     live_c.high = live_c.high.max(candle.high).max(tp);
                     live_c.low = live_c.low.min(candle.low).min(tp);
                     live_c.close = tp;
-                    if candle.volume.is_finite() && candle.volume >= 0.0 {
+                    if candle.volume.is_finite()
+                        && candle.volume > 0.0
+                        && candle.volume > live_c.volume
+                    {
                         live_c.volume = candle.volume;
                     }
-                } else if buf[idx] != *candle {
+                } else if buf[idx] != *candle && incoming_is_fresher(&buf[idx], candle) {
                     buf[idx] = candle.clone();
                 }
             }
@@ -788,6 +828,154 @@ mod tests {
         let aligned = align_batch(&batch, 60_000, "1m");
         assert_eq!(aligned[0].timestamp, 60_000);
         assert_eq!(aligned[1].timestamp, 120_000);
+    }
+
+    #[test]
+    fn merge_ignores_flat_ws_seed_over_a_finalized_candle() {
+        // REST history already holds the finalized 01:54 bar.
+        let finalized = OhlcvCandle {
+            timestamp: 2_000,
+            open: 0.3782,
+            high: 0.3784,
+            low: 0.3781,
+            close: 0.3782,
+            volume: 874.06,
+        };
+        let mut buf = vec![
+            candle(1_000, 0.3778),
+            finalized,
+            OhlcvCandle {
+                timestamp: 3_000,
+                open: 0.3782,
+                high: 0.3783,
+                low: 0.3780,
+                close: 0.3781,
+                volume: 125.0,
+            },
+        ];
+
+        // The gateway snapshot seeds the bar it was forming with a flat,
+        // zero-volume placeholder and can arrive long after the bar closed.
+        let seed = OhlcvCandle {
+            timestamp: 2_000,
+            open: 0.3778,
+            high: 0.3778,
+            low: 0.3778,
+            close: 0.3778,
+            volume: 0.0,
+        };
+        merge_candles(&mut buf, &[seed], Some(3_000), Some(0.3781));
+
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf[1].close, 0.3782, "finalized close survives the seed");
+        assert_eq!(buf[1].high, 0.3784);
+        assert_eq!(buf[1].low, 0.3781);
+        assert_eq!(buf[1].volume, 874.06);
+        assert_eq!(buf[2].open, 0.3782, "live open stays anchored");
+    }
+
+    #[test]
+    fn merge_ignores_a_stale_partial_snapshot_with_lower_volume() {
+        // Cached "latest" response captured while 01:53 was still forming.
+        let final_candle = OhlcvCandle {
+            timestamp: 2_000,
+            open: 0.3775,
+            high: 0.3781,
+            low: 0.3775,
+            close: 0.3778,
+            volume: 21_431.68,
+        };
+        let mut buf = vec![
+            candle(1_000, 0.3778),
+            final_candle,
+            OhlcvCandle {
+                timestamp: 3_000,
+                open: 0.3778,
+                high: 0.3784,
+                low: 0.3781,
+                close: 0.3782,
+                volume: 200.0,
+            },
+        ];
+
+        let cached_partial = OhlcvCandle {
+            timestamp: 2_000,
+            open: 0.3775,
+            high: 0.3781,
+            low: 0.3775,
+            close: 0.3781,
+            volume: 20_787.09,
+        };
+        merge_candles(&mut buf, &[cached_partial], Some(3_000), Some(0.3782));
+
+        assert_eq!(buf[1].close, 0.3778, "partial snapshot cannot roll back");
+        assert_eq!(buf[1].volume, 21_431.68);
+        assert_eq!(buf[2].open, 0.3778, "live open stays anchored");
+    }
+
+    #[test]
+    fn merge_accepts_a_newer_snapshot_and_reanchors_the_next_open() {
+        let mut buf = vec![
+            candle(1_000, 0.3778),
+            OhlcvCandle {
+                timestamp: 2_000,
+                open: 0.3775,
+                high: 0.3781,
+                low: 0.3775,
+                close: 0.3781,
+                volume: 20_787.09,
+            },
+            OhlcvCandle {
+                timestamp: 3_000,
+                open: 0.3781,
+                high: 0.3784,
+                low: 0.3780,
+                close: 0.3782,
+                volume: 200.0,
+            },
+        ];
+
+        let finalized = OhlcvCandle {
+            timestamp: 2_000,
+            open: 0.3775,
+            high: 0.3781,
+            low: 0.3775,
+            close: 0.3778,
+            volume: 21_431.68,
+        };
+        merge_candles(&mut buf, &[finalized], Some(3_000), Some(0.3782));
+
+        assert_eq!(buf[1].close, 0.3778);
+        assert_eq!(buf[1].volume, 21_431.68);
+        assert_eq!(buf[2].open, 0.3778, "live open follows the finalized close");
+    }
+
+    #[test]
+    fn merge_does_not_reset_live_volume_with_a_zero_volume_seed() {
+        let mut buf = vec![
+            candle(1_000, 2.0),
+            OhlcvCandle {
+                timestamp: 2_000,
+                open: 2.0,
+                high: 2.2,
+                low: 1.9,
+                close: 2.1,
+                volume: 12.5,
+            },
+        ];
+        let seed = OhlcvCandle {
+            timestamp: 2_000,
+            open: 2.1,
+            high: 2.1,
+            low: 2.1,
+            close: 2.1,
+            volume: 0.0,
+        };
+        merge_candles(&mut buf, &[seed], Some(2_000), Some(2.1));
+
+        assert_eq!(buf[1].volume, 12.5);
+        assert_eq!(buf[1].high, 2.2);
+        assert_eq!(buf[1].low, 1.9);
     }
 
     #[test]

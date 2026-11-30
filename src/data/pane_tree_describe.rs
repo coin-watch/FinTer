@@ -168,9 +168,9 @@ mod tests {
                     },
                 }),
                 b: Box::new(PaneNode::Pane {
-                    id: "pane-agent".into(),
+                    id: "pane-newsfeed".into(),
                     data: ModuleData {
-                        module_type: Some("agent".into()),
+                        module_type: Some("newsfeed".into()),
                         config: serde_json::json!({}),
                     },
                 }),
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(panes[0].id, "pane-chart");
         assert_eq!(panes[0].path, "root/a");
         assert_eq!(panes[1].id, "pane-ticker");
-        assert_eq!(panes[2].id, "pane-agent");
+        assert_eq!(panes[2].id, "pane-newsfeed");
         assert_eq!(panes[2].path, "root/b/b");
     }
 
@@ -196,8 +196,8 @@ mod tests {
         assert_eq!(tree.resolve_pane_reference("pane-ticker").as_deref(), Some("pane-ticker"));
         assert_eq!(tree.resolve_pane_reference("#2").as_deref(), Some("pane-ticker"));
         assert_eq!(tree.resolve_pane_reference("2").as_deref(), Some("pane-ticker"));
-        assert_eq!(tree.resolve_pane_reference("pane 3").as_deref(), Some("pane-agent"));
-        assert_eq!(tree.resolve_pane_reference("agent").as_deref(), Some("pane-agent"));
+        assert_eq!(tree.resolve_pane_reference("pane 3").as_deref(), Some("pane-newsfeed"));
+        assert_eq!(tree.resolve_pane_reference("newsfeed").as_deref(), Some("pane-newsfeed"));
         assert_eq!(tree.resolve_pane_reference("pane-ch").as_deref(), Some("pane-chart"));
         assert_eq!(tree.resolve_pane_reference("nope"), None);
         assert_eq!(tree.resolve_pane_reference(""), None);
@@ -212,10 +212,9 @@ mod tests {
         assert_eq!(tree.resolve_split_reference("#9"), None);
     }
 
-    #[test]
-    /// The full Agent path: a fenced `ui` reply is parsed, each action's pane
-    /// reference is resolved against a real tree, and the mutation lands. This
-    /// covers the exact sequence the panel runs, minus the GPUI plumbing.
+    /// The full directive path: a fenced `ui` reply is parsed, each action's
+    /// pane reference is resolved against a real tree, and the mutation lands.
+    /// This covers the exact sequence the panel runs, minus the GPUI plumbing.
     #[test]
     fn reply_directives_resolve_and_mutate_a_real_tree() {
         use crate::data::pane_control::{parse_ui_actions_in_text, ParsedUiAction};

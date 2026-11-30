@@ -79,14 +79,7 @@ pub struct AgentPanel {
     context_bytes: usize,
     /// Inline chart entities keyed by message + segment + market identity.
     chart_views: std::collections::HashMap<String, Entity<AgentChart>>,
-    /// Id of the dashboard this pane lives in. Used as the default target for
-    /// `ui` directives that omit their `dashboard` selector.
-    dashboard_id: Option<String>,
-    /// Pane-grid id of this Agent module. Layout actions use it to protect the
-    /// pane (and its conversation) from being replaced or closed.
-    pane_id: Option<String>,
-    /// Whether the floating transcript is expanded. Only meaningful for the
-    /// workspace overlay instance; pane instances ignore it.
+    /// Whether the floating transcript is expanded.
     overlay_bubbles_visible: bool,
     /// Whether the floating composer is shown. Hiding it leaves the compact
     /// "Ask FinTer…" pill in the workspace.
@@ -144,21 +137,9 @@ impl AgentPanel {
             module_count: 0,
             context_bytes: 0,
             chart_views: std::collections::HashMap::new(),
-            dashboard_id: None,
-            pane_id: None,
             overlay_bubbles_visible: true,
             overlay_composer_visible: true,
         }
-    }
-
-    /// Records which dashboard this Agent pane belongs to, so layout directives
-    /// default to the dashboard the user is actually looking at.
-    pub fn set_dashboard_id(&mut self, dashboard_id: Option<String>) {
-        self.dashboard_id = dashboard_id;
-    }
-
-    pub fn set_pane_id(&mut self, pane_id: Option<String>) {
-        self.pane_id = pane_id;
     }
 
     /// Whether the floating transcript should be painted by the workspace.
@@ -546,22 +527,18 @@ impl AgentPanel {
         self.in_flight = None;
         self.request_epoch = self.request_epoch.wrapping_add(1);
         let epoch = self.request_epoch;
-        // Tell the model which surface is asking. The shared snapshot is built
-        // by MainView, so caller identity is attached here, per conversation.
+        // The Agent only runs as the workspace overlay, never inside a pane, so
+        // layout directives fall back to the dashboard under the cursor.
         if let Some(root) = context.as_object_mut() {
             root.insert(
                 "caller".to_string(),
                 serde_json::json!({
-                    "dashboard": self.dashboard_id.clone(),
-                    "pane": self.pane_id.clone(),
-                    "surface": if self.dashboard_id.is_none() { "workspace_overlay" } else { "pane" },
+                    "dashboard": null,
+                    "pane": null,
+                    "surface": "workspace_overlay",
                 }),
             );
         }
-        // Captured before the async task: layout and workspace directives need
-        // to know which dashboard/pane is asking, even if the panel moves.
-        let caller_dashboard = self.dashboard_id.clone();
-        let caller_pane = self.pane_id.clone();
         // Clear the visible editor immediately on every accepted submission,
         // rather than waiting for the asynchronous response to arrive.
         if let Some(input) = self.input.as_ref() {
@@ -779,25 +756,23 @@ impl AgentPanel {
                     let trade_receipts = crate::data::agent::execute_trades_in_reply(&text);
                     // Layout and workspace directives mutate whole entities, so
                     // they run in app scope first. Executing them inside the
-                    // panel's own update would re-enter `set_agent_context` on
-                    // this very entity when a command refreshes the snapshot.
+                    // panel's own update would re-enter the panel while a
+                    // command refreshes the workspace snapshot.
                     let (ui_receipts, terminal_receipts) = {
                         let text = text.clone();
-                        let caller_dashboard = caller_dashboard.clone();
-                        let caller_pane = caller_pane.clone();
                         cx.update(|cx| {
                             let terminal_receipts =
                                 crate::components::ui::terminal_control::execute_terminal_actions_in_reply(
                                     &text,
-                                    caller_dashboard.as_deref(),
-                                    caller_pane.as_deref(),
+                                    None,
+                                    None,
                                     cx,
                                 );
                             let ui_receipts =
                                 crate::components::ui::pane_control::execute_ui_actions_in_reply(
                                     &text,
-                                    caller_dashboard.as_deref(),
-                                    caller_pane.as_deref(),
+                                    None,
+                                    None,
                                     cx,
                                 );
                             (ui_receipts, terminal_receipts)

@@ -1,7 +1,7 @@
 //! OpenAI-compatible dashboard analysis and trading client with automatic model discovery.
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::data::models::OhlcvCandle;
 use crate::data::trade_store::{
@@ -47,7 +47,9 @@ fn conversations_file_path() -> Option<std::path::PathBuf> {
 
 /// Loads all saved conversations sorted from newest to oldest.
 pub fn load_all_conversations() -> Vec<ConversationRecord> {
-    let Some(path) = conversations_file_path() else { return Vec::new(); };
+    let Some(path) = conversations_file_path() else {
+        return Vec::new();
+    };
     let Ok(bytes) = std::fs::read(&path) else {
         // Also check if any legacy individual files exist in agent-history/ and import them
         let mut migrated = Vec::new();
@@ -58,29 +60,52 @@ pub fn load_all_conversations() -> Vec<ConversationRecord> {
                     if file_path.extension().and_then(|s| s.to_str()) == Some("json") {
                         if let Ok(data) = std::fs::read(&file_path) {
                             #[derive(serde::Deserialize)]
-                            struct LegacyMsg { prompt: String, response: String, #[serde(default)] failed: bool }
+                            struct LegacyMsg {
+                                prompt: String,
+                                response: String,
+                                #[serde(default)]
+                                failed: bool,
+                            }
                             if let Ok(msgs) = serde_json::from_slice::<Vec<LegacyMsg>>(&data) {
                                 if !msgs.is_empty() {
-                                    let id = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("migrated").to_string();
-                                    let title = msgs.first().map(|m| m.prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or(&m.prompt).chars().take(40).collect::<String>()).unwrap_or_else(|| "Past Conversation".into());
+                                    let id = file_path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("migrated")
+                                        .to_string();
+                                    let title = msgs
+                                        .first()
+                                        .map(|m| {
+                                            m.prompt
+                                                .lines()
+                                                .find(|l| !l.trim().is_empty())
+                                                .unwrap_or(&m.prompt)
+                                                .chars()
+                                                .take(40)
+                                                .collect::<String>()
+                                        })
+                                        .unwrap_or_else(|| "Past Conversation".into());
                                     let now = chrono::Local::now();
                                     migrated.push(ConversationRecord {
                                         id,
                                         title,
                                         updated_at: now.format("%b %d, %H:%M").to_string(),
                                         updated_at_ts: now.timestamp_millis(),
-                                        messages: msgs.into_iter().map(|m| ChatMessageRecord {
-                                            prompt: m.prompt,
-                                            response: m.response,
-                                            failed: m.failed,
-                                            timestamp: None,
-                                            // Legacy history is display-only: never replay
-                                            // past trade or layout directives on migration.
-                                            trade_receipts: Vec::new(),
-                                            ui_receipts: Vec::new(),
-                                            terminal_receipts: Vec::new(),
-                                            file_receipts: Vec::new(),
-                                        }).collect(),
+                                        messages: msgs
+                                            .into_iter()
+                                            .map(|m| ChatMessageRecord {
+                                                prompt: m.prompt,
+                                                response: m.response,
+                                                failed: m.failed,
+                                                timestamp: None,
+                                                // Legacy history is display-only: never replay
+                                                // past trade or layout directives on migration.
+                                                trade_receipts: Vec::new(),
+                                                ui_receipts: Vec::new(),
+                                                terminal_receipts: Vec::new(),
+                                                file_receipts: Vec::new(),
+                                            })
+                                            .collect(),
                                     });
                                 }
                             }
@@ -129,7 +154,8 @@ pub fn save_all_conversations(list: &[ConversationRecord]) -> Result<()> {
     let temporary = path.with_extension("tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
@@ -154,12 +180,16 @@ pub struct LocalConfig {
 }
 
 pub fn provider_config() -> LocalConfig {
-    let saved = dirs::config_dir().and_then(|p| std::fs::read(p.join("finter/agent_config.json")).ok())
+    let saved = dirs::config_dir()
+        .and_then(|p| std::fs::read(p.join("finter/agent_config.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<LocalConfig>(&bytes).ok());
     saved.unwrap_or_else(|| LocalConfig {
-        base_url: std::env::var("FINTER_AI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
+        base_url: std::env::var("FINTER_AI_BASE_URL")
+            .unwrap_or_else(|_| "https://api.openai.com/v1".into()),
         api_key: std::env::var("FINTER_AI_API_KEY").unwrap_or_default(),
-        model: std::env::var("FINTER_AI_MODEL").ok().filter(|m| !m.trim().is_empty()),
+        model: std::env::var("FINTER_AI_MODEL")
+            .ok()
+            .filter(|m| !m.trim().is_empty()),
     })
 }
 
@@ -171,18 +201,35 @@ pub fn save_selected_model(model: &str) -> Result<()> {
     save_provider_config(&config)
 }
 
+/// Remove the locally saved provider config. The Agent then falls back to
+/// environment variables (or the built-in default endpoint).
+pub fn clear_provider_config() -> Result<()> {
+    let path = dirs::config_dir()
+        .context("Local configuration directory unavailable")?
+        .join("finter/agent_config.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn save_provider_config(config: &LocalConfig) -> Result<()> {
     use std::io::Write;
-    let dir = dirs::config_dir().context("Local configuration directory unavailable")?.join("finter");
+    let dir = dirs::config_dir()
+        .context("Local configuration directory unavailable")?
+        .join("finter");
     std::fs::create_dir_all(&dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(dir.join("agent_config.json"))?;
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
@@ -196,7 +243,9 @@ pub async fn discover_models() -> Result<Vec<String>> {
     let key = if !cfg.api_key.trim().is_empty() {
         Some(cfg.api_key)
     } else {
-        std::env::var("FINTER_AI_API_KEY").ok().filter(|k| !k.trim().is_empty())
+        std::env::var("FINTER_AI_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
     };
     let raw_base = if !cfg.base_url.trim().is_empty() {
         cfg.base_url
@@ -246,7 +295,11 @@ pub async fn discover_models() -> Result<Vec<String>> {
     } else if let Some(arr) = value.get("models").and_then(Value::as_array) {
         // 2. Check Ollama or alternate `{ "models": [ ... ] }`
         for item in arr {
-            if let Some(id) = item.get("name").or_else(|| item.get("id")).and_then(Value::as_str) {
+            if let Some(id) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
                 models.push(id.to_string());
             } else if let Some(s) = item.as_str() {
                 models.push(s.to_string());
@@ -255,7 +308,11 @@ pub async fn discover_models() -> Result<Vec<String>> {
     } else if let Some(arr) = value.as_array() {
         // 3. Top-level array `[ { "id": ... } ]`
         for item in arr {
-            if let Some(id) = item.get("id").or_else(|| item.get("name")).and_then(Value::as_str) {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+            {
                 models.push(id.to_string());
             } else if let Some(s) = item.as_str() {
                 models.push(s.to_string());
@@ -268,7 +325,9 @@ pub async fn discover_models() -> Result<Vec<String>> {
     models.dedup();
 
     if models.is_empty() {
-        return Err(anyhow!("Provider returned no models. Check the API base URL and credentials in Settings, then refresh models."));
+        return Err(anyhow!(
+            "Provider returned no models. Check the API base URL and credentials in Settings, then refresh models."
+        ));
     }
 
     Ok(models)
@@ -358,7 +417,7 @@ The snapshot's `control` object lists every open dashboard with its `id`,
 `#2`, …), an `id`, a `type`, and its `config`. The `dashboards` array carries the
 market data and layouts for analysis. Address panes by `ref`, by `id`, by module type when
 exactly one pane has that type, or by a unique id prefix. Address dashboards by
-`id`, by `name`, with `"active"` (the dashboard this conversation lives in), or
+`id`, by `name`, with `"active"` (the dashboard under the cursor), or
 with `"all"` to apply the same change everywhere. Omitting `dashboard` targets
 the active dashboard.
 
@@ -409,11 +468,11 @@ Every action accepts `dashboard`. Emit one fenced block per action:
 ```
 
 ```ui
-{"action":"set_layout","dashboard":"active","layout":{"kind":"split","id":"root","axis":"vertical","ratio":0.7,"a":{"kind":"pane","id":"p1","data":{"type":"chart","config":{"exchange":"binance","symbol":"BTC/USDT","timeframe":"15m"}}},"b":{"kind":"pane","id":"p2","data":{"type":"agent","config":{}}}}}
+{"action":"set_layout","dashboard":"active","layout":{"kind":"split","id":"root","axis":"vertical","ratio":0.7,"a":{"kind":"pane","id":"p1","data":{"type":"chart","config":{"exchange":"binance","symbol":"BTC/USDT","timeframe":"15m"}}},"b":{"kind":"pane","id":"p2","data":{"type":"watchlist","config":{}}}}}
 ```
 
 Allowed actions:
-- set_module: replace a pane's module type and config. `module_type` is one of chart, ticker, orderbook, trades, execution, positions, watchlist, marketcap, newsfeed, time, feargreed, agent, empty.
+- set_module: replace a pane's module type and config. `module_type` is one of chart, ticker, orderbook, trades, execution, positions, watchlist, marketcap, newsfeed, time, feargreed, empty.
 - update_config: merge keys into a pane's existing config, keeping its module type.
 - split: split one pane in two. `axis` is `vertical` (side by side) or `horizontal` (stacked); default `vertical`.
 - split_matrix: replace one pane with an evenly distributed `rows` × `cols` grid of empty panes.
@@ -422,16 +481,15 @@ Allowed actions:
 - maximize / restore: show one pane full-bleed, or return to the full layout.
 - focus: make a pane the active pane.
 - resize: move a split divider. `ratio` is the share given to the first child, 0.1–0.9.
-- set_layout: replace an entire dashboard with a complete pane tree. The app keeps the existing agent pane even if the tree omits it.
+- set_layout: replace an entire dashboard with a complete pane tree.
 - apply_preset: build a ready-to-use terminal. Presets: trading, analysis, monitoring, execution, minimal. Optional `config` overrides exchange/symbol/timeframe for every market pane.
 
 Rules:
 - Only emit `ui` blocks when the user asks you to change, arrange, build, or clean up a layout. Never rearrange a dashboard speculatively.
 - Read the snapshot before acting: use the `ref`/`id` values that are actually present. If a reference does not resolve, do not invent one; report the failed receipt and ask the user to confirm the target.
-- The agent pane is protected. Never close it, swap it, convert it to another module, or omit it from a layout. The app preserves the pane and its conversation automatically; a blocked action returns a failed receipt.
 - Prefer several small actions (`split`, then `set_module` per pane) when editing an existing dashboard. Prefer `apply_preset` for "build me a trading terminal" requests, then `set_module`/`update_config` to refine it.
 - Use `set_layout` only for a custom tree. Keep it flat and readable: 2–8 panes is ideal, 12 is the hard maximum. Ratios outside 0.1–0.9 are clamped.
-- Supported module types: chart, ticker, orderbook, trades, watchlist, positions, execution, marketcap, newsfeed, time, feargreed, agent, empty. Unknown names become empty panes.
+- Supported module types: chart, ticker, orderbook, trades, watchlist, positions, execution, marketcap, newsfeed, time, feargreed, empty. Unknown names become empty panes.
 - Market panes inherit exchange/symbol/timeframe from the dashboard when omitted; chart panes also get an interval. Do not invent symbols.
 - After the blocks, say in one or two sentences what changed. The receipts are the authoritative record; never claim a change the receipts do not confirm.
 - A reply may combine `ui`, `terminal`, `trade`, and `chart` blocks.
@@ -471,7 +529,7 @@ Allowed actions:
 Rules:
 - Dashboard selectors accept a name, a workspace path, or "active". Use the `terminal.saved_dashboards` list from the snapshot; never invent a name.
 - A dashboard with `detached: true` is on its own screen. `open_dashboard` focuses that window, `close_tab` closes it, and `ui`/`set_market` address its panes normally.
-- `caller.dashboard` is the dashboard hosting this conversation (or null for the workspace overlay). Never delete, close, or rename it.
+- The Agent runs as a workspace overlay, so `caller.dashboard` is null. Never delete, close, or rename a dashboard unless the user explicitly asks for it.
 - `delete_dashboard` requires `confirm:true` AND an explicit user request to delete. Never delete the dashboard hosting this conversation.
 - Prefer one `terminal` block per action, in the order it should happen.
 - After the blocks, state what changed in one or two sentences. Receipts are authoritative.
@@ -542,7 +600,10 @@ fn shrink_context(context: &Value, budget: usize) -> Value {
             }
         }
     }
-    if serde_json::to_string(&trimmed).map(|s| s.len() <= budget).unwrap_or(false) {
+    if serde_json::to_string(&trimmed)
+        .map(|s| s.len() <= budget)
+        .unwrap_or(false)
+    {
         return trimmed;
     }
 
@@ -619,7 +680,9 @@ pub async fn analyze(prompt: &str, context: Value, selected_model: &str) -> Resu
     let key = if !cfg.api_key.trim().is_empty() {
         Some(cfg.api_key)
     } else {
-        std::env::var("FINTER_AI_API_KEY").ok().filter(|k| !k.trim().is_empty())
+        std::env::var("FINTER_AI_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
     };
     let raw_base = if !cfg.base_url.trim().is_empty() {
         cfg.base_url
@@ -650,7 +713,9 @@ pub async fn analyze(prompt: &str, context: Value, selected_model: &str) -> Resu
     }
     if serialized.len() > MAX_CONTEXT_BYTES {
         let mut end = MAX_CONTEXT_BYTES;
-        while !serialized.is_char_boundary(end) { end -= 1; }
+        while !serialized.is_char_boundary(end) {
+            end -= 1;
+        }
         serialized.truncate(end);
         serialized.push_str("…[truncated]");
     }
@@ -692,7 +757,9 @@ pub async fn analyze(prompt: &str, context: Value, selected_model: &str) -> Resu
     if !status.is_success() {
         let err_text = response.text().await.unwrap_or_default();
         let is_credits_error = status.as_u16() == 402
-            || (status.as_u16() == 429 && (err_text.to_lowercase().contains("quota") || err_text.to_lowercase().contains("credit")))
+            || (status.as_u16() == 429
+                && (err_text.to_lowercase().contains("quota")
+                    || err_text.to_lowercase().contains("credit")))
             || err_text.to_lowercase().contains("insufficient_quota")
             || err_text.to_lowercase().contains("insufficient_credits");
 
@@ -814,7 +881,9 @@ impl TradeAction {
     /// True when the action targets the live ledger.
     pub fn is_live(&self) -> bool {
         match self {
-            TradeAction::PlaceOrder { mode, .. } => parse_trading_mode(mode.as_deref()) == TradingMode::Live,
+            TradeAction::PlaceOrder { mode, .. } => {
+                parse_trading_mode(mode.as_deref()) == TradingMode::Live
+            }
             _ => false,
         }
     }
@@ -822,7 +891,17 @@ impl TradeAction {
     /// Validates the action before it touches the trade store.
     fn validate(&self) -> Result<()> {
         match self {
-            TradeAction::PlaceOrder { symbol, side, order_type, price, margin, leverage, mode, confirm, .. } => {
+            TradeAction::PlaceOrder {
+                symbol,
+                side,
+                order_type,
+                price,
+                margin,
+                leverage,
+                mode,
+                confirm,
+                ..
+            } => {
                 if symbol.trim().is_empty() {
                     return Err(anyhow!("Trade directive is missing a symbol."));
                 }
@@ -831,13 +910,24 @@ impl TradeAction {
                         "Invalid side '{side}': use buy, sell, long, or short."
                     ));
                 }
-                if let Some(order_type) = order_type.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                if let Some(order_type) = order_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
                     match order_type.to_ascii_lowercase().as_str() {
                         "market" | "limit" => {}
-                        other => return Err(anyhow!("Invalid order_type '{other}': use market or limit.")),
+                        other => {
+                            return Err(anyhow!(
+                                "Invalid order_type '{other}': use market or limit."
+                            ));
+                        }
                     }
                 }
-                if order_type.as_deref().map(|t| t.trim().eq_ignore_ascii_case("limit")).unwrap_or(false)
+                if order_type
+                    .as_deref()
+                    .map(|t| t.trim().eq_ignore_ascii_case("limit"))
+                    .unwrap_or(false)
                     && !price.map(|p| p.is_finite() && p > 0.0).unwrap_or(false)
                 {
                     return Err(anyhow!("Limit orders require a positive price."));
@@ -908,11 +998,13 @@ impl TradeActionResult {
             order_id: Some(order.id.clone()),
             symbol: Some(order.symbol.clone()),
             side: Some(side.to_string()),
-            order_type: Some(match order.order_type {
-                TradeOrderType::Market => "market",
-                TradeOrderType::Limit => "limit",
-            }
-            .to_string()),
+            order_type: Some(
+                match order.order_type {
+                    TradeOrderType::Market => "market",
+                    TradeOrderType::Limit => "limit",
+                }
+                .to_string(),
+            ),
             market_type: Some(order.market_type.as_str().to_string()),
             mode: Some(order.mode.as_str().to_lowercase()),
             status: Some(order.status.to_string()),
@@ -922,7 +1014,13 @@ impl TradeActionResult {
             leverage: Some(order.leverage),
             margin: Some(order.margin),
             pnl: None,
-            message: format!("{} {} {} @ {}", order.status, order.symbol, side.to_uppercase(), order.price),
+            message: format!(
+                "{} {} {} @ {}",
+                order.status,
+                order.symbol,
+                side.to_uppercase(),
+                order.price
+            ),
         }
     }
 
@@ -971,9 +1069,12 @@ pub fn execute_trade_directive(action: &TradeAction) -> Result<TradeActionResult
             mode,
             ..
         } => {
-            let side = parse_trade_side(side)
-                .ok_or_else(|| anyhow!("Invalid side '{side}'."))?;
-            let order_type = match order_type.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let side = parse_trade_side(side).ok_or_else(|| anyhow!("Invalid side '{side}'."))?;
+            let order_type = match order_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
                 Some(raw) if raw.eq_ignore_ascii_case("limit") => TradeOrderType::Limit,
                 _ => TradeOrderType::Market,
             };
@@ -1020,7 +1121,10 @@ pub fn execute_trade_directive(action: &TradeAction) -> Result<TradeActionResult
             .cancel_order(order_id.trim())
             .map(|order| TradeActionResult::from_order("cancel_order", &order))
             .map_err(|error| anyhow!("{error}")),
-        TradeAction::ClosePosition { pos_id, current_price } => {
+        TradeAction::ClosePosition {
+            pos_id,
+            current_price,
+        } => {
             let pos_id = pos_id.trim();
             let pnl = store
                 .positions
@@ -1037,7 +1141,10 @@ pub fn execute_trade_directive(action: &TradeAction) -> Result<TradeActionResult
                     }
                 });
             store
-                .close_position(pos_id, current_price.filter(|price| price.is_finite() && *price > 0.0))
+                .close_position(
+                    pos_id,
+                    current_price.filter(|price| price.is_finite() && *price > 0.0),
+                )
                 .map(|order| {
                     let mut result = TradeActionResult::from_order("close_position", &order);
                     result.pnl = pnl;
@@ -1140,13 +1247,23 @@ impl ChartRequest {
         self.end_ms = None;
         self.range_error = None;
 
-        if let Some(raw) = self.start.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+        if let Some(raw) = self
+            .start
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        {
             match parse_date_ms(raw, false) {
                 Some(ms) => self.start_ms = Some(ms),
                 None => self.range_error = Some(format!("Invalid chart start date: {raw}")),
             }
         }
-        if let Some(raw) = self.end.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+        if let Some(raw) = self
+            .end
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        {
             match parse_date_ms(raw, true) {
                 Some(ms) => self.end_ms = Some(ms),
                 None => self.range_error = Some(format!("Invalid chart end date: {raw}")),
@@ -1278,10 +1395,7 @@ fn normalize_chart_style(raw: &str) -> String {
 }
 
 pub(crate) fn normalize_exchange(raw: &str) -> String {
-    let exchange = raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace([' ', '-', '_'], "");
+    let exchange = raw.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
     match exchange.as_str() {
         "" => "binance".to_string(),
         "binancefutures" | "binanceusdm" => "binanceusdm".to_string(),
@@ -1453,9 +1567,7 @@ fn parse_segments(text: &str, receipts: &[TradeActionResult]) -> Vec<MessageSegm
         match closing {
             Some(close) => {
                 let segment = match kind {
-                    DirectiveFence::Chart => {
-                        parse_chart_request(&body).map(MessageSegment::Chart)
-                    }
+                    DirectiveFence::Chart => parse_chart_request(&body).map(MessageSegment::Chart),
                     DirectiveFence::Trade => parse_trade_action(&body).map(|action| {
                         let result = receipts.get(receipt_index).cloned();
                         receipt_index += 1;
@@ -1528,9 +1640,8 @@ pub fn execute_trade_directives_in_text(text: &str) -> Vec<(TradeAction, TradeAc
     parse_trade_directives_in_text(text)
         .into_iter()
         .map(|action| {
-            let result = execute_trade_directive(&action).unwrap_or_else(|error| {
-                TradeActionResult::failure(&action.action_name(), error)
-            });
+            let result = execute_trade_directive(&action)
+                .unwrap_or_else(|error| TradeActionResult::failure(&action.action_name(), error));
             (action, result)
         })
         .collect()
@@ -1646,10 +1757,8 @@ pub async fn fetch_chart_candles(request: &ChartRequest) -> Result<Vec<OhlcvCand
         return Err(anyhow!("{error}"));
     }
 
-    let mut config = crate::data::bridge::BridgeConfig::default_dev(
-        request.exchange(),
-        &request.symbol,
-    );
+    let mut config =
+        crate::data::bridge::BridgeConfig::default_dev(request.exchange(), &request.symbol);
     config.timeframe = request.timeframe().to_string();
 
     let interval_ms = crate::data::bridge::BridgeConfig::timeframe_to_ms(&config.timeframe).max(1);
@@ -1662,8 +1771,7 @@ pub async fn fetch_chart_candles(request: &ChartRequest) -> Result<Vec<OhlcvCand
             // "End only" means the requested number of candles ending there.
             let end = end.min(now);
             config.ohlcv_limit = request.candle_limit();
-            let mut candles =
-                crate::data::bridge::fetch_ohlcv_history(&config, Some(end)).await?;
+            let mut candles = crate::data::bridge::fetch_ohlcv_history(&config, Some(end)).await?;
             normalize_candles(&mut candles);
             candles.retain(|candle| candle.timestamp <= end);
             truncate_candles(&mut candles, request.candle_limit() as usize);
@@ -1679,9 +1787,7 @@ pub async fn fetch_chart_candles(request: &ChartRequest) -> Result<Vec<OhlcvCand
     };
 
     if start >= end {
-        return Err(anyhow!(
-            "The chart start date must be before the end date."
-        ));
+        return Err(anyhow!("The chart start date must be before the end date."));
     }
 
     let estimated = ((end - start) / interval_ms).max(0) + 1;
@@ -1793,7 +1899,10 @@ mod tests {
         let trimmed = shrink_context(&context, 4_000);
         // The control block must survive verbatim: it is how the model addresses panes.
         assert_eq!(trimmed["control"], context["control"]);
-        assert_eq!(trimmed["dashboards"][0]["layout"], context["dashboards"][0]["layout"]);
+        assert_eq!(
+            trimmed["dashboards"][0]["layout"],
+            context["dashboards"][0]["layout"]
+        );
         let kept = trimmed["dashboards"][0]["market_data"]["BTC/USDT"]
             .as_array()
             .expect("market data kept");
@@ -1815,7 +1924,10 @@ mod tests {
         let trimmed = shrink_context(&context, 400);
         assert_eq!(trimmed["control"], context["control"]);
         assert!(trimmed["dashboards"][0].get("market_data").is_none());
-        assert_eq!(trimmed["dashboards"][0]["layout"], context["dashboards"][0]["layout"]);
+        assert_eq!(
+            trimmed["dashboards"][0]["layout"],
+            context["dashboards"][0]["layout"]
+        );
     }
 
     #[test]
@@ -1855,10 +1967,22 @@ mod tests {
     #[test]
     fn clean_base_url_logic() {
         for (raw, expected) in [
-            ("https://api.openai.com/v1", "https://api.openai.com/v1/models"),
-            ("https://api.openai.com/v1/", "https://api.openai.com/v1/models"),
-            ("https://openrouter.ai/api/v1/chat/completions", "https://openrouter.ai/api/v1/models"),
-            ("http://localhost:11434/v1", "http://localhost:11434/v1/models"),
+            (
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/models",
+            ),
+            (
+                "https://api.openai.com/v1/",
+                "https://api.openai.com/v1/models",
+            ),
+            (
+                "https://openrouter.ai/api/v1/chat/completions",
+                "https://openrouter.ai/api/v1/models",
+            ),
+            (
+                "http://localhost:11434/v1",
+                "http://localhost:11434/v1/models",
+            ),
         ] {
             let clean = raw
                 .trim_end_matches('/')
@@ -1915,7 +2039,8 @@ mod tests {
         assert_eq!(request.candle_limit(), 200);
 
         let request: ChartRequest =
-            serde_json::from_str("{\"symbol\":\"BTC/USDT\",\"candles\":9999}").expect("valid request");
+            serde_json::from_str("{\"symbol\":\"BTC/USDT\",\"candles\":9999}")
+                .expect("valid request");
         assert_eq!(request.normalized().candle_limit(), 500);
 
         let request: ChartRequest =
@@ -2014,7 +2139,8 @@ mod tests {
         let complete = "Buying now.\n```trade\n{\"action\":\"place_order\",\"symbol\":\"BTC/USDT\"}\n```\nDone.";
         assert_eq!(strip_chart_directives(complete), "Buying now.\nDone.");
 
-        let agent_action = "```agent-action\n{\"action\":\"cancel_order\",\"order_id\":\"abc\"}\n```";
+        let agent_action =
+            "```agent-action\n{\"action\":\"cancel_order\",\"order_id\":\"abc\"}\n```";
         assert_eq!(strip_chart_directives(agent_action), "");
 
         let streaming = "Buying\n```trade\n{\"action\":\"place_";
@@ -2023,8 +2149,17 @@ mod tests {
 
     #[test]
     fn partial_fence_openers_do_not_flicker() {
-        for partial in ["Before\n``", "Before\n```", "Before\n```tra", "Before\n```agent-a"] {
-            assert_eq!(strip_chart_directives(partial), "Before\n", "input={partial}");
+        for partial in [
+            "Before\n``",
+            "Before\n```",
+            "Before\n```tra",
+            "Before\n```agent-a",
+        ] {
+            assert_eq!(
+                strip_chart_directives(partial),
+                "Before\n",
+                "input={partial}"
+            );
         }
         // A complete opener without a body yet hides the whole (empty) block.
         assert_eq!(strip_chart_directives("Before\n```trade"), "Before\n");
@@ -2066,7 +2201,17 @@ mod tests {
         )
         .expect("valid place_order");
         match &action {
-            TradeAction::PlaceOrder { symbol, side, order_type, price, margin, leverage, market_type, mode, .. } => {
+            TradeAction::PlaceOrder {
+                symbol,
+                side,
+                order_type,
+                price,
+                margin,
+                leverage,
+                market_type,
+                mode,
+                ..
+            } => {
                 assert_eq!(symbol, "btcusdt");
                 assert_eq!(side, "long");
                 assert_eq!(order_type.as_deref(), Some("limit"));
@@ -2082,7 +2227,8 @@ mod tests {
         assert!(!action.is_live());
 
         let cancel: TradeAction =
-            serde_json::from_str("{\"action\":\"cancel_order\",\"order_id\":\"abc123\"}").expect("valid cancel");
+            serde_json::from_str("{\"action\":\"cancel_order\",\"order_id\":\"abc123\"}")
+                .expect("valid cancel");
         assert_eq!(cancel.action_name(), "cancel_order");
 
         let close: TradeAction = serde_json::from_str(
@@ -2094,10 +2240,9 @@ mod tests {
 
     #[test]
     fn trade_action_validation_rejects_bad_input() {
-        let missing_symbol: TradeAction = serde_json::from_str(
-            "{\"action\":\"place_order\",\"side\":\"buy\",\"margin\":100}",
-        )
-        .expect("parses");
+        let missing_symbol: TradeAction =
+            serde_json::from_str("{\"action\":\"place_order\",\"side\":\"buy\",\"margin\":100}")
+                .expect("parses");
         assert!(missing_symbol.validate().is_err());
 
         let bad_side: TradeAction = serde_json::from_str(
@@ -2126,7 +2271,10 @@ mod tests {
         let reply = "Placing.\n```trade\n{\"action\":\"place_order\",\"symbol\":\"BTC/USDT\",\"side\":\"buy\",\"margin\":-5}\n```\nDone.";
         let segments = parse_message_segments(reply);
         assert_eq!(segments.len(), 3);
-        assert_eq!(segments[0], MessageSegment::Markdown("Placing.\n".to_string()));
+        assert_eq!(
+            segments[0],
+            MessageSegment::Markdown("Placing.\n".to_string())
+        );
         match &segments[1] {
             MessageSegment::Trade(action, result) => {
                 assert_eq!(action.action_name(), "place_order");
@@ -2159,7 +2307,9 @@ mod tests {
         let trades: Vec<_> = segments
             .iter()
             .filter_map(|segment| match segment {
-                MessageSegment::Trade(action, result) => Some((action.action_name(), result.clone())),
+                MessageSegment::Trade(action, result) => {
+                    Some((action.action_name(), result.clone()))
+                }
                 _ => None,
             })
             .collect();

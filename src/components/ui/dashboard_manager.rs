@@ -20,6 +20,8 @@ use gpui_component::{ActiveTheme, Icon, Sizable};
 use std::collections::HashSet;
 use std::path::Path;
 
+use super::TRASH_ICON;
+
 /// Events the explorer raises to `MainView`, which owns the filesystem and the
 /// editor tabs.
 pub enum DashboardManagerEvent {
@@ -900,7 +902,7 @@ fn layout_context_menu(
 
         menu.separator().item(
             PopupMenuItem::new(format!("Delete \"{name}\"…"))
-                .icon(Icon::default().path("icons/delete.svg"))
+                .icon(Icon::default().path(TRASH_ICON))
                 .on_click(menu_handler(panel.clone(), {
                     let path = path.clone();
                     let name = name.clone();
@@ -966,7 +968,7 @@ fn file_context_menu(
 
         menu.separator().item(
             PopupMenuItem::new(format!("Delete \"{name}\"…"))
-                .icon(Icon::default().path("icons/delete.svg"))
+                .icon(Icon::default().path(TRASH_ICON))
                 .on_click(menu_handler(panel.clone(), {
                     let path = path.clone();
                     let name = name.clone();
@@ -1041,7 +1043,7 @@ fn folder_context_menu(
 
         menu.separator().item(
             PopupMenuItem::new(format!("Delete Folder \"{name}\"…"))
-                .icon(Icon::default().path("icons/delete.svg"))
+                .icon(Icon::default().path(TRASH_ICON))
                 .on_click(menu_handler(panel.clone(), {
                     let path = path.clone();
                     let name = name.clone();

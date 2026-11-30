@@ -8,7 +8,6 @@ pub enum DragContent {
     Chart(Entity<crate::components::ui::chart_panel::ChartPanel>),
     Ticker(Entity<crate::components::ui::ticker_panel::TickerPanel>),
     Orderbook(Entity<crate::components::ui::orderbook_panel::OrderBookPanel>),
-    Agent(Entity<crate::components::ui::agent_panel::AgentPanel>),
     Tape(Entity<crate::components::ui::tape_panel::TapePanel>),
     Execution(Entity<crate::components::ui::execution_panel::ExecutionPanel>),
     Positions(Entity<crate::components::ui::positions_panel::PositionsPanel>),
@@ -26,7 +25,6 @@ impl DragContent {
             Self::Chart(entity) => entity.clone().into_any_element(),
             Self::Ticker(entity) => entity.clone().into_any_element(),
             Self::Orderbook(entity) => entity.clone().into_any_element(),
-            Self::Agent(entity) => entity.clone().into_any_element(),
             Self::Tape(entity) => entity.clone().into_any_element(),
             Self::Execution(entity) => entity.clone().into_any_element(),
             Self::Positions(entity) => entity.clone().into_any_element(),
@@ -69,11 +67,10 @@ impl Render for DragView {
         let theme = cx.theme();
         let is_market_module = matches!(
             self.module_type.to_lowercase().as_str(),
-            "chart" | "ticker" | "orderbook" | "agent" | "trades" | "tape" | "execution" | "tradedesk"
+            "chart" | "ticker" | "orderbook" | "trades" | "tape" | "execution" | "tradedesk"
         );
         let suffix = match self.module_type.to_lowercase().as_str() {
             "orderbook" => Some("OB"),
-            "agent" => Some("AGENT"),
             "trades" | "tape" => Some("TRADES"),
             "execution" | "tradedesk" => Some("DESK"),
             _ => None,

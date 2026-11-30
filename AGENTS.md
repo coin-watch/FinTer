@@ -1,0 +1,65 @@
+# FinTer
+
+Native desktop market terminal in Rust on GPUI. Local-first: Guest Mode works
+without an account or backend; layouts are user-owned files in a chosen folder;
+cloud sync is optional. Live crypto OHLCV, order books, trade tape, tickers,
+watchlists, market cap, Fear & Greed, and news.
+
+Backend-facing defaults point at CoinWatch staging (`https://staging.coinwat.ch`);
+override with `FINTER_API_URL`, `FINTER_REST_URL`, `FINTER_WS_URL`.
+
+## Layout
+
+- `src/main.rs`, `src/lib.rs` — bootstrap and module wiring.
+- `src/chart` — chart engine: types, drawings, indicators, interaction, layout,
+  model, persistence.
+- `src/data` — async feeds and services: candles, order book, trade tape,
+  tickers, alerts, credits, auth, layouts, settings, keyring, updater.
+- `src/components` — GPUI views; `pages/` has dashboard, home, settings, login,
+  profile, API management.
+- `gpui-patched/`, `gpui-component-patched/` — vendored patched dependencies.
+- `.worktrees/` — parallel feature worktrees (chart types, drawings, indicators,
+  interaction, perf, review). Check before editing chart/feed code.
+- `tests/` — chart perf and updater tests. `README.md`, `UPDATES.md`, `docs/`.
+
+## Commands
+
+```bash
+cargo run --release
+cargo test --workspace
+cargo fmt --check
+cargo clippy -- -D warnings
+```
+
+Default exchanges: Binance spot/USDⓈ-M/COIN-M, Bybit, OKX, KuCoin, KuCoin futures.
+Enable extras explicitly (`--features exchange-kraken,...`); `minimal` builds
+Binance only.
+
+## Rules
+
+- Rust 2024. Prefer small focused modules.
+- Never block the UI thread; network and heavy compute use tokio tasks and the
+  existing feed/channel patterns.
+- Feeds must handle reconnect, staleness, and empty/guest states. A missing backend
+  degrades to a clear empty state, never a panic or endless spinner.
+- Chart rendering is hot: avoid per-frame allocation, needless clones, and O(n²)
+  work on visible bars.
+- Layouts are user files: preserve unknown fields, never upload contents.
+- Tokens belong in the OS keyring; never log or persist secrets in plaintext.
+- Patched GPUI crates are forks. Edit only when required, keep it minimal, and
+  document it in the matching patches file.
+- Updater must keep: opt-in metadata URL, bounded download, required SHA-256,
+  user-controlled install and restart.
+
+## Verify and hand off
+
+Run `cargo test --workspace`, `cargo fmt --check`, and
+`cargo clippy -- -D warnings`. For UI-only changes, state what was visually
+verified and what was not. Update `README.md` / `UPDATES.md` when behavior,
+configuration, or release requirements change.
+
+## Agent
+
+Full role and working style: `.opencode/agents/finter.md`. For visual design —
+layout, panes, theming, spacing, type, and component polish — use
+`.opencode/agents/finter-designer.md`.

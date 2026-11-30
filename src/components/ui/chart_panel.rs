@@ -1472,10 +1472,12 @@ impl Render for ChartPanel {
             if self.last_completed_candle_ts > 0 && latest_ts > self.last_completed_candle_ts {
                 if let Some(refresh) = &self.on_refresh_latest {
                     let refresh = refresh.clone();
+                    let executor = cx.background_executor().clone();
                     cx.background_executor()
                         .spawn(async move {
-                            // Wait 1.5s for upstream exchange to finalize the closed bar
-                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            // Wait 1.5s for upstream exchange to finalize the closed
+                            // bar. GPUI's executor is not Tokio, so use its timer.
+                            executor.timer(std::time::Duration::from_millis(1500)).await;
                             refresh();
                         })
                         .detach();

@@ -10,6 +10,8 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::theme::ActiveTheme;
 
+use super::TRASH_ICON;
+
 /// User info for the sidebar avatar
 #[derive(Clone, Default)]
 pub struct SidebarUserInfo {
@@ -78,7 +80,7 @@ const OVERLAY_TOOLS: &[SidebarItem] = &[
     SidebarItem::new("crosshair", "icons/crosshair.svg", "Crosshair", None),
     SidebarItem::new("trend-line", "icons/trending-up.svg", "Trend Line", None),
     SidebarItem::new("magnet", "icons/magnet.svg", "Magnet", None),
-    SidebarItem::new("trash", "icons/delete.svg", "Delete", None),
+    SidebarItem::new("trash", TRASH_ICON, "Delete", None),
 ];
 
 /// Build a single icon button for the sidebar

@@ -1,10 +1,10 @@
 //! Cross-window dashboard registry and Agent-driven pane-grid control.
 //!
 //! Every open dashboard — whether it lives in a tab of the main window or in its
-//! own detached window — registers its `HomePage` here. The Agent module (which
-//! itself runs inside one of those dashboards) resolves a target dashboard from
-//! this registry and applies a [`UiAction`] to it directly, so a single Agent
-//! conversation can rearrange panes on any screen of the terminal.
+//! own detached window — registers its `HomePage` here. The workspace Agent
+//! resolves a target dashboard from this registry and applies a [`UiAction`] to
+//! it directly, so a single conversation can rearrange panes on any screen of
+//! the terminal.
 //!
 //! The registry lives in the component layer because it holds `WeakEntity`
 //! handles to `HomePage`; the wire types it consumes live in
@@ -14,8 +14,8 @@ use gpui::{AnyWindowHandle, App, Global, WeakEntity};
 use crate::components::pages::home::HomePage;
 use crate::data::pane_control::{ParsedUiAction, UiAction, UiActionResult, parse_axis};
 use crate::data::pane_layout::{
-    build_preset, config_for, ensure_agent_pane, find_agent_pane, find_pane, infer_base_config,
-    is_agent_type, normalize_layout, normalize_module_type, MAX_PANES, MAX_RATIO, MIN_RATIO,
+    build_preset, config_for, find_pane, infer_base_config, normalize_layout,
+    normalize_module_type, MAX_PANES, MAX_RATIO, MIN_RATIO,
 };
 use crate::data::pane_tree::{Axis, ModuleData, PaneNode};
 
@@ -154,7 +154,6 @@ pub fn dashboard_catalog(cx: &App) -> serde_json::Value {
                         "id": pane.id,
                         "type": pane.module_type,
                         "path": pane.path,
-                        "agent": is_agent_type(&pane.module_type),
                         "config": pane.config,
                     })
                 })
@@ -289,7 +288,7 @@ pub fn execute_ui_action(
 pub fn apply_action_to_grid(
     grid: &mut crate::components::ui::pane_grid::renderer::PaneGridRenderer,
     action: &UiAction,
-    caller_pane: Option<&str>,
+    _caller_pane: Option<&str>,
     cx: &mut gpui::Context<crate::components::ui::pane_grid::renderer::PaneGridRenderer>,
 ) -> UiActionResult {
     let name = action.action_name();
@@ -298,22 +297,6 @@ pub fn apply_action_to_grid(
     };
 
     let base = infer_base_config(&tree);
-    let agent_count = tree
-        .describe_panes()
-        .iter()
-        .filter(|pane| is_agent_type(&pane.module_type))
-        .count();
-    let is_agent_pane = |pane_id: &str| {
-        find_pane(&tree, pane_id)
-            .and_then(|data| data.module_type)
-            .map(|module_type| is_agent_type(&module_type))
-            .unwrap_or(false)
-    };
-    // The pane hosting this conversation must survive every action. With more
-    // than one agent pane, only the caller's pane is protected.
-    let protected_agent = |pane_id: &str| {
-        is_agent_pane(pane_id) && (caller_pane == Some(pane_id) || agent_count <= 1)
-    };
 
     // Resolve the pane reference once; every pane-scoped action needs it.
     let resolved_pane = action.pane().and_then(|reference| {
@@ -350,12 +333,6 @@ pub fn apply_action_to_grid(
         } => {
             let pane_id = resolved_pane.clone().unwrap_or_default();
             let module_type = normalize_module_type(module_type);
-            if protected_agent(&pane_id) && !is_agent_type(&module_type) {
-                return UiActionResult::failure(
-                    name,
-                    "The agent pane cannot be replaced while it is the only agent pane.",
-                );
-            }
             let requested_empty = config.is_null()
                 || config
                     .as_object()
@@ -497,12 +474,6 @@ pub fn apply_action_to_grid(
         }
         UiAction::Close { .. } => {
             let pane_id = resolved_pane.clone().unwrap_or_default();
-            if protected_agent(&pane_id) {
-                return UiActionResult::failure(
-                    name,
-                    "The agent pane cannot close itself. Open another agent pane first.",
-                );
-            }
             match tree.clone().remove_node(&pane_id) {
                 Some(updated) => {
                     grid.set_tree(updated, cx);
@@ -521,12 +492,6 @@ pub fn apply_action_to_grid(
             };
             if other == pane_id {
                 return UiActionResult::failure(name, "A pane cannot be swapped with itself.");
-            }
-            if is_agent_pane(&pane_id) || is_agent_pane(&other) {
-                return UiActionResult::failure(
-                    name,
-                    "Agent panes cannot be swapped; use set_module or update_config instead.",
-                );
             }
             let mut updated = tree.clone();
             if updated.swap_panes(&pane_id, &other) {
@@ -576,15 +541,8 @@ pub fn apply_action_to_grid(
                     if let Err(error) = normalize_layout(&mut updated, &base) {
                         return UiActionResult::failure(name, error);
                     }
-                    let agent = find_agent_pane(&tree, caller_pane);
-                    if let Err(error) = ensure_agent_pane(&mut updated, agent) {
-                        return UiActionResult::failure(name, error);
-                    }
                     grid.set_tree(updated, cx);
-                    UiActionResult::success(
-                        name,
-                        "Dashboard layout replaced; the agent pane was preserved.",
-                    )
+                    UiActionResult::success(name, "Dashboard layout replaced.")
                 }
                 Err(error) => UiActionResult::failure(
                     name,
@@ -595,10 +553,6 @@ pub fn apply_action_to_grid(
         UiAction::ApplyPreset { preset, config, .. } => match build_preset(preset, &base, config) {
             Ok(mut updated) => {
                 if let Err(error) = normalize_layout(&mut updated, &base) {
-                    return UiActionResult::failure(name, error);
-                }
-                let agent = find_agent_pane(&tree, caller_pane);
-                if let Err(error) = ensure_agent_pane(&mut updated, agent) {
                     return UiActionResult::failure(name, error);
                 }
                 grid.set_tree(updated, cx);

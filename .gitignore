@@ -49,3 +49,6 @@ patch_*.py
 rewrite_*.py
 gpui-docs.txt
 gpui-plot.txt
+
+# Local feature worktrees
+.worktrees/

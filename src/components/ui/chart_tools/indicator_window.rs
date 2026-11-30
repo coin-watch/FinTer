@@ -22,6 +22,7 @@ use gpui_component::{Icon, Sizable, h_flex, v_flex};
 
 use super::ChartPaneBinding;
 use crate::chart::model::{IndicatorCategory, IndicatorInstance, IndicatorKind};
+use crate::components::ui::TRASH_ICON;
 use crate::components::ui::chart_panel::ChartPanel;
 use crate::components::ui::pane_grid::renderer::PaneGridRenderer;
 
@@ -878,8 +879,13 @@ impl IndicatorWindow {
             "indicator-remove-{}",
             id
         ))))
-        .label(if confirming { "Remove?" } else { "Remove" })
+        .icon(Icon::default().path(TRASH_ICON))
         .xsmall()
+        .tooltip(if confirming {
+            "Confirm remove"
+        } else {
+            "Remove indicator"
+        })
         .when(confirming, |button| button.danger())
         .when(!confirming, |button| button.ghost())
         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {

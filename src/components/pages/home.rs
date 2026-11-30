@@ -42,21 +42,16 @@ impl HomePage {
     pub fn request_module_load(
         &mut self,
         module_json: serde_json::Value,
-        module_id: String,
+        _module_id: String,
         cx: &mut Context<Self>,
     ) {
-        // Stamp the dashboard identity onto the grid so Agent panes created
-        // inside it can default their `ui` directives to this dashboard.
-        self.pane_grid.update(cx, |grid, _| {
-            grid.dashboard_id = Some(module_id.clone());
-        });
         if let Ok(mut tree) = serde_json::from_value::<PaneNode>(module_json.clone()) {
-            // Migrate removed Depth panes to the replacement Agent module.
+            // Migrate removed Depth panes to an empty placeholder pane.
             fn migrate_depth(node: &mut PaneNode) {
                 match node {
                     PaneNode::Pane { data, .. } => {
                         if data.module_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("depth")) {
-                            data.module_type = Some("agent".into());
+                            data.module_type = Some("empty".into());
                         }
                     }
                     PaneNode::Split { a, b, .. } => { migrate_depth(a); migrate_depth(b); }

@@ -2117,31 +2117,8 @@ impl MainView {
             "terminal": terminal,
             "dashboards": dashboards,
         });
-        for home in homes.values() {
-            let grid = home.read(cx).pane_grid.clone();
-            grid.update(cx, |grid, cx| grid.set_agent_context(context.clone(), cx));
-        }
-        // Detached dashboards live in their own windows and are not in
-        // `dashboard_views`, but their Agent panes need the same snapshot so a
-        // conversation there can address every other dashboard too.
-        let detached: Vec<_> = cx
-            .try_global::<crate::components::ui::pane_control::DashboardRegistry>()
-            .map(|registry| {
-                registry
-                    .live()
-                    .into_iter()
-                    .filter(|target| target.detached)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for target in detached {
-            if let Some(home) = target.home.upgrade() {
-                let grid = home.read(cx).pane_grid.clone();
-                grid.update(cx, |grid, cx| grid.set_agent_context(context.clone(), cx));
-            }
-        }
         // The workspace-level Agent lives outside every dashboard, so it needs
-        // the same snapshot pushed directly.
+        // the snapshot pushed directly.
         self.agent_overlay_context = Some(context.clone());
         if let Some(panel) = self.agent_overlay_panel.clone() {
             panel.update(cx, |panel, _| panel.set_context(context));

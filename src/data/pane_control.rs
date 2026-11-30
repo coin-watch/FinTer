@@ -1,6 +1,6 @@
 //! Agent-driven pane-grid control: the wire format for `ui` directives.
 //!
-//! The Agent module emits fenced `ui` blocks in its replies. Each block is one
+//! The workspace Agent emits fenced `ui` blocks in its replies. Each block is one
 //! [`UiAction`] addressed at a dashboard (by id, name, `active`, or `all`). The
 //! component layer resolves the dashboard through the cross-window registry and
 //! applies the action, returning a [`UiActionResult`] receipt that is persisted

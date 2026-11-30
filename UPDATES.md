@@ -4,6 +4,10 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Chart live-candle reconciliation
+
+The candle feed no longer lets a late or partial gateway snapshot replace a bar that is already complete. OHLCV volume is cumulative within a bar, so an update with lower volume, or a flat zero-volume seed for a bar that already has a real range, is ignored; live volume now only grows. This fixes the case where a freshly loaded chart briefly showed correct history and then had its last bars flattened (or snapped back to a stale partial close), leaving a visible break between candles. The "latest" REST snapshot cache also dropped from five minutes to two seconds so it only coalesces panes that open together instead of replaying an in-progress bar long after it closed.
+
 ## Footprint chart style removed
 
 The chart Type menu is back to seven candle styles: Solid, Stroke, Up Stroke, Down Stroke, Heikin-Ashi, OHLC, and Area. The footprint renderer, its bid × ask/delta/volume lanes, POC/value-area/imbalance/summary footer, ticks-per-row settings, and the `footprint` live feed and history client have been removed from the desktop app.

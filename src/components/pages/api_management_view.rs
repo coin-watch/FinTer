@@ -1,15 +1,14 @@
 use crate::components::ui::ExchangeSelectItem;
-use crate::data::api_management::{
-    self, supported_api_exchanges, ExchangeCredential,
-};
+use crate::data::api_management::{self, ExchangeCredential, supported_api_exchanges};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
+    ActiveTheme, Icon, IconName, Sizable, Size,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
     select::{SearchableVec, Select, SelectDelegate, SelectEvent, SelectState},
-    v_flex, ActiveTheme, Icon, IconName, Sizable, Size,
+    v_flex,
 };
 
 pub struct ApiManagementView {
@@ -56,14 +55,14 @@ impl ApiManagementView {
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.label_input.is_none() {
             let input = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("e.g. Primary Trading, Scalper, Subaccount 1")
+                InputState::new(window, cx)
+                    .placeholder("e.g. Primary Trading, Scalper, Subaccount 1")
             });
             self.label_input = Some(input);
         }
         if self.api_key_input.is_none() {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Paste Exchange API Key")
-            });
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Paste Exchange API Key"));
             self.api_key_input = Some(input);
         }
         if self.api_secret_input.is_none() {
@@ -90,9 +89,8 @@ impl ApiManagementView {
             let delegate = SearchableVec::new(items);
             let selected_id = SharedString::from(self.selected_exchange.clone());
             let selected_index = delegate.position(&selected_id);
-            let select = cx.new(|cx| {
-                SelectState::new(delegate, selected_index, window, cx).searchable(true)
-            });
+            let select = cx
+                .new(|cx| SelectState::new(delegate, selected_index, window, cx).searchable(true));
             cx.subscribe(
                 &select,
                 |this, _entity, event: &SelectEvent<SearchableVec<ExchangeSelectItem>>, cx| {
@@ -273,7 +271,11 @@ impl ApiManagementView {
 
         let id_str = id.to_string();
         cx.spawn(async move |this, cx| {
-            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+            // GPUI's executor is not a Tokio runtime; use its timer instead of
+            // `tokio::time::sleep`, which would panic outside a Tokio context.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1800))
+                .await;
             _ = this.update(cx, |this, cx| {
                 if this.copied_id.as_deref() == Some(&id_str) {
                     this.copied_id = None;
@@ -509,7 +511,8 @@ impl Render for ApiManagementView {
                             Button::new("cancel-btn")
                                 .flex_shrink_0()
                                 .outline()
-                                .label("Close Editor")
+                                .icon(Icon::new(IconName::Close))
+                                .tooltip("Close editor")
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.cancel_edit(cx);
                                 }))
@@ -517,7 +520,8 @@ impl Render for ApiManagementView {
                             Button::new("add-key-btn")
                                 .flex_shrink_0()
                                 .primary()
-                                .label("+ Add Exchange Key")
+                                .icon(Icon::new(IconName::Plus))
+                                .tooltip("Add exchange key")
                                 .on_click(cx.listener(|this, _event, window, cx| {
                                     this.start_add(window, cx);
                                 }))
@@ -859,7 +863,8 @@ impl Render for ApiManagementView {
                                 .child(
                                     Button::new("cancel-form-btn")
                                         .outline()
-                                        .label("Cancel")
+                                        .icon(Icon::new(IconName::Close))
+                                        .tooltip("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_edit(cx);
                                         })),
@@ -867,10 +872,11 @@ impl Render for ApiManagementView {
                                 .child(
                                     Button::new("save-form-btn")
                                         .primary()
-                                        .label(if is_updating {
-                                            "Save & Update Key"
+                                        .icon(Icon::new(IconName::Check))
+                                        .tooltip(if is_updating {
+                                            "Save & update key"
                                         } else {
-                                            "Save & Encrypt Key"
+                                            "Save & encrypt key"
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.save_form(cx);
@@ -919,7 +925,8 @@ impl Render for ApiManagementView {
                         .child(
                             Button::new("add-first-key-btn")
                                 .primary()
-                                .label("+ Add Your First Exchange Key")
+                                .icon(Icon::new(IconName::Plus))
+                                .tooltip("Add your first exchange key")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_add(window, cx);
                                 })),
@@ -1116,7 +1123,8 @@ impl Render for ApiManagementView {
                                                     Button::new(SharedString::from(format!("edit-{}", cred.id)))
                                                         .flex_shrink_0()
                                                         .outline()
-                                                        .label("Edit")
+                                                        .icon(Icon::new(IconName::Settings2))
+                                                        .tooltip("Edit key")
                                                         .on_click(cx.listener(move |this, _, window, cx| {
                                                             this.start_edit(&id_for_edit, window, cx);
                                                         })),
@@ -1126,7 +1134,9 @@ impl Render for ApiManagementView {
                                                         let id_del_exec = id_for_del.clone();
                                                         Button::new(SharedString::from(format!("confirm-del-{}", cred.id)))
                                                             .flex_shrink_0()
-                                                            .label("Confirm Delete?")
+                                                            .danger()
+                                                            .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+                                                            .tooltip("Confirm delete key")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.delete_key(&id_del_exec, cx);
                                                             }))
@@ -1134,7 +1144,8 @@ impl Render for ApiManagementView {
                                                         Button::new(SharedString::from(format!("del-{}", cred.id)))
                                                             .flex_shrink_0()
                                                             .outline()
-                                                            .label("Delete")
+                                                            .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+                                                            .tooltip("Delete key")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.delete_confirm_id = Some(id_for_del.clone());
                                                                 cx.notify();
@@ -1188,7 +1199,12 @@ impl Render for ApiManagementView {
                                             Button::new(SharedString::from(format!("copy-{}", cred.id)))
                                                 .flex_shrink_0()
                                                 .outline()
-                                                .label(if is_copied { "Copied!" } else { "Copy Key" })
+                                                .icon(Icon::new(if is_copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                }))
+                                                .tooltip(if is_copied { "Copied!" } else { "Copy key" })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.copy_key(&id_for_copy, &key_for_copy, cx);
                                                 })),

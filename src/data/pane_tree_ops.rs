@@ -167,7 +167,7 @@ impl PaneNode {
 
         // Swap the module data, not the pane nodes. Pane ids are the renderer's
         // cache keys and the Agent's stable references; swapping ids silently
-        // moves live panels (including the Agent conversation) to new slots.
+        // moves live panels to new slots.
         let Some(data_a) = pane_data(self, id_a) else {
             return false;
         };

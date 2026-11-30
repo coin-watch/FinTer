@@ -18,6 +18,8 @@ use gpui_component::notification::Notification;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::theme::ActiveTheme;
+
+use super::TRASH_ICON;
 use gpui_component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
 
 use crate::components::ui::ExchangeSelectItem;
@@ -1163,7 +1165,7 @@ impl AlertsPanel {
                 ))
                 .child(icon_button(
                     SharedString::from(format!("delete-{}", alert.id)),
-                    "icons/delete.svg",
+                    TRASH_ICON,
                     "Delete alert",
                     colors.muted_foreground,
                     {
@@ -1547,7 +1549,7 @@ impl AlertsPanel {
                 let id = editor.id.clone().unwrap_or_default();
                 this.child(icon_button(
                     "alerts-editor-delete",
-                    "icons/delete.svg",
+                    TRASH_ICON,
                     "Delete alert",
                     colors.danger,
                     cx.listener(move |this, _event, _window, cx| {
@@ -1639,7 +1641,8 @@ impl AlertsPanel {
                                     Button::new("alerts-editor-confirm-delete")
                                         .danger()
                                         .xsmall()
-                                        .label("Delete")
+                                        .icon(Icon::default().path(TRASH_ICON))
+                                        .tooltip("Delete alert")
                                         .on_click(cx.listener(move |this, _event, _window, cx| {
                                             this.confirm_delete(&id, cx);
                                         })),

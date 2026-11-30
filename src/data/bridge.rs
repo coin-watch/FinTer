@@ -2002,12 +2002,16 @@ pub async fn fetch_ohlcv_history(
         }
     }
 
-    // A normal latest snapshot can be reused for five minutes; time-bounded
-    // chart gap-recovery history is intentionally kept for only 15 seconds.
+    // A "latest" snapshot contains the bar that is still forming, so it goes
+    // stale almost immediately: replaying a minutes-old copy after a candle
+    // closes rolls finalized OHLCV back to its partial shape and leaves a
+    // visible break between bars. Keep it only long enough to coalesce panes
+    // that open at the same time. Time-bounded gap-recovery pages are immutable
+    // and can be kept longer.
     let ttl = if until.is_some() {
         Duration::from_secs(15)
     } else {
-        Duration::from_secs(300)
+        Duration::from_secs(2)
     };
     if let Ok(mut cache) = history_request_cache().lock() {
         if cache.len() >= HISTORY_CACHE_MAX_ENTRIES {

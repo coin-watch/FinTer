@@ -29,6 +29,9 @@ pub mod watchlist_panel;
 use gpui::SharedString;
 use gpui_component::select::SelectItem;
 
+/// Trash-can icon used by destructive delete actions across FinTer.
+pub const TRASH_ICON: &str = "icons/trash.svg";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExchangeSelectItem {
     pub id: SharedString,

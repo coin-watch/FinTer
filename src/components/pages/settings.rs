@@ -9,11 +9,12 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::popover::Popover;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{
-    ActiveTheme,
+    ActiveTheme, Icon, IconName, h_flex,
     setting::{
         NumberFieldOptions, RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage,
         Settings,
     },
+    v_flex,
 };
 use std::sync::Arc;
 
@@ -27,6 +28,15 @@ const CLOUD_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_milli
 #[derive(Default)]
 struct CloudSyncState {
     generation: u64,
+}
+
+/// Local editor state for the AI provider card on the AI Agent settings page.
+#[derive(Default)]
+struct AgentProviderState {
+    editing: bool,
+    delete_confirm: bool,
+    /// `(is_error, message)` shown above the connected-provider card.
+    feedback: Option<(bool, String)>,
 }
 
 /// Commits draft values into the committed settings and schedules a debounced
@@ -190,6 +200,7 @@ impl Default for AppSettings {
             .cloned()
             .unwrap_or_default();
 
+        let agent_config = resolved_agent_config();
         Self {
             server_url: crate::data::client::default_api_url().into(),
             dark_mode: false,
@@ -211,12 +222,8 @@ impl Default for AppSettings {
             default_timezone: "UTC".into(),
             startup_tabs_mode: tab_preferences.startup_mode.as_str().into(),
             startup_tab_ids: tab_preferences.selected_tab_ids,
-            agent_base_url: std::env::var("FINTER_AI_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".into())
-                .into(),
-            agent_api_key: std::env::var("FINTER_AI_API_KEY")
-                .unwrap_or_default()
-                .into(),
+            agent_base_url: agent_config.base_url.into(),
+            agent_api_key: agent_config.api_key.into(),
             api_exchange: initial_ex.into(),
             api_key: initial_cred.api_key.into(),
             api_secret: initial_cred.api_secret.into(),
@@ -231,6 +238,7 @@ impl AppSettings {
         profile: crate::data::tab_settings::TabProfile,
     ) -> Self {
         let tab_preferences = crate::data::tab_settings::load(profile);
+        let agent_config = resolved_agent_config();
         Self {
             server_url: data
                 .server_url
@@ -275,12 +283,8 @@ impl AppSettings {
                 .into(),
             startup_tabs_mode: tab_preferences.startup_mode.as_str().into(),
             startup_tab_ids: tab_preferences.selected_tab_ids,
-            agent_base_url: std::env::var("FINTER_AI_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".into())
-                .into(),
-            agent_api_key: std::env::var("FINTER_AI_API_KEY")
-                .unwrap_or_default()
-                .into(),
+            agent_base_url: agent_config.base_url.into(),
+            agent_api_key: agent_config.api_key.into(),
             api_exchange: crate::data::api_management::load()
                 .first()
                 .map(|c| c.exchange.clone())
@@ -706,6 +710,7 @@ fn update_channel_selector(
         .flex_row()
         .flex_wrap()
         .items_center()
+        .justify_end()
         .gap(px(6.0))
         .w_full()
         .min_w_0();
@@ -744,6 +749,557 @@ fn update_channel_selector(
     row.into_any_element()
 }
 
+/// Load the connected provider into the editable settings draft.
+fn reload_agent_draft(settings: &Entity<AppSettings>, cx: &mut App) {
+    let config = resolved_agent_config();
+    settings.update(cx, |settings, _| {
+        settings.agent_base_url = config.base_url.into();
+        settings.agent_api_key = config.api_key.into();
+    });
+}
+
+/// Provider config with the same environment fallbacks that `analyze` applies,
+/// so this page lists the endpoint the Agent will actually call.
+fn resolved_agent_config() -> crate::data::agent::LocalConfig {
+    let mut config = crate::data::agent::provider_config();
+    if config.base_url.trim().is_empty() {
+        config.base_url = std::env::var("FINTER_AI_BASE_URL")
+            .unwrap_or_else(|_| "https://api.openai.com/v1".into());
+    }
+    if config.api_key.trim().is_empty() {
+        config.api_key = std::env::var("FINTER_AI_API_KEY").unwrap_or_default();
+    }
+    if config.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+        config.model = std::env::var("FINTER_AI_MODEL")
+            .ok()
+            .filter(|model| !model.trim().is_empty());
+    }
+    config
+}
+
+/// Friendly provider name derived from an OpenAI-compatible base URL.
+fn agent_provider_name(base_url: &str) -> String {
+    let lower = base_url.trim().to_lowercase();
+    let host = lower
+        .split("://")
+        .nth(1)
+        .unwrap_or(&lower)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+
+    if host.is_empty() {
+        "CUSTOM".to_string()
+    } else if host.contains("openrouter") {
+        "OPENROUTER".to_string()
+    } else if host.contains("openai") {
+        "OPENAI".to_string()
+    } else if host.contains("anthropic") || host.contains("claude") {
+        "ANTHROPIC".to_string()
+    } else if host.contains("groq") {
+        "GROQ".to_string()
+    } else if host.contains("9router") {
+        "9ROUTER".to_string()
+    } else if host.contains("ollama")
+        || host.contains("localhost")
+        || host.contains("127.0.0.1")
+        || host.contains("0.0.0.0")
+    {
+        "OLLAMA / LOCAL".to_string()
+    } else {
+        "CUSTOM".to_string()
+    }
+}
+
+/// Mask a stored AI API key down to its first and last four characters.
+fn mask_agent_key(key: &str) -> String {
+    let key = key.trim();
+    if key.is_empty() {
+        return "Not configured".to_string();
+    }
+
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••••••{tail}")
+}
+
+/// List of the AI endpoints FinTer is currently configured against, styled
+/// like the credential cards on the APIs Management page.
+fn connected_ai_providers(
+    settings: Entity<AppSettings>,
+    state: Entity<AgentProviderState>,
+    cx: &mut App,
+) -> AnyElement {
+    let config = resolved_agent_config();
+    let base_url = config.base_url.trim().to_string();
+    let api_key = config.api_key.trim().to_string();
+    let model = config.model.unwrap_or_default().trim().to_string();
+
+    let is_local = base_url.contains("localhost")
+        || base_url.contains("127.0.0.1")
+        || base_url.contains("0.0.0.0");
+    let is_connected = !base_url.is_empty() && (!api_key.is_empty() || is_local);
+
+    let delete_confirm = state.read(cx).delete_confirm;
+    let feedback = state.read(cx).feedback.clone();
+
+    let border_color = cx.theme().border;
+    let card_bg = cx.theme().background;
+    let text_muted = cx.theme().muted_foreground;
+    let text_primary = cx.theme().foreground;
+    let primary_color = cx.theme().primary;
+
+    let body = if !is_connected {
+        let add_settings = settings.clone();
+        let add_state = state.clone();
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .py(px(28.))
+            .px(px(20.))
+            .gap(px(10.))
+            .border_1()
+            .border_color(border_color)
+            .rounded(px(6.))
+            .bg(card_bg)
+            .child(
+                Icon::new(IconName::Bot)
+                    .size(px(28.))
+                    .text_color(text_muted),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_primary)
+                    .child("No AI Provider Connected"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(440.))
+                    .text_center()
+                    .text_xs()
+                    .text_color(text_muted)
+                    .child("Connect an OpenAI-compatible endpoint to let the Agent answer questions and control your workspace."),
+            )
+            .child(
+                Button::new("add-ai-provider")
+                    .primary()
+                    .icon(Icon::new(IconName::Plus))
+                    .tooltip("Add AI provider")
+                    .on_click(move |_, _, cx| {
+                        reload_agent_draft(&add_settings, cx);
+                        add_state.update(cx, |state, _| {
+                            state.editing = true;
+                            state.delete_confirm = false;
+                            state.feedback = None;
+                        });
+                        cx.refresh_windows();
+                    }),
+            )
+            .into_any_element()
+    } else {
+        let provider = agent_provider_name(&base_url);
+
+        let edit_settings = settings.clone();
+        let edit_state = state.clone();
+        let confirm_state = state.clone();
+        let delete_settings = settings.clone();
+        let delete_state = state.clone();
+
+        let status_badge = |label: &'static str| {
+            div()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(1.5))
+                .rounded(px(4.))
+                .bg(primary_color.opacity(0.08))
+                .border_1()
+                .border_color(primary_color.opacity(0.2))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(primary_color)
+                .child(label)
+        };
+        let status_line = |label: String, ok: bool| {
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .items_center()
+                .child(
+                    Icon::new(if ok { IconName::Check } else { IconName::Dash })
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(if ok { primary_color } else { text_muted }),
+                )
+                .child(label)
+        };
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .p(px(14.))
+            .rounded(px(6.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(border_color)
+            .gap(px(12.))
+            // Header: provider identity, status, and actions.
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(12.))
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(cx.theme().muted)
+                                    .child(
+                                        Icon::new(IconName::Bot)
+                                            .size(px(20.))
+                                            .text_color(primary_color),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .gap(px(8.))
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.))
+                                                    .bg(primary_color.opacity(0.12))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(primary_color)
+                                                    .child(provider),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .max_w_full()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(text_primary)
+                                                    .child("OpenAI-compatible provider"),
+                                            )
+                                            .child(status_badge("CONNECTED"))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.))
+                                                    .bg(cx.theme().muted)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_muted)
+                                                    .child("LOCAL 0600"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .gap_x(px(10.))
+                                            .gap_y(px(2.))
+                                            .items_center()
+                                            .flex_wrap()
+                                            .text_xs()
+                                            .text_color(text_muted)
+                                            .child(status_line(
+                                                "Endpoint Configured".to_string(),
+                                                !base_url.is_empty(),
+                                            ))
+                                            .child(status_line(
+                                                if api_key.is_empty() {
+                                                    "No API Key".to_string()
+                                                } else {
+                                                    "API Key Stored".to_string()
+                                                },
+                                                !api_key.is_empty(),
+                                            ))
+                                            .child(status_line(
+                                                if model.is_empty() {
+                                                    "No Model Selected".to_string()
+                                                } else {
+                                                    "Model Selected".to_string()
+                                                },
+                                                !model.is_empty(),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Button::new("edit-ai-provider")
+                                    .flex_shrink_0()
+                                    .outline()
+                                    .icon(Icon::new(IconName::Settings2))
+                                    .tooltip("Edit AI provider")
+                                    .on_click(move |_, _, cx| {
+                                        reload_agent_draft(&edit_settings, cx);
+                                        edit_state.update(cx, |state, _| {
+                                            state.editing = true;
+                                            state.delete_confirm = false;
+                                            state.feedback = None;
+                                        });
+                                        cx.refresh_windows();
+                                    }),
+                            )
+                            .child(if delete_confirm {
+                                Button::new("confirm-delete-ai-provider")
+                                    .flex_shrink_0()
+                                    .danger()
+                                    .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+                                    .tooltip("Confirm delete AI provider")
+                                    .on_click(move |_, _, cx| {
+                                        match crate::data::agent::clear_provider_config() {
+                                            Ok(()) => {
+                                                // SAFETY: GPUI mutates this process
+                                                // environment on its UI thread.
+                                                unsafe {
+                                                    std::env::remove_var("FINTER_AI_BASE_URL");
+                                                    std::env::remove_var("FINTER_AI_API_KEY");
+                                                    std::env::remove_var("FINTER_AI_MODEL");
+                                                }
+                                                let default_url = "https://api.openai.com/v1";
+                                                delete_settings.update(cx, |settings, _| {
+                                                    settings.agent_base_url = default_url.into();
+                                                    settings.agent_api_key = String::new().into();
+                                                });
+                                                delete_state.update(cx, |state, _| {
+                                                    state.editing = false;
+                                                    state.delete_confirm = false;
+                                                    state.feedback = Some((
+                                                        false,
+                                                        "AI provider disconnected.".to_string(),
+                                                    ));
+                                                });
+                                            }
+                                            Err(error) => {
+                                                delete_state.update(cx, |state, _| {
+                                                    state.feedback = Some((
+                                                        true,
+                                                        format!(
+                                                            "Could not remove AI provider: {error}"
+                                                        ),
+                                                    ));
+                                                });
+                                            }
+                                        }
+                                        cx.refresh_windows();
+                                    })
+                            } else {
+                                Button::new("delete-ai-provider")
+                                    .flex_shrink_0()
+                                    .outline()
+                                    .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+                                    .tooltip("Delete AI provider")
+                                    .on_click(move |_, _, cx| {
+                                        confirm_state.update(cx, |state, _| {
+                                            state.delete_confirm = true;
+                                            state.feedback = None;
+                                        });
+                                        cx.refresh_windows();
+                                    })
+                            }),
+                    ),
+            )
+            // Divider
+            .child(div().w_full().h_px().bg(border_color.opacity(0.5)))
+            // Connection details: endpoint, model, masked key.
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_muted)
+                                    .child("ENDPOINT:"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().muted.opacity(0.5))
+                                    .border_1()
+                                    .border_color(border_color.opacity(0.4))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(text_primary)
+                                    .child(base_url.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_muted)
+                                    .child("MODEL:"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_primary)
+                                    .child(if model.is_empty() {
+                                        "Not selected".to_string()
+                                    } else {
+                                        model.clone()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_muted)
+                                    .child("API KEY:"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().muted.opacity(0.5))
+                                    .border_1()
+                                    .border_color(border_color.opacity(0.4))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(text_primary)
+                                    .child(mask_agent_key(&api_key)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(10.))
+        .when_some(feedback, |this, (is_error, message)| {
+            this.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(4.))
+                    .gap(px(8.))
+                    .items_center()
+                    .bg(if is_error {
+                        cx.theme().danger.opacity(0.15)
+                    } else {
+                        cx.theme().accent.opacity(0.2)
+                    })
+                    .border_1()
+                    .border_color(if is_error {
+                        cx.theme().danger.opacity(0.4)
+                    } else {
+                        cx.theme().primary.opacity(0.4)
+                    })
+                    .child(
+                        Icon::new(if is_error {
+                            IconName::TriangleAlert
+                        } else {
+                            IconName::Check
+                        })
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(if is_error {
+                            cx.theme().danger
+                        } else {
+                            cx.theme().primary
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary)
+                            .child(message),
+                    ),
+            )
+        })
+        .child(body)
+        .into_any_element()
+}
+
 pub struct SettingsPage {
     settings: Entity<AppSettings>,
     committed: Entity<AppSettings>,
@@ -751,6 +1307,8 @@ pub struct SettingsPage {
     on_change: OnChangeFn,
     on_channel_selected: OnChangeFn,
     api_management: Entity<ApiManagementView>,
+    /// Edit/delete UI state for the connected AI provider.
+    agent_provider: Entity<AgentProviderState>,
     /// Live dashboard list used by the Tabs settings page.
     dashboards: Vec<(String, String)>,
 }
@@ -764,6 +1322,7 @@ impl SettingsPage {
             on_change: None,
             on_channel_selected: None,
             api_management: cx.new(|cx| ApiManagementView::new(cx)),
+            agent_provider: cx.new(|_| AgentProviderState::default()),
             dashboards: Vec::new(),
         }
     }
@@ -780,6 +1339,7 @@ impl SettingsPage {
             on_change: None,
             on_channel_selected: None,
             api_management: cx.new(|cx| ApiManagementView::new(cx)),
+            agent_provider: cx.new(|_| AgentProviderState::default()),
             dashboards: Vec::new(),
         }
     }
@@ -832,7 +1392,7 @@ impl SettingsPage {
         self.committed.read(cx).to_settings_data()
     }
 
-    fn build_settings(&self, _cx: &App) -> Settings {
+    fn build_settings(&self, cx: &App) -> Settings {
         let settings = self.settings.clone();
         let cloud = CloudSync {
             draft: self.settings.clone(),
@@ -845,7 +1405,7 @@ impl SettingsPage {
             .sidebar_width(px(260.))
             .page(self.build_appearance_page(settings.clone(), cloud.clone()))
             .page(self.build_network_page(settings.clone(), cloud.clone()))
-            .page(self.build_agent_page(settings.clone()))
+            .page(self.build_agent_page(settings.clone(), cx))
             .page(self.build_api_management_page(settings.clone()))
             .page(self.build_trading_page(settings.clone(), cloud.clone()))
             .page(self.build_alerts_page(settings.clone(), cloud.clone()))
@@ -910,44 +1470,154 @@ impl SettingsPage {
             )
     }
 
-    fn build_agent_page(&self, settings: Entity<AppSettings>) -> SettingPage {
-        let url_settings = settings.clone();
-        let key_settings = settings.clone();
-        let save_settings = settings.clone();
-        SettingPage::new("AI Agent")
-            .description("Configure the OpenAI-compatible provider. These values remain local and are never saved to the database.")
-            .group(SettingGroup::new().title("Provider")
-                .item(SettingItem::new("Base URL", SettingField::input(
-                    { let s=url_settings.clone(); move |cx| s.read(cx).agent_base_url.clone() },
-                    { let s=url_settings.clone(); move |v, cx| s.update(cx, |x,_| x.agent_base_url=v) },
-                )))
-                .item(SettingItem::new("API Key", SettingField::input(
-                    { let s=key_settings.clone(); move |cx| s.read(cx).agent_api_key.clone() },
-                    { let s=key_settings.clone(); move |v, cx| s.update(cx, |x,_| x.agent_api_key=v) },
-                )).description("Saved only on this machine; never sent to the FinTer database."))
-                .item(SettingItem::render(move |_, _, _cx| {
-                    let s=save_settings.clone();
-                    gpui_component::button::Button::new("save-agent-settings").label("Save Agent Settings")
-                        .on_click(move |_, _, cx| {
-                            let values=s.read(cx);
-                            let config = crate::data::agent::LocalConfig {
-                                base_url: values.agent_base_url.to_string(),
-                                api_key: values.agent_api_key.to_string(),
-                                // Preserve the model chosen in the Agent panel;
-                                // this page only edits the endpoint and key.
-                                model: crate::data::agent::provider_config().model,
-                            };
-                            if let Err(error) = crate::data::agent::save_provider_config(&config) {
-                                tracing::error!(?error, "Failed to save local Agent settings");
-                            }
-                            // SAFETY: GPUI mutates this process environment on its UI thread.
-                            unsafe {
-                                std::env::set_var("FINTER_AI_BASE_URL", values.agent_base_url.as_ref());
-                                std::env::set_var("FINTER_AI_API_KEY", values.agent_api_key.as_ref());
-                            }
-                            cx.refresh_windows();
-                        })
-                })))
+    fn build_agent_page(&self, settings: Entity<AppSettings>, cx: &App) -> SettingPage {
+        let editing = self.agent_provider.read(cx).editing;
+
+        let card_settings = settings.clone();
+        let card_state = self.agent_provider.clone();
+        let mut page = SettingPage::new("AI Agent")
+            .description("Manage the AI provider connected to FinTer. Edit the endpoint or remove the connection. These values remain local and are never saved to the database.")
+            .group(
+                SettingGroup::new()
+                    .title("Connected AI APIs")
+                    .item(SettingItem::render(move |_, _, cx| {
+                        connected_ai_providers(card_settings.clone(), card_state.clone(), cx)
+                    })),
+            );
+
+        if editing {
+            let url_settings = settings.clone();
+            let key_settings = settings.clone();
+            let save_settings = settings.clone();
+            let save_state = self.agent_provider.clone();
+            let cancel_settings = settings.clone();
+            let cancel_state = self.agent_provider.clone();
+
+            page = page.group(
+                SettingGroup::new()
+                    .title("Provider")
+                    .item(SettingItem::new(
+                        "Base URL",
+                        SettingField::input(
+                            {
+                                let s = url_settings.clone();
+                                move |cx| s.read(cx).agent_base_url.clone()
+                            },
+                            {
+                                let s = url_settings.clone();
+                                move |v, cx| s.update(cx, |x, _| x.agent_base_url = v)
+                            },
+                        ),
+                    ))
+                    .item(
+                        SettingItem::new(
+                            "API Key",
+                            SettingField::input(
+                                {
+                                    let s = key_settings.clone();
+                                    move |cx| s.read(cx).agent_api_key.clone()
+                                },
+                                {
+                                    let s = key_settings.clone();
+                                    move |v, cx| s.update(cx, |x, _| x.agent_api_key = v)
+                                },
+                            ),
+                        )
+                        .description(
+                            "Saved only on this machine; never sent to the FinTer database.",
+                        ),
+                    )
+                    .item(SettingItem::render(move |_, _, _cx| {
+                        let save_settings = save_settings.clone();
+                        let save_state = save_state.clone();
+                        let cancel_settings = cancel_settings.clone();
+                        let cancel_state = cancel_state.clone();
+
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_end()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(
+                                Button::new("cancel-agent-settings")
+                                    .outline()
+                                    .icon(Icon::new(IconName::Close))
+                                    .tooltip("Cancel")
+                                    .on_click(move |_, _, cx| {
+                                        reload_agent_draft(&cancel_settings, cx);
+                                        cancel_state.update(cx, |state, _| {
+                                            state.editing = false;
+                                            state.delete_confirm = false;
+                                            state.feedback = None;
+                                        });
+                                        cx.refresh_windows();
+                                    }),
+                            )
+                            .child(
+                                Button::new("save-agent-settings")
+                                    .primary()
+                                    .icon(Icon::new(IconName::Check))
+                                    .tooltip("Save AI provider")
+                                    .on_click(move |_, _, cx| {
+                                        let config = {
+                                            let values = save_settings.read(cx);
+                                            crate::data::agent::LocalConfig {
+                                                base_url: values.agent_base_url.to_string(),
+                                                api_key: values.agent_api_key.to_string(),
+                                                // Preserve the model chosen in the Agent
+                                                // panel; this page only edits the
+                                                // endpoint and key.
+                                                model: resolved_agent_config().model,
+                                            }
+                                        };
+
+                                        match crate::data::agent::save_provider_config(&config) {
+                                            Ok(()) => {
+                                                // SAFETY: GPUI mutates this process
+                                                // environment on its UI thread.
+                                                unsafe {
+                                                    std::env::set_var(
+                                                        "FINTER_AI_BASE_URL",
+                                                        &config.base_url,
+                                                    );
+                                                    std::env::set_var(
+                                                        "FINTER_AI_API_KEY",
+                                                        &config.api_key,
+                                                    );
+                                                }
+                                                save_state.update(cx, |state, _| {
+                                                    state.editing = false;
+                                                    state.delete_confirm = false;
+                                                    state.feedback = Some((
+                                                        false,
+                                                        "AI provider saved.".to_string(),
+                                                    ));
+                                                });
+                                            }
+                                            Err(error) => {
+                                                tracing::error!(
+                                                    ?error,
+                                                    "Failed to save local Agent settings"
+                                                );
+                                                save_state.update(cx, |state, _| {
+                                                    state.feedback = Some((
+                                                        true,
+                                                        format!(
+                                                            "Could not save AI provider: {error}"
+                                                        ),
+                                                    ));
+                                                });
+                                            }
+                                        }
+                                        cx.refresh_windows();
+                                    }),
+                            )
+                    })),
+            );
+        }
+
+        page
     }
 
     fn build_api_management_page(&self, _settings: Entity<AppSettings>) -> SettingPage {
@@ -1469,7 +2139,7 @@ impl Render for SettingsPage {
 mod tests {
     // Avoid `use super::*`: it re-exports `gpui::test` and shadows `#[test]`.
     use super::AppSettings;
-    use super::{move_startup_id_step, reorder_startup_id};
+    use super::{agent_provider_name, mask_agent_key, move_startup_id_step, reorder_startup_id};
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -1500,6 +2170,35 @@ mod tests {
         assert_eq!(order, ids(&["a", "b", "c"]));
         move_startup_id_step(&mut order, "c", 1);
         assert_eq!(order, ids(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn names_known_agent_providers() {
+        assert_eq!(agent_provider_name("https://api.openai.com/v1"), "OPENAI");
+        assert_eq!(
+            agent_provider_name("https://openrouter.ai/api/v1"),
+            "OPENROUTER"
+        );
+        assert_eq!(
+            agent_provider_name("http://localhost:11434/v1"),
+            "OLLAMA / LOCAL"
+        );
+        assert_eq!(
+            agent_provider_name("https://api.groq.com/openai/v1"),
+            "GROQ"
+        );
+        assert_eq!(
+            agent_provider_name("https://cw-router.example.net/v1"),
+            "CUSTOM"
+        );
+        assert_eq!(agent_provider_name(""), "CUSTOM");
+    }
+
+    #[test]
+    fn masks_agent_keys() {
+        assert_eq!(mask_agent_key(""), "Not configured");
+        assert_eq!(mask_agent_key("short"), "••••••••");
+        assert_eq!(mask_agent_key("sk-1234567890"), "sk-1••••••••7890");
     }
 
     #[test]
