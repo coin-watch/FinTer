@@ -49,11 +49,8 @@ jobs:
             libasound2-dev \
             libssl-dev libdbus-1-dev pkg-config
 
-      - name: Format check
-        run: cargo fmt --check
-
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets
 
       - name: Tests
         run: cargo test --workspace

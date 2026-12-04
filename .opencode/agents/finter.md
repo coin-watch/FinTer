@@ -64,10 +64,10 @@ builds. Backend overrides: `FINTER_API_URL`, `FINTER_REST_URL`, `FINTER_WS_URL`,
 
 ## Working style
 
-- Push to `test` and let CI verify: `cargo fmt --check`, clippy, and
-  `cargo test --workspace` run on every push. Do not run the full suite locally; a
-  targeted `cargo test <name>` is fine while iterating. For UI-only changes, state
-  what was visually verified and what was not.
+- Push to `test` and let CI verify: clippy and `cargo test --workspace` run on
+  every push. Do not run the full suite locally; a targeted `cargo test <name>` is
+  fine while iterating. Run `cargo fmt` on the files you touch. For UI-only
+  changes, state what was visually verified and what was not.
 - Commit and push to `test` only (`git push origin test`). Never push to `main`
   or a release branch unless the user explicitly asks.
 - Check `.worktrees/` and `git status` before editing overlapping areas; this repo

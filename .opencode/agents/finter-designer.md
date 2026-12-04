@@ -77,7 +77,7 @@ must look complete — never a half-finished shell.
 
 ## Verify and report
 
-Push to `test` and let CI run the Rust checks (`cargo fmt --check`, clippy,
+Push to `test` and let CI run the Rust checks (clippy and
 `cargo test --workspace`). Do not run the full suite locally. Commit and push to
 `test` only; never push to `main` or a release branch.
 
