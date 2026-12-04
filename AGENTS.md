@@ -53,10 +53,12 @@ Binance only.
 
 ## Verify and hand off
 
-Run `cargo test --workspace`, `cargo fmt --check`, and
-`cargo clippy -- -D warnings`. For UI-only changes, state what was visually
-verified and what was not. Update `README.md` / `UPDATES.md` when behavior,
-configuration, or release requirements change.
+Push to `test` and let CI verify: `.github/workflows/ci.yml` runs
+`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace` on every push. Do not run the full suite locally; a
+targeted `cargo test <name>` is fine while iterating. For UI-only changes, state
+what was visually verified and what was not. Update `README.md` / `UPDATES.md`
+when behavior, configuration, or release requirements change.
 
 ## Agent
 

@@ -77,11 +77,9 @@ must look complete — never a half-finished shell.
 
 ## Verify and report
 
-```bash
-cargo test --workspace
-cargo fmt --check
-cargo clippy -- -D warnings
-```
+Push to `test` and let CI run the Rust checks (`cargo fmt --check`, clippy,
+`cargo test --workspace`). Do not run the full suite locally. Commit and push to
+`test` only; never push to `main` or a release branch.
 
 Then state explicitly what was visually verified (which screens, light and dark,
 which states) and what was not. If you could not run the app, say so and describe
