@@ -107,6 +107,7 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_API_URL` | Backend API origin for account features and defaults. |
 | `FINTER_REST_URL` | REST market gateway; defaults to the API origin. |
 | `FINTER_WS_URL` | Optional WebSocket override; defaults to `wss://<api-origin>/ws`. |
+| `FINTER_OAUTH_URL` | Browser origin used for Google/Discord sign-in. Defaults to the API origin and refuses loopback/non-HTTPS origins; set this explicitly for local web sign-in. |
 | `FINTER_NEWS_API_URL` | News article API. |
 | `FINTER_NEWS_WS_URL` | News WebSocket stream. |
 | `FINTER_CAP_URL` | Market-cap snapshot URL; defaults to `<api-origin>/api/market-caps`. |

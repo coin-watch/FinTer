@@ -132,15 +132,31 @@ jobs:
 
       - name: Configure update endpoint
         shell: bash
+        env:
+          B2_PUBLIC_BASE_URL: ${{ secrets.B2_PUBLIC_BASE_URL }}
         run: |
+          base="${B2_PUBLIC_BASE_URL%/}"
           case "$GITHUB_REF" in
-            refs/heads/alpha) url="https://data.coinwat.ch/alpha/version.json" ;;
-            refs/heads/beta)  url="https://data.coinwat.ch/beta/version.json" ;;
-            refs/tags/v*)     url="https://data.coinwat.ch/latest/version.json" ;;
-            *)                url="" ;;
+            refs/heads/alpha) channel="alpha" ;;
+            refs/heads/beta)  channel="beta" ;;
+            refs/tags/v*)     channel="latest" ;;
+            *)                channel="" ;;
           esac
+          if [ -n "$channel" ]; then
+            if [ -z "$base" ]; then
+              echo "::error::B2_PUBLIC_BASE_URL must be configured to publish releases"
+              exit 1
+            fi
+            case "$base" in
+              https://*) ;;
+              *) echo "::error::B2_PUBLIC_BASE_URL must be an HTTPS origin"; exit 1 ;;
+            esac
+            url="$base/$channel/version.json"
+          else
+            url=""
+          fi
           echo "FINTER_VERSION_URL=$url" >> "$GITHUB_ENV"
-          echo "Update endpoint: ${url:-<disabled>}"
+          echo "Update endpoint: ${channel:+configured for $channel}${channel:-<disabled>}"
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
@@ -161,16 +177,11 @@ jobs:
               actual=$(env -u FINTER_VERSION_URL "$binary" --print-update-url)
             fi
             if [ "$actual" != "$FINTER_VERSION_URL" ]; then
-              echo "::error::Update endpoint mismatch: expected '$FINTER_VERSION_URL', got '$actual'"
-              echo "Generated version_url.rs files:"
-              find "target/${{ matrix.target }}/release/build" -name version_url.rs \
-                -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \; || true
-              echo "URL strings found in binary:"
-              strings "$binary" | grep -oE 'https://[^"[:space:]]+' | sort -u | head -20 || true
+              echo "::error::Update endpoint embedded in $binary does not match the configured metadata URL"
               ls -l "$binary"
               exit 1
             fi
-            echo "Embedded update endpoint: $actual"
+            echo "Embedded update endpoint matches the configured metadata URL"
           else
             echo "Update checks disabled for this build"
           fi

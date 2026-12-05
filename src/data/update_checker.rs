@@ -8,37 +8,62 @@ const CHECK_INTERVAL_SECS: u64 = 60 * 60;
 /// Fetch the latest version info from the remote version.json endpoint.
 ///
 /// Blocking — run from a background thread via `tokio_runtime().block_on(...)`.
-pub fn fetch_latest_version() -> Result<VersionInfo> {
+pub fn fetch_latest_version() -> Result<Option<VersionInfo>> {
     let url = crate::data::version::version_check_url();
     if url.trim().is_empty() {
-        return Err(CoinWatchError::UpdateCheck(
-            "No update URL configured".into(),
-        ));
+        return Ok(None);
     }
     fetch_version_metadata(&url)
 }
 
-async fn fetch_version_metadata_async(url: String) -> Result<VersionInfo> {
+/// A missing metadata object means the channel has no published build yet,
+/// not that the update check itself failed.
+fn is_missing_metadata_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE
+}
+
+async fn fetch_version_metadata_async(url: String) -> Result<Option<VersionInfo>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| CoinWatchError::UpdateCheck(format!("HTTP client error: {e}")))?;
     let response = client
-        .get(url)
-        .header("User-Agent", format!("FinTer/{}", crate::data::version::APP_VERSION))
-        .send().await
+        .get(&url)
+        .header(
+            "User-Agent",
+            format!("FinTer/{}", crate::data::version::APP_VERSION),
+        )
+        .send()
+        .await
         .map_err(|e| CoinWatchError::UpdateCheck(format!("Network error: {e}")))?;
-    if !response.status().is_success() {
-        return Err(CoinWatchError::UpdateCheck(format!("HTTP {}", response.status())));
+    if is_missing_metadata_status(response.status()) {
+        tracing::warn!(
+            "update_checker: no version metadata published at {} (HTTP {})",
+            url,
+            response.status()
+        );
+        return Ok(None);
     }
-    response.json().await.map_err(|e| CoinWatchError::UpdateCheck(format!("Invalid version metadata: {e}")))
+    if !response.status().is_success() {
+        return Err(CoinWatchError::UpdateCheck(format!(
+            "HTTP {}",
+            response.status()
+        )));
+    }
+    response
+        .json()
+        .await
+        .map(Some)
+        .map_err(|e| CoinWatchError::UpdateCheck(format!("Invalid version metadata: {e}")))
 }
 
-fn fetch_version_metadata(url: &str) -> Result<VersionInfo> {
+fn fetch_version_metadata(url: &str) -> Result<Option<VersionInfo>> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| CoinWatchError::UpdateCheck(format!("Invalid version URL: {e}")))?;
     if parsed.scheme() != "https" {
-        return Err(CoinWatchError::UpdateCheck("Version URL must use HTTPS".into()));
+        return Err(CoinWatchError::UpdateCheck(
+            "Version URL must use HTTPS".into(),
+        ));
     }
     crate::data::client::tokio_runtime().block_on(fetch_version_metadata_async(parsed.to_string()))
 }
@@ -54,8 +79,7 @@ fn is_update_available(
     if allow_any_version {
         // Explicit channel switches may upgrade or downgrade. A same-version
         // rebuild is only useful when the build id actually differs.
-        return remote != current
-            || (remote_build.is_some() && remote_build != current_build);
+        return remote != current || (remote_build.is_some() && remote_build != current_build);
     }
 
     remote.is_newer_than(current)
@@ -82,7 +106,9 @@ pub fn check_for_update_with(allow_any_version: bool) -> Result<Option<VersionIn
         return Ok(None);
     }
     let channel = crate::data::version::selected_channel();
-    let info = fetch_latest_version()?;
+    let Some(info) = fetch_latest_version()? else {
+        return Ok(None);
+    };
     let current = crate::data::version::SemVer::parse(crate::data::version::APP_VERSION)
         .ok_or_else(|| CoinWatchError::UpdateCheck("Invalid current app version".into()))?;
     let remote = crate::data::version::SemVer::parse(&info.version)
@@ -94,20 +120,31 @@ pub fn check_for_update_with(allow_any_version: bool) -> Result<Option<VersionIn
         allow_any_version,
         &remote,
         info.build_id.as_deref(),
-    ) { return Ok(None); }
-    let url = info.download_url_for_current_platform()
+    ) {
+        return Ok(None);
+    }
+    let url = info
+        .download_url_for_current_platform()
         .ok_or_else(|| CoinWatchError::UpdateCheck("No download for current platform".into()))?;
-    let checksum = info.checksum_for_current_platform()
+    let checksum = info
+        .checksum_for_current_platform()
         .ok_or_else(|| CoinWatchError::UpdateCheck("Missing required checksum".into()))?;
     validate_download_metadata(url, checksum)?;
     Ok(Some(info))
 }
 
 fn validate_download_metadata(url: &str, checksum: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| CoinWatchError::UpdateCheck(format!("Invalid download URL: {e}")))?;
-    if parsed.scheme() != "https" { return Err(CoinWatchError::UpdateCheck("Download URL must use HTTPS".into())); }
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| CoinWatchError::UpdateCheck(format!("Invalid download URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(CoinWatchError::UpdateCheck(
+            "Download URL must use HTTPS".into(),
+        ));
+    }
     if checksum.len() != 64 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CoinWatchError::UpdateCheck("Checksum must be 64 hexadecimal characters".into()));
+        return Err(CoinWatchError::UpdateCheck(
+            "Checksum must be 64 hexadecimal characters".into(),
+        ));
     }
     Ok(())
 }
@@ -215,22 +252,52 @@ mod tests {
         let current = SemVer::parse("0.1.0").unwrap();
         let remote = SemVer::parse("0.1.0").unwrap();
         assert!(is_update_available(
-            &current, Some("old-sha"), UpdateChannel::Alpha, false, &remote, Some("new-sha")
+            &current,
+            Some("old-sha"),
+            UpdateChannel::Alpha,
+            false,
+            &remote,
+            Some("new-sha")
         ));
         assert!(is_update_available(
-            &current, Some("old-sha"), UpdateChannel::Beta, false, &remote, Some("new-sha")
+            &current,
+            Some("old-sha"),
+            UpdateChannel::Beta,
+            false,
+            &remote,
+            Some("new-sha")
         ));
         assert!(!is_update_available(
-            &current, Some("new-sha"), UpdateChannel::Alpha, false, &remote, Some("new-sha")
+            &current,
+            Some("new-sha"),
+            UpdateChannel::Alpha,
+            false,
+            &remote,
+            Some("new-sha")
         ));
         assert!(!is_update_available(
-            &current, Some("old-sha"), UpdateChannel::Stable, false, &remote, Some("new-sha")
+            &current,
+            Some("old-sha"),
+            UpdateChannel::Stable,
+            false,
+            &remote,
+            Some("new-sha")
         ));
         assert!(is_update_available(
-            &current, Some("old-sha"), UpdateChannel::Stable, true, &remote, Some("new-sha")
+            &current,
+            Some("old-sha"),
+            UpdateChannel::Stable,
+            true,
+            &remote,
+            Some("new-sha")
         ));
         assert!(!is_update_available(
-            &current, Some("old-sha"), UpdateChannel::Alpha, false, &remote, None
+            &current,
+            Some("old-sha"),
+            UpdateChannel::Alpha,
+            false,
+            &remote,
+            None
         ));
     }
 
@@ -241,17 +308,47 @@ mod tests {
         let newer = SemVer::parse("0.3.0").unwrap();
 
         assert!(is_update_available(
-            &current, Some("sha"), UpdateChannel::Stable, true, &older, Some("old-sha")
+            &current,
+            Some("sha"),
+            UpdateChannel::Stable,
+            true,
+            &older,
+            Some("old-sha")
         ));
         assert!(is_update_available(
-            &current, Some("sha"), UpdateChannel::Stable, true, &newer, Some("new-sha")
+            &current,
+            Some("sha"),
+            UpdateChannel::Stable,
+            true,
+            &newer,
+            Some("new-sha")
         ));
         assert!(!is_update_available(
-            &current, Some("sha"), UpdateChannel::Stable, false, &older, Some("old-sha")
+            &current,
+            Some("sha"),
+            UpdateChannel::Stable,
+            false,
+            &older,
+            Some("old-sha")
         ));
         assert!(!is_update_available(
-            &current, Some("sha"), UpdateChannel::Stable, true, &current, Some("sha")
+            &current,
+            Some("sha"),
+            UpdateChannel::Stable,
+            true,
+            &current,
+            Some("sha")
         ));
+    }
+
+    #[test]
+    fn missing_metadata_is_not_an_error() {
+        assert!(is_missing_metadata_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(is_missing_metadata_status(reqwest::StatusCode::GONE));
+        assert!(!is_missing_metadata_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(!is_missing_metadata_status(reqwest::StatusCode::OK));
     }
 
     #[test]

@@ -15,15 +15,67 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Public web origin used for links on the loopback callback page.
-/// Falls back to the production site when the app has no server configured.
-fn web_origin(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        "https://coinwat.ch".to_string()
-    } else {
-        trimmed.to_string()
+/// Reduce an absolute HTTP(S) URL to its ASCII origin.
+fn parse_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw.trim().trim_end_matches('/')).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
     }
+    Some(url.origin().ascii_serialization())
+}
+
+fn oauth_origin_override() -> Option<String> {
+    let raw = std::env::var("FINTER_OAUTH_URL").ok()?;
+    let origin = parse_origin(&raw);
+    if origin.is_none() {
+        tracing::warn!("ignoring invalid FINTER_OAUTH_URL");
+    }
+    origin
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.ends_with(".localhost")
+}
+
+/// Public web origin used for the browser leg of native sign-in and for links
+/// on the loopback callback page.
+///
+/// A random `127.0.0.1:<port>` loopback listener is a valid final handoff, but
+/// it must never be the origin Google/Supabase is asked to redirect to. Use the
+/// configured public HTTPS origin; local development can opt into a non-public
+/// origin explicitly with `FINTER_OAUTH_URL`.
+fn resolve_web_origin(base_url: &str) -> String {
+    resolve_web_origin_with(base_url, oauth_origin_override().as_deref())
+}
+
+fn resolve_web_origin_with(base_url: &str, override_origin: Option<&str>) -> String {
+    if let Some(origin) = override_origin.and_then(parse_origin) {
+        return origin;
+    }
+    let fallback = crate::data::client::DEFAULT_CLOUD_API_URL.to_string();
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let Ok(url) = url::Url::parse(trimmed) else {
+        return fallback;
+    };
+    let public_https =
+        url.scheme() == "https" && url.host_str().is_some_and(|host| !is_loopback_host(host));
+    if !public_https {
+        tracing::warn!(
+            "OAuth origin {} is not a public HTTPS CoinWatch origin; using {}",
+            trimmed,
+            fallback
+        );
+        return fallback;
+    }
+    url.origin().ascii_serialization()
+}
+
+fn web_origin(base_url: &str) -> String {
+    resolve_web_origin(base_url)
 }
 
 fn callback_header(name: &str, value: &str) -> tiny_http::Header {
@@ -238,10 +290,12 @@ impl ApiClient {
 
         // Try the coinwat.ch proxy first
         let proxy_result: std::result::Result<AuthResponse, _> = rt.block_on(async {
-            let resp = http.post(&url)
+            let resp = http
+                .post(&url)
                 .header("Origin", self.base_url())
                 .json(&body)
-                .send().await?;
+                .send()
+                .await?;
             let status = resp.status();
             let bytes = resp.bytes().await?;
             if status.is_server_error() {
@@ -298,10 +352,12 @@ impl ApiClient {
         };
 
         let auth: AuthResponse = rt.block_on(async {
-            let resp = http.post(&url)
+            let resp = http
+                .post(&url)
                 .header("Origin", self.base_url())
                 .json(&body)
-                .send().await?;
+                .send()
+                .await?;
             let status = resp.status();
             let bytes = resp.bytes().await?;
             parse_auth_response(&bytes, status, &url)
@@ -349,10 +405,11 @@ impl ApiClient {
         let http = self.http().clone();
         let url = self.url("/api/auth/logout");
 
-        let _ = rt.block_on(async { 
+        let _ = rt.block_on(async {
             http.post(&url)
                 .header("Origin", self.base_url())
-                .send().await 
+                .send()
+                .await
         });
 
         self.clear_session();
@@ -378,10 +435,12 @@ impl ApiClient {
 
         // Try the proxy first
         let proxy_result: std::result::Result<AuthResponse, _> = rt.block_on(async {
-            let resp = http.post(&url)
+            let resp = http
+                .post(&url)
                 .header("Origin", self.base_url())
                 .json(&body)
-                .send().await?;
+                .send()
+                .await?;
             let status = resp.status();
             let body_bytes = resp
                 .bytes()
@@ -651,52 +710,48 @@ impl ApiClient {
             // Extract tokens from query params
             let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
 
-            let session = if let (
-                Some(access_token),
-                Some(refresh_token),
-                Some(user_id),
-                Some(email),
-            ) = (
-                params.get("access_token").map(|s| s.to_string()),
-                params.get("refresh_token").map(|s| s.to_string()),
-                params.get("user_id").map(|s| s.to_string()),
-                params.get("email").map(|s| s.to_string()),
-            ) {
-                let expires_at = params.get("expires_at").and_then(|s| s.parse::<i64>().ok());
-                let name = params
-                    .get("name")
-                    .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty());
-                let avatar_url = params
-                    .get("avatar_url")
-                    .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty());
+            let session =
+                if let (Some(access_token), Some(refresh_token), Some(user_id), Some(email)) = (
+                    params.get("access_token").map(|s| s.to_string()),
+                    params.get("refresh_token").map(|s| s.to_string()),
+                    params.get("user_id").map(|s| s.to_string()),
+                    params.get("email").map(|s| s.to_string()),
+                ) {
+                    let expires_at = params.get("expires_at").and_then(|s| s.parse::<i64>().ok());
+                    let name = params
+                        .get("name")
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty());
+                    let avatar_url = params
+                        .get("avatar_url")
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty());
 
-                tracing::info!(
-                    "OAuth callback received - name: {:?}, avatar_url: {:?}",
-                    name,
-                    avatar_url
-                );
+                    tracing::info!(
+                        "OAuth callback received - name: {:?}, avatar_url: {:?}",
+                        name,
+                        avatar_url
+                    );
 
-                let session = AuthSession {
-                    user_id,
-                    email,
-                    access_token,
-                    refresh_token,
-                    expires_at,
-                    name,
-                    avatar_url,
+                    let session = AuthSession {
+                        user_id,
+                        email,
+                        access_token,
+                        refresh_token,
+                        expires_at,
+                        name,
+                        avatar_url,
+                    };
+
+                    let _ = self.set_session(session.clone()).map_err(|e| {
+                        tracing::warn!("session stored in memory but persistence failed: {}", e);
+                    });
+                    Ok(session)
+                } else {
+                    Err(CoinWatchError::Auth(
+                        "Missing required OAuth parameters".into(),
+                    ))
                 };
-
-                let _ = self.set_session(session.clone()).map_err(|e| {
-                    tracing::warn!("session stored in memory but persistence failed: {}", e);
-                });
-                Ok(session)
-            } else {
-                Err(CoinWatchError::Auth(
-                    "Missing required OAuth parameters".into(),
-                ))
-            };
 
             let success = session.is_ok();
             let email = session
@@ -727,11 +782,7 @@ impl ApiClient {
 
         // Extract result
         let result = session_result.lock().unwrap().take();
-        result.unwrap_or_else(|| {
-            Err(CoinWatchError::Auth(
-                "Timed out waiting for sign in".into(),
-            ))
-        })
+        result.unwrap_or_else(|| Err(CoinWatchError::Auth("Timed out waiting for sign in".into())))
     }
 }
 
@@ -757,6 +808,57 @@ mod tests {
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["refresh_token"], "tok-123");
+    }
+
+    #[test]
+    fn oauth_web_origin_is_always_a_public_origin() {
+        let origin = |base_url| resolve_web_origin_with(base_url, None);
+        assert_eq!(
+            origin("https://staging.coinwat.ch"),
+            "https://staging.coinwat.ch"
+        );
+        assert_eq!(
+            origin("https://staging.coinwat.ch/api/v1/"),
+            "https://staging.coinwat.ch"
+        );
+        assert_eq!(origin("https://coinwat.ch"), "https://coinwat.ch");
+        assert_eq!(
+            origin("http://127.0.0.1:39381"),
+            crate::data::client::DEFAULT_CLOUD_API_URL
+        );
+        assert_eq!(
+            origin("http://localhost:5173"),
+            crate::data::client::DEFAULT_CLOUD_API_URL
+        );
+        assert!(!origin("http://127.0.0.1:39381").contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn oauth_origin_override_wins_for_local_development() {
+        assert_eq!(
+            resolve_web_origin_with("https://staging.coinwat.ch", Some("http://localhost:5173")),
+            "http://localhost:5173"
+        );
+        assert_eq!(
+            resolve_web_origin_with(
+                "http://127.0.0.1:39381",
+                Some("https://staging.coinwat.ch/")
+            ),
+            "https://staging.coinwat.ch"
+        );
+        assert_eq!(
+            resolve_web_origin_with("http://127.0.0.1:39381", Some("not a URL")),
+            crate::data::client::DEFAULT_CLOUD_API_URL
+        );
+    }
+
+    #[test]
+    fn loopback_hosts_are_detected() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("api.localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("staging.coinwat.ch"));
     }
 
     #[test]

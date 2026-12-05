@@ -114,7 +114,9 @@ Alpha/beta builds stage under `<channel>/<sha>/` and update `<channel>/version.j
 
 Publishing is idempotent and self-checking: each file is uploaded with a single `PutObject` (falling back to multipart above 5 GB), then confirmed in the bucket before metadata is written; a file that is already present with the expected size is skipped, and transient storage errors are retried with backoff. The workflow pins the AWS CLI's classic S3 transfer client with reduced concurrency because the CRT transfer client is unreliable against B2. If a publish fails after the build succeeded, re-run it without rebuilding through the **Publish** workflow (`workflow_dispatch`): supply the build run ID, the publishing ref (`refs/heads/alpha`, `refs/heads/beta`, or `refs/tags/v<version>`), and the build commit SHA for branch publishes.
 
-CI embeds the matching metadata endpoint in each binary automatically: `alpha` → `https://data.coinwat.ch/alpha/version.json`, `beta` → `https://data.coinwat.ch/beta/version.json`, and `v*` tags → `https://data.coinwat.ch/latest/version.json`. Pull-request builds leave update checks disabled. Local builds can opt in at build or run time with `FINTER_VERSION_URL`.
+CI embeds the matching metadata endpoint in each binary automatically from the same public B2 origin used to publish it: `alpha` → `<B2_PUBLIC_BASE_URL>/alpha/version.json`, `beta` → `<B2_PUBLIC_BASE_URL>/beta/version.json`, and `v*` tags → `<B2_PUBLIC_BASE_URL>/latest/version.json`. The host must be the public origin of the bucket, not a domain that has been repurposed for another site. Pull-request builds leave update checks disabled. Local builds can opt in at build or run time with `FINTER_VERSION_URL`.
+
+A `404`/`410` from the metadata URL means that channel has no published build yet. FinTer treats it as "no update" rather than a failed check. Set `FINTER_VERSION_URL` to a URL that serves `version.json` to test a custom update service.
 
 Required GitHub Actions secrets:
 - `B2_KEY_ID`: Application key ID.
