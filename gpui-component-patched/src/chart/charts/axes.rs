@@ -6,8 +6,8 @@ use crate::chart::core::{Point, PriceScale, Rect};
 use crate::chart::scene::{Layer, Primitive, Scene};
 use crate::chart::theme::ChartPalette;
 
-pub const AXIS_FONT_SIZE: f32 = 11.0;
-pub const TIME_FONT_SIZE: f32 = 10.0;
+pub const AXIS_FONT_SIZE: f32 = 12.0;
+pub const TIME_FONT_SIZE: f32 = 12.0;
 pub const TICK_LEN: f32 = 4.0;
 
 /// Append price-axis ticks and labels.

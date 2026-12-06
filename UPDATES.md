@@ -4,6 +4,15 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Chart type scale
+
+Chart content now matches the pane title bar at 12 px. The OHLC legend, volume
+and indicator legends, axis labels, crosshair price/time pills, and in-pane
+chart settings read at 12 px on typical panes instead of 9.5-11 px, growing to
+at most 14 px on large panes. The OHLC legend wraps at the pane edge rather than
+clipping. The Y-axis gutter, pill heights, overlay badge widths, and X-axis tick
+spacing scale with the text so price columns do not reflow on a tick.
+
 ## Unified toast notifications
 
 Transient feedback now uses one notification pipeline mounted by the window root: price-alert triggers, order-desk results, validation errors, guest-session guidance, credit exhaustion, and update state. The old inline execution-desk toast and the dashboard credit, guest-session, and update banners were removed from the layout.

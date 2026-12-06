@@ -86,6 +86,19 @@ are drawn.
   and price labels are skipped instead of overpainted. Off-screen alert badges
   cap at three per edge with a `+N` summary, and the axis width is measured from
   price labels only so the countdown never widens it.
+- **12 px chart text.** `TIP_FONT` is 12 px to match the pane title bar, with
+  `CHAR_WIDTH_EST` / `CHAR_WIDTH_BOLD_EST` scaled to 7.2 / 7.8, `Y_AXIS_MIN_W`
+  raised to 60 px, and `AXIS_PILL_H` to 16 px. X-axis label spacing grows to
+  96 px, and overlay badge widths, period-marker labels, and pill heights follow
+  the larger text. The chart must stay legible rather than shrink below the
+  surrounding chrome.
+
+## `src/chart/charts/axes.rs`, `src/chart/elements/chart_view.rs` — v2 text scale
+
+`AXIS_FONT_SIZE` and `TIME_FONT_SIZE` are both 12 px. The OHLC readout box,
+crosshair price/time pills, and their character-width estimates grow to match,
+so the opt-in `FINTER_CHART_V2` path uses the same type scale as the legacy
+chart and the pane title bar.
 
 Manual checks on desktop where possible:
 

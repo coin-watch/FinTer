@@ -67,16 +67,20 @@ pub struct AlertOverlaySpec {
 
 /// Vertical gap between the candle area and the volume bars (pixels).
 const VOLUME_GAP: f32 = 4.;
-/// Font size used for tooltips and axis labels.
-const TIP_FONT: f32 = 10.;
+/// Font size used for tooltips and axis labels. Matches the chart pane title
+/// bar (12 px at the default 16 px root) so in-chart text is never smaller than
+/// the chrome around it.
+const TIP_FONT: f32 = 12.;
 /// Estimated character width at TIP_FONT size, used for dynamic Y-axis sizing.
-const CHAR_WIDTH_EST: f32 = 6.0;
+const CHAR_WIDTH_EST: f32 = 7.2;
+/// Estimated bold character width at TIP_FONT size, used for overlay badges.
+const CHAR_WIDTH_BOLD_EST: f32 = 7.8;
 /// Minimum Y-axis label area width.
-const Y_AXIS_MIN_W: f32 = 50.0;
+const Y_AXIS_MIN_W: f32 = 60.0;
 /// Padding inside the Y-axis label area.
 const Y_AXIS_PAD: f32 = 6.0;
 /// Height of the compact price pills painted in the Y-axis column.
-const AXIS_PILL_H: f32 = 14.0;
+const AXIS_PILL_H: f32 = 16.0;
 /// Maximum alert badges stacked at each edge of the plot; the remainder is
 /// summarised by a single `+N` badge.
 const MAX_OFFSCREEN_ALERT_BADGES: usize = 3;
@@ -1555,7 +1559,7 @@ where
 
             // Space labels out so they never collide: at most one label per
             // `min_label_spacing` pixels of chart width.
-            let min_label_spacing = 80.0f32;
+            let min_label_spacing = 96.0f32;
             let viewport_offset = self
                 .state
                 .as_ref()
@@ -1593,7 +1597,7 @@ where
                 let lx = clamp_label_left(abs_x, lw, origin.x.as_f32(), chart_w);
                 let lbounds = Bounds::from_corners(
                     gpui::point(px(lx), px(axis_y + 2.0)),
-                    gpui::point(px(lx + lw + 4.0), px(axis_y + 14.0)),
+                    gpui::point(px(lx + lw + 4.0), px(axis_y + 2.0 + TIP_FONT)),
                 );
                 paint_text_line(
                     label,
@@ -1997,7 +2001,8 @@ where
                         pnl_str
                     );
 
-                    let badge_w = ((badge_text.len() as f32) * 6.5 + 40.0).clamp(180.0, 380.0);
+                    let badge_w = ((badge_text.len() as f32) * CHAR_WIDTH_BOLD_EST + 40.0)
+                        .clamp(216.0, 456.0);
                     let badge_h = 22.0_f32;
                     let badge_x =
                         (origin.x.as_f32() + chart_w - badge_w - 8.0).max(origin.x.as_f32() + 4.0);
@@ -2103,7 +2108,8 @@ where
                         self.price_str(pos.entry_price),
                         pnl_str
                     );
-                    let off_w = ((off_text.len() as f32) * 6.5 + 16.0).clamp(140.0, 260.0);
+                    let off_w =
+                        ((off_text.len() as f32) * CHAR_WIDTH_BOLD_EST + 16.0).clamp(168.0, 312.0);
                     let off_x =
                         (origin.x.as_f32() + chart_w - off_w - 8.0).max(origin.x.as_f32() + 4.0);
                     let off_bounds = Bounds::from_corners(
@@ -2217,7 +2223,8 @@ where
                         self.price_str(ord.price)
                     );
 
-                    let badge_w = ((badge_text.len() as f32) * 6.5 + 36.0).clamp(160.0, 340.0);
+                    let badge_w = ((badge_text.len() as f32) * CHAR_WIDTH_BOLD_EST + 36.0)
+                        .clamp(192.0, 408.0);
                     let badge_h = 20.0_f32;
                     let badge_x =
                         (origin.x.as_f32() + chart_w - badge_w - 8.0).max(origin.x.as_f32() + 4.0);
@@ -2319,7 +2326,8 @@ where
                         ord_side_str,
                         self.price_str(ord.price)
                     );
-                    let off_w = ((off_text.len() as f32) * 6.5 + 16.0).clamp(130.0, 240.0);
+                    let off_w =
+                        ((off_text.len() as f32) * CHAR_WIDTH_BOLD_EST + 16.0).clamp(156.0, 288.0);
                     let off_x =
                         (origin.x.as_f32() + chart_w - off_w - 8.0).max(origin.x.as_f32() + 4.0);
                     let off_bounds = Bounds::from_corners(
@@ -2462,7 +2470,7 @@ where
                                 format_timestamp_short(ts, best_interval, None).into()
                             });
                         let pill_w = (ts_label.len() as f32 * CHAR_WIDTH_EST + 10.0).max(50.0);
-                        let pill_h = 14.0_f32;
+                        let pill_h = AXIS_PILL_H;
                         let axis_y = origin.y.as_f32() + full_h - AXIS_GAP;
                         let pill_x = (vx - pill_w / 2.0)
                             .max(origin.x.as_f32())
@@ -2583,7 +2591,7 @@ where
         window: &mut Window,
         cx: &mut App,
     ) {
-        let pill_h = 14.0_f32;
+        let pill_h = AXIS_PILL_H;
         // Fill from side to side of the axis
         let pill_x = left_edge_x;
         let pill_y = centre_y - pill_h / 2.0;
@@ -2629,9 +2637,9 @@ where
 
         // Adaptive label direction: left half → label to the right, right half → label to the left.
         let label = self.price_str(price);
-        let lw = (label.len() as f32 * CHAR_WIDTH_EST + 8.0).max(50.0);
-        let lh = 12.0_f32;
-        let label_offset = 13.0_f32;
+        let lw = (label.len() as f32 * CHAR_WIDTH_EST + 8.0).max(56.0);
+        let lh = TIP_FONT;
+        let label_offset = 15.0_f32;
 
         // Label placement: prefer outside the extreme (above the period high,
         // below the period low) but flip to the other side when there is not
@@ -2731,7 +2739,7 @@ fn paint_alert_edge_badge(
 ) {
     let text: SharedString = text.into();
     let badge_h = 18.0_f32;
-    let badge_w = ((text.len() as f32) * 6.5 + 16.0).clamp(90.0, 160.0);
+    let badge_w = ((text.len() as f32) * CHAR_WIDTH_BOLD_EST + 16.0).clamp(108.0, 192.0);
     let min_y = origin_y + 2.0;
     let max_y = (origin_y + candle_h - badge_h).max(min_y);
     let y = y.clamp(min_y, max_y);

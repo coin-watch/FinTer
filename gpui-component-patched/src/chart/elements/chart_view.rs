@@ -1096,7 +1096,7 @@ impl Render for ChartView {
             _ => 0,
         };
         let font = window.text_style().font();
-        let font_size = 11.0_f32;
+        let font_size = axes::AXIS_FONT_SIZE;
 
         let canvas = gpui::canvas(
             move |bounds, window, _cx| {
@@ -1227,7 +1227,7 @@ impl Render for ChartView {
                         prepaint_painter.borrow_mut().text.measure(
                             &label,
                             &font,
-                            10.0,
+                            axes::TIME_FONT_SIZE,
                             palette.axis_text,
                             window,
                         )
@@ -1686,11 +1686,11 @@ fn build_readout(
     }
     let text: SharedString = text.into();
     let width =
-        (text.chars().count() as f32 * 6.4 + 20.0).clamp(1.0, (layout.plot.w - 16.0).max(1.0));
+        (text.chars().count() as f32 * 7.0 + 20.0).clamp(1.0, (layout.plot.w - 16.0).max(1.0));
     scene.push(
         Layer::Chrome,
         Primitive::Rect {
-            rect: Rect::new(layout.plot.x + 8.0, layout.plot.y + 6.0, width, 22.0),
+            rect: Rect::new(layout.plot.x + 8.0, layout.plot.y + 6.0, width, 24.0),
             color: palette.flag_bg.opacity(0.82),
             radius: 3.0,
         },
@@ -1699,8 +1699,8 @@ fn build_readout(
         Layer::Chrome,
         Primitive::Glyph {
             text,
-            origin: Point::new(layout.plot.x + 16.0, layout.plot.y + 11.0),
-            font_size: 11.0,
+            origin: Point::new(layout.plot.x + 16.0, layout.plot.y + 12.0),
+            font_size: axes::AXIS_FONT_SIZE,
             weight: gpui::FontWeight::NORMAL,
             color,
             align: gpui::TextAlign::Left,
@@ -1811,12 +1811,12 @@ fn build_crosshair(
     );
 
     let price_label = options.format_price(cursor.price);
-    let label_y = cursor.pos.y - 8.0;
-    let box_width = (price_label.chars().count() as f32 * 6.2 + 10.0).clamp(48.0, 96.0);
+    let label_y = cursor.pos.y - 6.0;
+    let box_width = (price_label.chars().count() as f32 * 6.8 + 10.0).clamp(54.0, 108.0);
     scene.push(
         Layer::Cursor,
         Primitive::Rect {
-            rect: Rect::new(plot.right() + 2.0, label_y - 2.0, box_width, 18.0),
+            rect: Rect::new(plot.right() + 2.0, label_y - 3.0, box_width, 18.0),
             color: palette.flag_bg,
             radius: 3.0,
         },
@@ -1826,7 +1826,7 @@ fn build_crosshair(
         Primitive::Glyph {
             text: price_label,
             origin: Point::new(plot.right() + 7.0, label_y),
-            font_size: 11.0,
+            font_size: axes::AXIS_FONT_SIZE,
             weight: gpui::FontWeight::MEDIUM,
             color: palette.flag_fg,
             align: gpui::TextAlign::Left,
@@ -1846,7 +1846,7 @@ fn build_crosshair(
 
     if let Some(timestamp) = cursor.timestamp_ms {
         let label = options.format_time(timestamp);
-        let width = (label.chars().count() as f32 * 6.2 + 12.0).clamp(48.0, 140.0);
+        let width = (label.chars().count() as f32 * 6.8 + 12.0).clamp(54.0, 156.0);
         let x = (cursor.pos.x - width * 0.5).clamp(plot.x, (plot.right() - width).max(plot.x));
         let y = plot.bottom() + 1.0;
         scene.push(
@@ -1862,7 +1862,7 @@ fn build_crosshair(
             Primitive::Glyph {
                 text: label,
                 origin: Point::new(x + 6.0, y + 3.0),
-                font_size: 10.0,
+                font_size: axes::TIME_FONT_SIZE,
                 weight: gpui::FontWeight::MEDIUM,
                 color: palette.flag_fg,
                 align: gpui::TextAlign::Left,

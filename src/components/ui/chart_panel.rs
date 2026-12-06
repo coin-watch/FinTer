@@ -1636,8 +1636,10 @@ impl Render for ChartPanel {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
+                        .max_w(px((metrics.pane_width - 24.0).max(120.0)))
                         .text_size(px(metrics.legend_text_size))
                         .id("main_legend_row")
                         .bg(gpui::transparent_black())
@@ -1989,7 +1991,7 @@ impl Render for ChartPanel {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .text_sm()
+                .text_xs()
                 .id("vol_legend_row")
                 .bg(gpui::transparent_black())
                 .on_hover(cx.listener(|this, hovered: &bool, _win, cx| {
@@ -2092,7 +2094,7 @@ impl Render for ChartPanel {
                 .border_color(cx.theme().colors.border)
                 .bg(cx.theme().colors.background)
                 .shadow_md()
-                .text_sm()
+                .text_xs()
                 .cursor_default()
                 .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, _win, cx| {
                     cx.stop_propagation();

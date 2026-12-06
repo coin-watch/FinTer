@@ -45,8 +45,13 @@ impl ChartMetrics {
         };
 
         let scale = ((pane_width / 1000.0).min(pane_height / 700.0)).clamp(0.75, 1.35);
-        let text_size = (10.0 * scale).clamp(9.0, 13.0);
-        let legend_text_size = (11.0 * scale).clamp(9.5, 14.0);
+        // Chart content matches the pane title bar's 12 px controls at typical
+        // sizes and grows only modestly on large panes. It must not shrink
+        // below the title bar when the pane gets smaller.
+        const TITLE_BAR_TEXT_SIZE: f32 = 12.0;
+        const MAX_OVERLAY_TEXT_SIZE: f32 = 14.0;
+        let text_size = (12.0 * scale).clamp(TITLE_BAR_TEXT_SIZE, MAX_OVERLAY_TEXT_SIZE);
+        let legend_text_size = (12.5 * scale).clamp(TITLE_BAR_TEXT_SIZE, MAX_OVERLAY_TEXT_SIZE);
 
         Self {
             pane_width,
@@ -72,6 +77,36 @@ mod tests {
         assert!(small.compact);
         assert!(small.text_size <= large.text_size);
         assert!(small.legend_text_size <= large.legend_text_size);
+    }
+
+    #[test]
+    fn chart_text_keeps_title_bar_floor() {
+        for (pane_width, pane_height) in [
+            (320.0, 180.0),
+            (640.0, 360.0),
+            (800.0, 500.0),
+            (1200.0, 800.0),
+            (1600.0, 900.0),
+        ] {
+            let metrics = ChartMetrics::new(pane_width, pane_height, 0.0, 0.0);
+            assert!(
+                metrics.text_size >= 12.0,
+                "text_size {} below title-bar size at {pane_width}x{pane_height}",
+                metrics.text_size
+            );
+            assert!(metrics.legend_text_size >= 12.0);
+            assert!(metrics.text_size <= 14.0);
+            assert!(metrics.legend_text_size <= 14.0);
+            assert!(metrics.legend_text_size >= metrics.text_size);
+        }
+
+        let default = ChartMetrics::default();
+        assert_eq!(default.text_size, 12.0);
+        assert_eq!(default.legend_text_size, 12.0);
+
+        let large = ChartMetrics::new(1600.0, 900.0, 1500.0, 760.0);
+        assert_eq!(large.text_size, 14.0);
+        assert_eq!(large.legend_text_size, 14.0);
     }
 
     #[test]
