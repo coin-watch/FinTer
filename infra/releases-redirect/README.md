@@ -10,6 +10,10 @@ catches every subdomain without a more specific route, including
 This Worker owns a specific `data.coinwat.ch/*` route and redirects release
 paths to the bucket's public B2 URL.
 
+The zone also rewrites `data.coinwat.ch` paths to `/file/coinwatch/...` before
+this Worker runs. The Worker accepts both the rewritten and the unprefixed
+form, so it keeps working if that rewrite is removed.
+
 Deploy from this directory:
 
 ```bash

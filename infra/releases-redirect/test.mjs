@@ -16,6 +16,15 @@ test("redirects release files to the B2 bucket", async () => {
 	assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
+test("accepts the zone rewrite prefix", async () => {
+	const response = await request("/file/coinwatch/alpha/version.json");
+	assert.equal(response.status, 302);
+	assert.equal(
+		response.headers.get("location"),
+		"https://f003.backblazeb2.com/file/coinwatch/alpha/version.json"
+	);
+});
+
 test("keeps query strings and platform suffixes", async () => {
 	const response = await request("/releases/v0.2.0/finter-linux?download=1");
 	assert.equal(
@@ -25,7 +34,15 @@ test("keeps query strings and platform suffixes", async () => {
 });
 
 test("rejects paths outside the release channels", async () => {
-	for (const path of ["/", "/mail", "/alpha", "/alpha/../secret", "/alpha/%2e%2e/secret"]) {
+	for (const path of [
+		"/",
+		"/mail",
+		"/alpha",
+		"/alpha/../secret",
+		"/alpha/%2e%2e/secret",
+		"/file/coinwatch/alpha/../secret",
+		"/file/coinwatch/other/file"
+	]) {
 		const response = await request(path);
 		assert.equal(response.status, 404, path);
 	}

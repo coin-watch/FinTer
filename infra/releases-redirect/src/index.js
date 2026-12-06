@@ -3,8 +3,20 @@
 // The zone also has a `*.coinwat.ch/*` route for Mailflare. This Worker gets a
 // more specific `data.coinwat.ch/*` route, so published download and metadata
 // URLs keep working while the bucket is served by Backblaze B2.
-const B2_ORIGIN = "https://f003.backblazeb2.com/file/coinwatch";
+//
+// A zone URL Rewrite may already prefix requests with `/file/coinwatch` (the
+// B2 download path) before this Worker runs. Accept both forms so the route
+// keeps working if that rewrite is removed later.
+const B2_ORIGIN = "https://f003.backblazeb2.com";
+const B2_PREFIX = "/file/coinwatch";
 const PATH_PATTERN = /^\/(?:alpha|beta|latest|releases)\/[A-Za-z0-9._/-]+$/;
+
+function releasePath(pathname) {
+	const path = pathname.startsWith(`${B2_PREFIX}/`)
+		? pathname.slice(B2_PREFIX.length)
+		: pathname;
+	return PATH_PATTERN.test(path) ? path : null;
+}
 
 export default {
 	async fetch(request) {
@@ -16,13 +28,13 @@ export default {
 		}
 
 		const url = new URL(request.url);
-		if (!PATH_PATTERN.test(url.pathname)) {
+		const path = releasePath(url.pathname);
+		if (!path) {
 			return new Response("Not Found", { status: 404 });
 		}
 
-		const target = new URL(B2_ORIGIN + url.pathname);
-		// URL normalisation would turn `/alpha/../secret` into `/file/secret`.
-		if (!target.pathname.startsWith("/file/coinwatch/")) {
+		const target = new URL(`${B2_ORIGIN}${B2_PREFIX}${path}`);
+		if (!target.pathname.startsWith(`${B2_PREFIX}/`)) {
 			return new Response("Not Found", { status: 404 });
 		}
 		target.search = url.search;
