@@ -45,7 +45,7 @@ fn display_label(id: &str) -> &'static str {
     }
 }
 
-const DEFAULT_SYMBOLS: &[&str] = &[
+const DEFAULT_SPOT_SYMBOLS: &[&str] = &[
     "BTC/USDT",
     "ETH/USDT",
     "SOL/USDT",
@@ -55,6 +55,47 @@ const DEFAULT_SYMBOLS: &[&str] = &[
     "DOGE/USDT",
     "MATIC/USDT",
 ];
+
+const DEFAULT_USDM_SYMBOLS: &[&str] = &[
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "SOL/USDT:USDT",
+    "XRP/USDT:USDT",
+    "DOGE/USDT:USDT",
+];
+
+const DEFAULT_KRAKEN_SYMBOLS: &[&str] = &[
+    "BTC/USD",
+    "ETH/USD",
+    "SOL/USD",
+    "XRP/USD",
+    "ADA/USD",
+    "DOGE/USD",
+];
+
+const DEFAULT_HYPERLIQUID_SYMBOLS: &[&str] = &[
+    "BTC/USDC",
+    "ETH/USDC",
+    "SOL/USDC",
+    "BTC/USDC:USDC",
+    "ETH/USDC:USDC",
+    "SOL/USDC:USDC",
+];
+
+const DEFAULT_KRAKEN_FUTURES_SYMBOLS: &[&str] =
+    &["BTC/USD:USD", "ETH/USD:USD", "SOL/USD:USD"];
+
+/// Quote and settle conventions differ per venue; keep the fallback usable
+/// until `/api/v1/symbols` responds.
+fn default_symbols(exchange: &str) -> &'static [&'static str] {
+    match exchange.trim().to_ascii_lowercase().as_str() {
+        "binanceusdm" => DEFAULT_USDM_SYMBOLS,
+        "hyperliquid" => DEFAULT_HYPERLIQUID_SYMBOLS,
+        "kraken" => DEFAULT_KRAKEN_SYMBOLS,
+        "krakenfutures" => DEFAULT_KRAKEN_FUTURES_SYMBOLS,
+        _ => DEFAULT_SPOT_SYMBOLS,
+    }
+}
 
 /// REST base shared with `ApiClient` and `BridgeConfig`.
 /// Its build-channel default is staging on beta and production on release.
@@ -181,7 +222,10 @@ impl GatewayRegistry {
             self.prefetch_symbols(exchange);
         }
 
-        DEFAULT_SYMBOLS.iter().map(|s| s.to_string()).collect()
+        default_symbols(exchange)
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     }
 
     /// Returns the rich SymbolInfo list for `exchange`.
@@ -202,7 +246,7 @@ impl GatewayRegistry {
             self.prefetch_symbols(exchange);
         }
 
-        DEFAULT_SYMBOLS
+        default_symbols(exchange)
             .iter()
             .map(|&s| SymbolInfo::from_symbol(s))
             .collect()
@@ -506,6 +550,19 @@ mod tests {
         let syms = reg.symbols("binance");
         assert!(!syms.is_empty());
         assert!(syms.contains(&"BTC/USDT".to_string()));
+    }
+
+    #[test]
+    fn defaults_follow_the_exchange_quote() {
+        let reg = GatewayRegistry {
+            inner: Arc::new(Mutex::new(RegistryInner::default())),
+        };
+        assert!(reg.symbols("binanceusdm").contains(&"BTC/USDT:USDT".to_string()));
+        assert!(reg.symbols("hyperliquid").contains(&"BTC/USDC".to_string()));
+        assert!(reg.symbols("hyperliquid").contains(&"BTC/USDC:USDC".to_string()));
+        assert!(reg.symbols("kraken").contains(&"BTC/USD".to_string()));
+        assert!(reg.symbols("krakenfutures").contains(&"BTC/USD:USD".to_string()));
+        assert!(reg.symbols("bitget").contains(&"BTC/USDT".to_string()));
     }
 
     #[test]
