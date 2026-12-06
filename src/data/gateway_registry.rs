@@ -97,6 +97,39 @@ fn default_symbols(exchange: &str) -> &'static [&'static str] {
     }
 }
 
+/// Venues this binary can actually instantiate. The API catalog may be
+/// ahead of (or behind) the compiled feature set; never surface a venue the
+/// build cannot use.
+pub(crate) fn is_compiled_exchange(id: &str) -> bool {
+    ccxt::from_id(id, None).is_some()
+}
+
+fn compiled_default_exchanges() -> &'static [&'static str] {
+    static COMPILED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    COMPILED
+        .get_or_init(|| {
+            let compiled: Vec<&'static str> = DEFAULT_EXCHANGES
+                .iter()
+                .copied()
+                .filter(|id| is_compiled_exchange(id))
+                .collect();
+            // A build with no exchange features still needs a non-empty UI fallback.
+            if compiled.is_empty() {
+                DEFAULT_EXCHANGES.to_vec()
+            } else {
+                compiled
+            }
+        })
+        .as_slice()
+}
+
+fn compiled_exchange_infos(infos: Vec<ExchangeInfo>) -> Vec<ExchangeInfo> {
+    infos
+        .into_iter()
+        .filter(|info| is_compiled_exchange(&info.id))
+        .collect()
+}
+
 /// REST base shared with `ApiClient` and `BridgeConfig`.
 /// Its build-channel default is staging on beta and production on release.
 fn gateway_base() -> String {
@@ -160,7 +193,10 @@ impl GatewayRegistry {
     pub fn exchanges(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
         if inner.exchanges.is_empty() {
-            DEFAULT_EXCHANGES.iter().map(|s| s.to_string()).collect()
+            compiled_default_exchanges()
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect()
         } else {
             inner.exchanges.clone()
         }
@@ -192,7 +228,7 @@ impl GatewayRegistry {
     pub fn exchange_infos(&self) -> Vec<ExchangeInfo> {
         let inner = self.inner.lock().unwrap();
         if inner.exchange_infos.is_empty() {
-            DEFAULT_EXCHANGES
+            compiled_default_exchanges()
                 .iter()
                 .map(|&id| ExchangeInfo::new(id, id, display_label(id)))
                 .collect()
@@ -404,8 +440,12 @@ async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) 
             match resp.text().await {
                 Ok(body) => match parse_exchanges_body(&body) {
                     Ok(infos) => {
+                        let infos = compiled_exchange_infos(infos);
                         let ids: Vec<String> = infos.iter().map(|e| e.id.clone()).collect();
-                        info!("GatewayRegistry: {} exchanges loaded from CoinWatch API", ids.len());
+                        info!(
+                            "GatewayRegistry: {} usable exchanges loaded from CoinWatch API",
+                            ids.len()
+                        );
                         let mut guard = inner.lock().unwrap();
                         guard.exchanges = ids;
                         guard.exchange_infos = infos;
@@ -552,6 +592,27 @@ mod tests {
         assert!(syms.contains(&"BTC/USDT".to_string()));
     }
 
+    #[cfg(feature = "exchange-binance")]
+    #[test]
+    fn loaded_catalog_drops_uncompiled_venues() {
+        let filtered = compiled_exchange_infos(vec![
+            ExchangeInfo::new("binance", "binance", "Binance"),
+            ExchangeInfo::new("not-a-real-exchange", "not-a-real-exchange", "Nope"),
+        ]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "binance");
+    }
+
+    #[cfg(feature = "exchange-binance")]
+    #[test]
+    fn fallback_catalog_only_contains_compiled_venues() {
+        assert!(
+            compiled_default_exchanges()
+                .iter()
+                .all(|id| is_compiled_exchange(id))
+        );
+    }
+
     #[test]
     fn defaults_follow_the_exchange_quote() {
         let reg = GatewayRegistry {
@@ -610,7 +671,7 @@ mod tests {
         let reg = GatewayRegistry {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
         };
-        let expected = vec![
+        let catalog = [
             "binance",
             "binanceusdm",
             "bitget",
@@ -620,6 +681,14 @@ mod tests {
             "krakenfutures",
             "okx",
         ];
+        let mut expected: Vec<String> = catalog
+            .iter()
+            .filter(|id| is_compiled_exchange(id))
+            .map(|id| (*id).to_string())
+            .collect();
+        if expected.is_empty() {
+            expected = catalog.iter().map(|id| (*id).to_string()).collect();
+        }
         assert_eq!(reg.exchanges(), expected);
 
         let infos = reg.exchange_infos();
