@@ -1,0 +1,9 @@
+name = "finter-releases-redirect"
+main = "src/index.js"
+compatibility_date = "2025-10-08"
+
+# More specific than the zone's `*.coinwat.ch/*` Mailflare route, so requests
+# for release files no longer fall through to the Mailflare app.
+routes = [
+	{ pattern = "data.coinwat.ch/*", zone_name = "coinwat.ch" }
+]

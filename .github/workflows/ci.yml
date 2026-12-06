@@ -17,6 +17,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  releases-redirect:
+    name: Releases redirect tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test redirect worker
+        working-directory: infra/releases-redirect
+        run: npm test
+
   test:
     name: Clippy and tests
     runs-on: ubuntu-latest
