@@ -116,6 +116,8 @@ impl MarketType {
             || ex.contains("perp")
         {
             vec![MarketType::Futures]
+        } else if ex == "bitget" || ex == "hyperliquid" {
+            vec![MarketType::Spot, MarketType::Futures]
         } else if ex == "bybit" || ex == "okx" {
             vec![MarketType::Spot, MarketType::Margin, MarketType::Futures]
         } else {
@@ -1288,6 +1290,30 @@ mod tests {
         store.reset_live();
         assert_eq!(store.live_balance, 10_000.0);
         assert_eq!(store.positions.len(), 0);
+    }
+
+    #[test]
+    fn test_market_types_for_catalog_exchanges() {
+        assert_eq!(
+            MarketType::available_for_exchange("binanceusdm"),
+            vec![MarketType::Futures]
+        );
+        assert_eq!(
+            MarketType::available_for_exchange("krakenfutures"),
+            vec![MarketType::Futures]
+        );
+        assert_eq!(
+            MarketType::available_for_exchange("bitget"),
+            vec![MarketType::Spot, MarketType::Futures]
+        );
+        assert_eq!(
+            MarketType::available_for_exchange("hyperliquid"),
+            vec![MarketType::Spot, MarketType::Futures]
+        );
+        assert_eq!(
+            MarketType::available_for_exchange("kraken"),
+            vec![MarketType::Spot, MarketType::Margin]
+        );
     }
 
     #[test]

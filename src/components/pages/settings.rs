@@ -1744,6 +1744,12 @@ impl SettingsPage {
 
     fn build_trading_page(&self, settings: Entity<AppSettings>, cloud: CloudSync) -> SettingPage {
         let settings_clone = settings.clone();
+        let exchange_options: Vec<(SharedString, SharedString)> =
+            crate::data::gateway_registry::GatewayRegistry::global()
+                .exchange_infos()
+                .into_iter()
+                .map(|info| (info.id.into(), info.label.into()))
+                .collect();
 
         SettingPage::new("Trading & Exchange")
             .description(
@@ -1756,14 +1762,7 @@ impl SettingsPage {
                         SettingItem::new(
                             "Default Exchange",
                             SettingField::dropdown(
-                                vec![
-                                    ("binance".into(), "Binance".into()),
-                                    ("coinbase".into(), "Coinbase".into()),
-                                    ("kraken".into(), "Kraken".into()),
-                                    ("ftx".into(), "FTX".into()),
-                                    ("bybit".into(), "Bybit".into()),
-                                    ("okx".into(), "OKX".into()),
-                                ],
+                                exchange_options,
                                 {
                                     let settings = settings.clone();
                                     move |cx| settings.read(cx).default_exchange.clone()

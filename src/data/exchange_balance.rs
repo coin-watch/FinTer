@@ -18,8 +18,12 @@ pub fn compiled_exchanges() -> Vec<&'static str> {
     exchanges.push("binanceusdm");
     #[cfg(feature = "exchange-binancecoinm")]
     exchanges.push("binancecoinm");
+    #[cfg(feature = "exchange-bitget")]
+    exchanges.push("bitget");
     #[cfg(feature = "exchange-bybit")]
     exchanges.push("bybit");
+    #[cfg(feature = "exchange-hyperliquid")]
+    exchanges.push("hyperliquid");
     #[cfg(feature = "exchange-okx")]
     exchanges.push("okx");
     #[cfg(feature = "exchange-kucoin")]

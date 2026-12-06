@@ -395,7 +395,7 @@ For an explicit historical window, add `start` and `end`. The app fetches exactl
 ```
 
 The application fetches the requested OHLCV data and renders a static chart at that point in your reply. Allowed keys:
-- exchange: a CCXT venue id such as binance, binanceusdm, bybit, okx, kucoin, kucoinfutures.
+- exchange: a CCXT venue id such as binance, binanceusdm, bitget, bybit, hyperliquid, kraken, krakenfutures, okx.
 - symbol: BASE/QUOTE, for example BTC/USDT.
 - timeframe: 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w.
 - style: optional visual style: candles (default), hollow, ohlc, area, or heikin_ashi.

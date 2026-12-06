@@ -392,7 +392,14 @@ fn exchange_choices() -> Vec<String> {
         return reg_exchanges;
     }
     vec![
-        "binance", "bybit", "okx", "kraken", "coinbase", "kucoin", "gate",
+        "binance",
+        "binanceusdm",
+        "bitget",
+        "bybit",
+        "hyperliquid",
+        "kraken",
+        "krakenfutures",
+        "okx",
     ]
     .into_iter()
     .map(str::to_string)
@@ -497,10 +504,12 @@ fn crypto_icon_url(asset: &str) -> String {
 
 fn exchange_badge_color(exchange: &str) -> gpui::Hsla {
     match exchange.to_lowercase().as_str() {
-        "binance" => gpui::Hsla::from(gpui::rgba(0xf3ba2fff)),
+        "binance" | "binanceusdm" => gpui::Hsla::from(gpui::rgba(0xf3ba2fff)),
+        "bitget" => gpui::Hsla::from(gpui::rgba(0x00f0ffff)),
         "bybit" => gpui::Hsla::from(gpui::rgba(0xf7a600ff)),
+        "hyperliquid" => gpui::Hsla::from(gpui::rgba(0x97fce4ff)),
         "okx" => gpui::Hsla::from(gpui::rgba(0x2d60ffff)),
-        "kraken" => gpui::Hsla::from(gpui::rgba(0x5741d9ff)),
+        "kraken" | "krakenfutures" => gpui::Hsla::from(gpui::rgba(0x5741d9ff)),
         "coinbase" => gpui::Hsla::from(gpui::rgba(0x0052ffff)),
         "kucoin" => gpui::Hsla::from(gpui::rgba(0x24ae8fff)),
         "gateio" | "gate" => gpui::Hsla::from(gpui::rgba(0x2354e6ff)),

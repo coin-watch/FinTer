@@ -4,28 +4,29 @@ version = "0.2.0"
 edition = "2024"
 
 [features]
-# CCXT compiles one generated implementation per venue. Keep the default build
-# to the major spot/futures venues; enable extra venues explicitly, e.g.
-#   cargo build --features exchange-kraken,exchange-coinbaseexchange
+# CCXT compiles one generated implementation per venue. The default build
+# matches the CoinWatch catalog, including its derivative adapters.
 default = [
     "exchange-binance",
     "exchange-binanceusdm",
-    "exchange-binancecoinm",
+    "exchange-bitget",
     "exchange-bybit",
+    "exchange-hyperliquid",
+    "exchange-kraken",
+    "exchange-krakenfutures",
     "exchange-okx",
-    "exchange-kucoin",
-    "exchange-kucoinfutures",
 ]
-# Smallest useful build: Binance spot + USDⓈ-M + COIN-M.
+# Smallest useful build: Binance spot + USDⓈ-M.
 minimal = [
     "exchange-binance",
     "exchange-binanceusdm",
-    "exchange-binancecoinm",
 ]
 exchange-binance = ["ccxt/binance"]
 exchange-binanceusdm = ["ccxt/binanceusdm"]
 exchange-binancecoinm = ["ccxt/binancecoinm"]
+exchange-bitget = ["ccxt/bitget"]
 exchange-bybit = ["ccxt/bybit"]
+exchange-hyperliquid = ["ccxt/hyperliquid"]
 exchange-okx = ["ccxt/okx"]
 exchange-kucoin = ["ccxt/kucoin"]
 exchange-kucoinfutures = ["ccxt/kucoinfutures"]

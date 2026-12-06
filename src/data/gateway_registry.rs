@@ -18,24 +18,32 @@ use crate::data::session_store;
 // Defaults — shown while the API fetch is in flight
 // ---------------------------------------------------------------------------
 
-/// WS-gateway-compatible exchanges (mirrors `SUPPORTED_EXCHANGES` in
-/// `exchange-stream.do.ts`).
+/// Exchange catalog advertised by CoinWatch (`COINWATCH_EXCHANGES`).
+/// Used only until the API fetch completes or when it is unreachable.
 const DEFAULT_EXCHANGES: &[&str] = &[
     "binance",
     "binanceusdm",
-    "binancecoinm",
+    "bitget",
     "bybit",
-    "okx",
+    "hyperliquid",
     "kraken",
     "krakenfutures",
-    "coinbaseexchange",
-    "kucoin",
-    "kucoinfutures",
-    "mexc",
-    "htx",
-    "bitfinex",
-    "gemini",
+    "okx",
 ];
+
+fn display_label(id: &str) -> &'static str {
+    match id {
+        "binance" => "Binance",
+        "binanceusdm" => "Binance USD-M Futures",
+        "bitget" => "Bitget",
+        "bybit" => "Bybit",
+        "hyperliquid" => "Hyperliquid",
+        "kraken" => "Kraken",
+        "krakenfutures" => "Kraken Futures",
+        "okx" => "OKX",
+        _ => "Exchange",
+    }
+}
 
 const DEFAULT_SYMBOLS: &[&str] = &[
     "BTC/USDT",
@@ -145,7 +153,7 @@ impl GatewayRegistry {
         if inner.exchange_infos.is_empty() {
             DEFAULT_EXCHANGES
                 .iter()
-                .map(|&id| ExchangeInfo::from_id(id))
+                .map(|&id| ExchangeInfo::new(id, id, display_label(id)))
                 .collect()
         } else {
             inner.exchange_infos.clone()
@@ -538,6 +546,29 @@ mod tests {
         // Even with no loaded data, returns built-in defaults
         let syms = reg.symbols("some_unknown_exchange");
         assert!(!syms.is_empty());
+    }
+
+    #[test]
+    fn default_catalog_matches_coinwatch() {
+        let reg = GatewayRegistry {
+            inner: Arc::new(Mutex::new(RegistryInner::default())),
+        };
+        let expected = vec![
+            "binance",
+            "binanceusdm",
+            "bitget",
+            "bybit",
+            "hyperliquid",
+            "kraken",
+            "krakenfutures",
+            "okx",
+        ];
+        assert_eq!(reg.exchanges(), expected);
+
+        let infos = reg.exchange_infos();
+        let ids: Vec<String> = infos.iter().map(|info| info.id.clone()).collect();
+        assert_eq!(ids, expected);
+        assert!(infos.iter().all(|info| info.label != "Exchange"));
     }
 
     #[test]

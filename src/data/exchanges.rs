@@ -167,11 +167,21 @@ impl ApiClient {
 
     /// List market types for an exchange (e.g. spot, future, swap).
     /// Mirrors CoinWatch client fallback.
-    pub fn list_markets(&self, _exchange_id: &str) -> Result<Vec<MarketInfo>> {
+    pub fn list_markets(&self, exchange_id: &str) -> Result<Vec<MarketInfo>> {
+        let id = exchange_id.trim().to_ascii_lowercase();
+        let (value, label, market_type) = if id.ends_with("usdm") {
+            ("swap", "USD-M Futures", "swap")
+        } else if id.ends_with("coinm") {
+            ("future", "COIN-M Futures", "future")
+        } else if id.ends_with("futures") {
+            ("future", "Futures", "future")
+        } else {
+            ("spot", "Spot", "spot")
+        };
         Ok(vec![MarketInfo {
-            value: "spot".to_string(),
-            label: "Spot".to_string(),
-            market_type: "spot".to_string(),
+            value: value.to_string(),
+            label: label.to_string(),
+            market_type: market_type.to_string(),
         }])
     }
 

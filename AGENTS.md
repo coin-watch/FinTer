@@ -31,9 +31,10 @@ cargo fmt --check
 cargo clippy -- -D warnings
 ```
 
-Default exchanges: Binance spot/USDⓈ-M/COIN-M, Bybit, OKX, KuCoin, KuCoin futures.
-Enable extras explicitly (`--features exchange-kraken,...`); `minimal` builds
-Binance only.
+Default exchanges: Binance spot/USD-M, Bitget, Bybit, Hyperliquid, Kraken spot
+and futures, OKX. This matches CoinWatch's advertised catalog. Enable extras
+explicitly (`--features exchange-kucoin,...`); `minimal` builds Binance spot and
+USD-M only.
 
 ## Rules
 
