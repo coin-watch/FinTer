@@ -213,6 +213,9 @@ pub struct BridgeConfig {
     pub exchange: String,
     /// Trading pair symbol (e.g. `"BTC/USDT"`).
     pub symbol: String,
+    /// Catalog product family (`spot`, `swap`, or `future`) advertised by the
+    /// gateway. `None` lets the gateway infer it from the symbol.
+    pub market_type: Option<String>,
     /// Use sandbox/testnet.
     pub sandbox: bool,
     /// Kline timeframe (e.g. `"1m"`, `"5m"`, `"1h"`).
@@ -241,6 +244,7 @@ impl BridgeConfig {
             rest_base_url: service_base_url(),
             exchange: exchange.to_string(),
             symbol: symbol.to_string(),
+            market_type: None,
             sandbox: false,
             timeframe: "1m".to_string(),
             ohlcv_limit: 500,
@@ -258,6 +262,23 @@ impl BridgeConfig {
 
     pub fn production(exchange: &str, symbol: &str) -> Self {
         Self::default_dev(exchange, symbol)
+    }
+
+    /// Attach the catalog product family for a resolved execution/pane market.
+    pub fn set_market_type(&mut self, market_type: crate::data::trade_store::MarketType) {
+        self.market_type = Some(
+            market_type
+                .catalog_type(&self.exchange, &self.symbol)
+                .to_string(),
+        );
+    }
+
+    /// Attach the catalog product family the gateway infers from the pair.
+    pub fn set_inferred_market_type(&mut self) {
+        self.market_type = Some(
+            crate::data::trade_store::infer_catalog_market_type(&self.exchange, &self.symbol)
+                .to_string(),
+        );
     }
 
     /// Gateway market stream endpoint. Override only for local gateway work.
@@ -299,13 +320,18 @@ impl BridgeConfig {
     }
 
     pub fn ticker_snapshot_url(&self, module: &str) -> String {
-        format!(
-            "{}/api/v1/ticker?exchange={}&symbol={}&module={}&source=native",
+        let mut url = format!(
+            "{}/api/v1/ticker?exchange={}&symbol={}&module={}",
             self.rest_base_url,
             urlencoding::encode(&self.exchange.to_lowercase()),
             urlencoding::encode(&self.symbol),
             urlencoding::encode(&format!("{} · {}", module, self.symbol)),
-        )
+        );
+        if let Some(market_type) = self.market_type.as_deref() {
+            url.push_str(&format!("&type={}", urlencoding::encode(market_type)));
+        }
+        url.push_str("&source=native");
+        url
     }
 
     pub fn ohlcv_history_url(&self, until: Option<i64>) -> String {
@@ -318,6 +344,9 @@ impl BridgeConfig {
             self.ohlcv_limit,
             urlencoding::encode(&format!("Chart · {} ({})", self.symbol, self.timeframe)),
         );
+        if let Some(market_type) = self.market_type.as_deref() {
+            url.push_str(&format!("&type={}", urlencoding::encode(market_type)));
+        }
         if let Some(u) = until {
             // Only send `until` (matching the web version's fallback in
             // `shim.ts`). Forcing a `since` window would pin the request to a
@@ -575,10 +604,14 @@ enum Requirement<'a> {
     Ticker {
         exchange: &'a str,
         symbol: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        market_type: Option<&'a str>,
     },
     Trades {
         exchange: &'a str,
         symbol: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        market_type: Option<&'a str>,
         limit: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         since: Option<i64>,
@@ -586,11 +619,15 @@ enum Requirement<'a> {
     Orderbook {
         exchange: &'a str,
         symbol: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        market_type: Option<&'a str>,
         depth: u32,
     },
     Ohlcv {
         exchange: &'a str,
         symbol: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        market_type: Option<&'a str>,
         timeframe: &'a str,
         lookback: u32,
     },
@@ -889,6 +926,7 @@ async fn connect_and_stream(
             requirement: Requirement::Ticker {
                 exchange: &config.exchange,
                 symbol: &config.symbol,
+                market_type: config.market_type.as_deref(),
             },
         };
         write
@@ -902,6 +940,7 @@ async fn connect_and_stream(
             requirement: Requirement::Ohlcv {
                 exchange: &config.exchange,
                 symbol: &config.symbol,
+                market_type: config.market_type.as_deref(),
                 timeframe: &config.timeframe,
                 lookback: config.ohlcv_limit,
             },
@@ -917,6 +956,7 @@ async fn connect_and_stream(
             requirement: Requirement::Orderbook {
                 exchange: &config.exchange,
                 symbol: &config.symbol,
+                market_type: config.market_type.as_deref(),
                 depth: config.orderbook_depth,
             },
         };
@@ -931,6 +971,7 @@ async fn connect_and_stream(
             requirement: Requirement::Trades {
                 exchange: &config.exchange,
                 symbol: &config.symbol,
+                market_type: config.market_type.as_deref(),
                 limit: config.trade_limit,
                 since: trade_since,
             },
@@ -2047,6 +2088,7 @@ mod tests {
             rest_base_url: "https://coinwat.ch".to_string(),
             exchange: "binance".to_string(),
             symbol: "BTC/USDT".to_string(),
+            market_type: None,
             sandbox: false,
             timeframe: "1m".to_string(),
             ohlcv_limit: 500,
@@ -2070,6 +2112,69 @@ mod tests {
         assert!(!cfg.sandbox);
         assert_eq!(cfg.timeframe, "1m");
         assert_eq!(cfg.ohlcv_limit, 500);
+        assert!(cfg.market_type.is_none());
+    }
+
+    #[test]
+    fn requirement_omits_market_type_when_none() {
+        let requirement = Requirement::Ticker {
+            exchange: "binance",
+            symbol: "BTC/USDT",
+            market_type: None,
+        };
+        let value = serde_json::to_value(requirement).unwrap();
+        assert_eq!(value["kind"], "ticker");
+        assert!(value.get("market_type").is_none(), "value={value}");
+    }
+
+    #[test]
+    fn requirement_serializes_market_type_when_set() {
+        let requirement = Requirement::Ohlcv {
+            exchange: "binance",
+            symbol: "BTC/USDT:USDT",
+            market_type: Some("swap"),
+            timeframe: "1m",
+            lookback: 500,
+        };
+        let value = serde_json::to_value(requirement).unwrap();
+        assert_eq!(value["market_type"], "swap");
+    }
+
+    #[test]
+    fn requirement_variants_all_accept_market_type() {
+        let ticker = Requirement::Ticker {
+            exchange: "okx",
+            symbol: "BTC/USDT",
+            market_type: Some("spot"),
+        };
+        let trades = Requirement::Trades {
+            exchange: "okx",
+            symbol: "BTC/USDT",
+            market_type: Some("spot"),
+            limit: 100,
+            since: None,
+        };
+        let orderbook = Requirement::Orderbook {
+            exchange: "okx",
+            symbol: "BTC/USDT",
+            market_type: Some("spot"),
+            depth: 20,
+        };
+        let ohlcv = Requirement::Ohlcv {
+            exchange: "okx",
+            symbol: "BTC/USDT",
+            market_type: Some("spot"),
+            timeframe: "1m",
+            lookback: 500,
+        };
+        for requirement in [
+            serde_json::to_value(ticker).unwrap(),
+            serde_json::to_value(trades).unwrap(),
+            serde_json::to_value(orderbook).unwrap(),
+            serde_json::to_value(ohlcv).unwrap(),
+        ] {
+            assert_eq!(requirement["market_type"], "spot");
+        }
     }
 
     #[tokio::test]
@@ -2193,6 +2298,16 @@ mod tests {
             url.contains("module=Watchlist%20%C2%B7%20BTC%2FUSDT"),
             "url={url}"
         );
+        assert!(!url.contains("type="), "url={url}");
+        assert!(url.ends_with("source=native"), "url={url}");
+    }
+
+    #[test]
+    fn ticker_snapshot_url_carries_market_type() {
+        let mut cfg = base_cfg();
+        cfg.market_type = Some("swap".to_string());
+        let url = cfg.ticker_snapshot_url("Chart");
+        assert!(url.contains("&type=swap"), "url={url}");
         assert!(url.ends_with("source=native"), "url={url}");
     }
 
@@ -2202,6 +2317,15 @@ mod tests {
         assert!(url.contains("timeframe=1m"), "url={url}");
         assert!(url.contains("limit=500"), "url={url}");
         assert!(url.contains("symbol=BTC%2FUSDT"), "url={url}");
+        assert!(!url.contains("type="), "url={url}");
+    }
+
+    #[test]
+    fn ohlcv_history_url_carries_market_type() {
+        let mut cfg = base_cfg();
+        cfg.market_type = Some("future".to_string());
+        let url = cfg.ohlcv_history_url(None);
+        assert!(url.contains("&type=future"), "url={url}");
     }
 
     #[test]

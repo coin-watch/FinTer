@@ -1759,6 +1759,7 @@ pub async fn fetch_chart_candles(request: &ChartRequest) -> Result<Vec<OhlcvCand
 
     let mut config =
         crate::data::bridge::BridgeConfig::default_dev(request.exchange(), &request.symbol);
+    config.set_inferred_market_type();
     config.timeframe = request.timeframe().to_string();
 
     let interval_ms = crate::data::bridge::BridgeConfig::timeframe_to_ms(&config.timeframe).max(1);

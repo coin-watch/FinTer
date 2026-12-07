@@ -247,7 +247,12 @@ fn infer_market_type(exchange: &str, symbol: &str) -> crate::data::trade_store::
     {
         return MarketType::from_symbol_type(&info.symbol_type);
     }
-    MarketType::default_for_exchange(&exchange)
+    // Before the symbol catalog loads, follow the same symbol-shape inference
+    // the gateway uses instead of assuming the venue's default product.
+    match crate::data::trade_store::infer_catalog_market_type(&exchange, symbol) {
+        "swap" | "future" => MarketType::Futures,
+        _ => MarketType::Spot,
+    }
 }
 
 pub(super) fn update_pane_config(
@@ -2167,6 +2172,8 @@ impl PaneGridRenderer {
                                     // Older FinTer layouts used `timeframe`; web layouts use `interval`.
                                     let timeframe = config_str(config, "interval", &config_str(config, "timeframe", "1m"));
                                     let chart_type = config_str(config, "type", "candle_solid");
+                                    let market_type =
+                                        resolve_market_type(config, &exchange, &symbol);
 
                                     let mut chart_map = self.chart_views.borrow_mut();
 
@@ -2188,6 +2195,7 @@ impl PaneGridRenderer {
 
                                     if needs_recreate {
                                         let mut bridge_config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
+                                        bridge_config.set_market_type(market_type);
                                         bridge_config.timeframe = timeframe.clone();
                                         // The chart pane only renders candles and ticks; the
                                         // order book is owned by the DOM pane.
@@ -2324,6 +2332,8 @@ impl PaneGridRenderer {
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
                                     let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
+                                    let market_type =
+                                        resolve_market_type(config, &exchange, &symbol);
 
                                     let mut ticker_map = self.ticker_views.borrow_mut();
                                     let needs_recreate = match ticker_map.get(&pane_id) {
@@ -2333,7 +2343,7 @@ impl PaneGridRenderer {
 
                                     let panel = if needs_recreate {
                                         let panel = cx.new(|cx| {
-                                            let mut p = crate::components::ui::ticker_panel::TickerPanel::new(&exchange, &symbol, cx);
+                                            let mut p = crate::components::ui::ticker_panel::TickerPanel::new(&exchange, &symbol, market_type, cx);
                                             p.set_size(content_w, content_h);
                                             p
                                         });
@@ -2359,6 +2369,8 @@ impl PaneGridRenderer {
                                     let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let limit = config_usize(config, "limit", 20);
+                                    let market_type =
+                                        resolve_market_type(config, &exchange, &symbol);
 
                                     let mut orderbook_map = self.orderbook_views.borrow_mut();
                                     let needs_recreate = match orderbook_map.get(&pane_id) {
@@ -2368,6 +2380,7 @@ impl PaneGridRenderer {
 
                                     if needs_recreate {
                                         let mut bridge_config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
+                                        bridge_config.set_market_type(market_type);
                                         bridge_config.ticker = false;
                                         bridge_config.trades = false;
                                         bridge_config.kline = false;
@@ -2409,6 +2422,8 @@ impl PaneGridRenderer {
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
                                     let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
+                                    let market_type =
+                                        resolve_market_type(config, &exchange, &symbol);
                                     let mut tape_map = self.tape_views.borrow_mut();
                                     let needs_recreate = match tape_map.get(&pane_id) {
                                         Some(existing) => existing.exchange != exchange || existing.symbol != symbol,
@@ -2417,6 +2432,7 @@ impl PaneGridRenderer {
 
                                     if needs_recreate {
                                         let mut bridge_config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
+                                        bridge_config.set_market_type(market_type);
                                         bridge_config.ticker = false;
                                         bridge_config.orderbook = false;
                                         bridge_config.kline = false;
@@ -2488,6 +2504,7 @@ impl PaneGridRenderer {
                                     };
                                     if needs_recreate {
                                         let mut bridge_config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
+                                        bridge_config.set_market_type(market_type);
                                         bridge_config.trades = false;
                                         bridge_config.orderbook = false;
                                         bridge_config.kline = false;

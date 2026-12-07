@@ -64,6 +64,9 @@ pub struct ExchangeInfo {
     pub value: String,
     #[serde(default)]
     pub label: String,
+    /// Product families the catalog advertises for this exchange.
+    #[serde(default)]
+    pub markets: Vec<MarketInfo>,
 }
 
 impl ExchangeInfo {
@@ -72,6 +75,7 @@ impl ExchangeInfo {
             id: id.into(),
             value: value.into(),
             label: label.into(),
+            markets: Vec::new(),
         }
     }
 
@@ -82,6 +86,7 @@ impl ExchangeInfo {
             id: id_str.clone(),
             value: id_str,
             label,
+            markets: Vec::new(),
         }
     }
 
@@ -92,17 +97,56 @@ impl ExchangeInfo {
         if self.label.is_empty() {
             self.label = self.id.to_uppercase();
         }
+        self.markets = self
+            .markets
+            .into_iter()
+            .map(MarketInfo::normalized)
+            .collect();
         self
     }
 }
 
-/// A market type as returned by GET /api/exchanges/{id}/markets.
+/// A market product family advertised by the exchange catalog.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MarketInfo {
+    #[serde(default)]
     pub value: String,
+    #[serde(default)]
     pub label: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub market_type: String,
+    /// Whether the history/replay path covers this product family.
+    #[serde(default)]
+    pub history: bool,
+}
+
+impl MarketInfo {
+    pub fn new(
+        value: impl Into<String>,
+        label: impl Into<String>,
+        market_type: impl Into<String>,
+        history: bool,
+    ) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            market_type: market_type.into(),
+            history,
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        if self.market_type.is_empty() {
+            self.market_type = self.value.clone();
+        }
+        if self.value.is_empty() {
+            self.value = self.market_type.clone();
+        }
+        if self.label.is_empty() {
+            self.label = self.value.to_uppercase();
+        }
+        self
+    }
 }
 
 /// A trading symbol as returned by GET /api/exchanges/{id}/symbols.

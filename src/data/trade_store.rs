@@ -20,6 +20,63 @@ pub fn symbol_matches(a: &str, b: &str) -> bool {
     na == nb
 }
 
+fn is_dated_symbol(symbol: &str) -> bool {
+    let Some((_, suffix)) = symbol.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_digit())
+}
+
+fn settle_is_base(symbol: &str) -> bool {
+    let Some((base, settle)) = symbol.split_once(':') else {
+        return false;
+    };
+    let base_currency = base.split('/').next().unwrap_or("");
+    let settle_currency = settle.split('-').next().unwrap_or("");
+    !settle_currency.is_empty() && settle_currency == base_currency
+}
+
+/// Product family the gateway infers when the client omits `type`.
+///
+/// Mirrors `inferMarketType` in the realtime-ondemand contracts: dedicated
+/// adapter ids keep their historical fallback, a bare symbol is spot, an
+/// expiry suffix is a dated future, and Binance COIN-M settles in the base
+/// currency.
+pub fn infer_catalog_market_type(exchange: &str, symbol: &str) -> &'static str {
+    let ex = exchange.trim().to_ascii_lowercase();
+    if ex.ends_with("usdm") {
+        return "swap";
+    }
+    if ex.ends_with("coinm") || ex.ends_with("futures") {
+        return "future";
+    }
+    if !symbol.contains(':') {
+        return "spot";
+    }
+    if is_dated_symbol(symbol) {
+        return "future";
+    }
+    if ex == "binance" && settle_is_base(symbol) {
+        return "future";
+    }
+    "swap"
+}
+
+/// Catalog type for an explicit futures selection.
+///
+/// The execution desk's `Futures` means the venue's perpetual/linear product
+/// unless the symbol itself names a dated or COIN-M contract.
+fn futures_catalog_market_type(exchange: &str, symbol: &str) -> &'static str {
+    let ex = exchange.trim().to_ascii_lowercase();
+    if ex.ends_with("coinm") || is_dated_symbol(symbol) {
+        return "future";
+    }
+    if ex == "binance" && settle_is_base(symbol) {
+        return "future";
+    }
+    "swap"
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TradingMode {
     Paper,
@@ -104,30 +161,46 @@ impl MarketType {
 
     /// Market types that make sense for the selected exchange id.
     ///
-    /// Dedicated futures venues only trade futures. Unified venues can expose
-    /// spot, margin, and futures accounts. The remaining venues are treated as
-    /// spot/margin venues; if a venue does not actually support margin, the
-    /// balance request will surface a clear exchange error.
+    /// Follows the CoinWatch product catalog for the eight advertised venues.
+    /// `Margin` is an execution-account capability rather than a catalog
+    /// product, so it stays alongside the advertised spot market. Dedicated
+    /// futures venues only trade futures.
     pub fn available_for_exchange(exchange: &str) -> Vec<MarketType> {
         let ex = exchange.trim().to_ascii_lowercase();
-        if ex.contains("usdm")
-            || ex.contains("coinm")
-            || ex.contains("futures")
-            || ex.contains("perp")
-        {
-            vec![MarketType::Futures]
-        } else if ex == "bitget" || ex == "hyperliquid" {
-            vec![MarketType::Spot, MarketType::Futures]
-        } else if ex == "bybit" || ex == "okx" {
-            vec![MarketType::Spot, MarketType::Margin, MarketType::Futures]
-        } else {
-            vec![MarketType::Spot, MarketType::Margin]
+        match ex.as_str() {
+            "binance" | "bitget" | "bybit" | "okx" => {
+                vec![MarketType::Spot, MarketType::Margin, MarketType::Futures]
+            }
+            "binanceusdm" | "binancecoinm" | "krakenfutures" => vec![MarketType::Futures],
+            "hyperliquid" => vec![MarketType::Spot, MarketType::Futures],
+            "kraken" => vec![MarketType::Spot, MarketType::Margin],
+            _ if ex.contains("usdm")
+                || ex.contains("coinm")
+                || ex.contains("futures")
+                || ex.contains("perp") =>
+            {
+                vec![MarketType::Futures]
+            }
+            _ => vec![MarketType::Spot, MarketType::Margin],
         }
     }
 
     pub fn is_dedicated_futures_exchange(exchange: &str) -> bool {
         let ex = exchange.trim().to_ascii_lowercase();
         ex.contains("usdm") || ex.contains("coinm") || ex.contains("futures") || ex.contains("perp")
+    }
+
+    /// Catalog product family (`spot`, `swap`, `future`) for live and REST
+    /// market-data requests.
+    ///
+    /// Margin books are the spot books, so both map to `spot`. An explicit
+    /// futures choice keeps USD-M/perpetual requests on `swap` and only uses
+    /// `future` when the symbol names a dated or COIN-M contract.
+    pub fn catalog_type(self, exchange: &str, symbol: &str) -> &'static str {
+        match self {
+            MarketType::Spot | MarketType::Margin => "spot",
+            MarketType::Futures => futures_catalog_market_type(exchange, symbol),
+        }
     }
 
     /// CCXT `options.defaultType` / `fetch_balance` type for this market.
@@ -139,13 +212,9 @@ impl MarketType {
             // "margin" is not a valid defaultType there.
             MarketType::Margin if ex == "bybit" => "spot",
             MarketType::Margin => "margin",
-            MarketType::Futures => {
-                if ex == "binance" {
-                    "future"
-                } else {
-                    "swap"
-                }
-            }
+            // Execution stays on USD-M perpetuals. COIN-M (`future`) requires
+            // an explicit pane request and is not offered by this enum.
+            MarketType::Futures => "swap",
         }
     }
 }
@@ -1294,18 +1363,20 @@ mod tests {
 
     #[test]
     fn test_market_types_for_catalog_exchanges() {
-        assert_eq!(
-            MarketType::available_for_exchange("binanceusdm"),
-            vec![MarketType::Futures]
-        );
-        assert_eq!(
-            MarketType::available_for_exchange("krakenfutures"),
-            vec![MarketType::Futures]
-        );
-        assert_eq!(
-            MarketType::available_for_exchange("bitget"),
-            vec![MarketType::Spot, MarketType::Futures]
-        );
+        for exchange in ["binance", "bitget", "bybit", "okx"] {
+            assert_eq!(
+                MarketType::available_for_exchange(exchange),
+                vec![MarketType::Spot, MarketType::Margin, MarketType::Futures],
+                "exchange={exchange}"
+            );
+        }
+        for exchange in ["binanceusdm", "krakenfutures"] {
+            assert_eq!(
+                MarketType::available_for_exchange(exchange),
+                vec![MarketType::Futures],
+                "exchange={exchange}"
+            );
+        }
         assert_eq!(
             MarketType::available_for_exchange("hyperliquid"),
             vec![MarketType::Spot, MarketType::Futures]
@@ -1314,6 +1385,48 @@ mod tests {
             MarketType::available_for_exchange("kraken"),
             vec![MarketType::Spot, MarketType::Margin]
         );
+    }
+
+    #[test]
+    fn test_catalog_market_types_follow_the_symbol() {
+        assert_eq!(infer_catalog_market_type("binance", "BTC/USDT"), "spot");
+        assert_eq!(
+            infer_catalog_market_type("binance", "BTC/USDT:USDT"),
+            "swap"
+        );
+        assert_eq!(
+            infer_catalog_market_type("binance", "BTC/USD:BTC"),
+            "future"
+        );
+        assert_eq!(
+            infer_catalog_market_type("binance", "BTC/USDT:USDT-261225"),
+            "future"
+        );
+        assert_eq!(
+            infer_catalog_market_type("krakenfutures", "BTC/USD:USD"),
+            "future"
+        );
+
+        assert_eq!(
+            MarketType::Futures.catalog_type("binance", "BTC/USDT"),
+            "swap"
+        );
+        assert_eq!(
+            MarketType::Futures.catalog_type("binance", "BTC/USD:BTC"),
+            "future"
+        );
+        assert_eq!(
+            MarketType::Spot.catalog_type("binance", "BTC/USDT:USDT"),
+            "spot"
+        );
+        assert_eq!(MarketType::Margin.catalog_type("bybit", "BTC/USDT"), "spot");
+    }
+
+    #[test]
+    fn test_binance_futures_ccxt_type_is_usdm_swap() {
+        assert_eq!(MarketType::Futures.ccxt_type("binance"), "swap");
+        assert_eq!(MarketType::Futures.ccxt_type("binanceusdm"), "swap");
+        assert_eq!(MarketType::Margin.ccxt_type("bybit"), "spot");
     }
 
     #[test]

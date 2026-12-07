@@ -845,6 +845,7 @@ async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked:
         for (key, exchange, symbol) in target_pairs {
             if streams.contains_key(&key) { continue; }
             let mut config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
+            config.set_inferred_market_type();
             config.trades = false;
             config.orderbook = false;
             config.kline = false;

@@ -32,7 +32,12 @@ pub struct TickerPanel {
 }
 
 impl TickerPanel {
-    pub fn new(exchange: &str, symbol: &str, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        exchange: &str,
+        symbol: &str,
+        market_type: crate::data::trade_store::MarketType,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Coalesce external updates; weak access ends the task on panel close.
         cx.spawn(async move |this, cx| {
             let mut last_credit_rev = u64::MAX;
@@ -47,6 +52,7 @@ impl TickerPanel {
             }
         }).detach();
         let mut config = BridgeConfig::default_dev(exchange, symbol);
+        config.set_market_type(market_type);
         config.timeframe = "1h".to_string();
         // CoinWatch's ticker sparkline reuses the standard 500-candle snapshot.
         config.ohlcv_limit = 500;

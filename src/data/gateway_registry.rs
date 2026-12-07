@@ -11,7 +11,7 @@ use tracing::{error, info};
 
 use crate::data::client::{service_base_url, tokio_runtime};
 use crate::data::exchanges::{parse_exchanges_body, parse_symbols_body};
-use crate::data::models::{ExchangeInfo, SymbolInfo};
+use crate::data::models::{ExchangeInfo, MarketInfo, SymbolInfo};
 use crate::data::session_store;
 
 // ---------------------------------------------------------------------------
@@ -43,6 +43,109 @@ fn display_label(id: &str) -> &'static str {
         "okx" => "OKX",
         _ => "Exchange",
     }
+}
+
+/// One product family in the compiled fallback catalog.
+#[derive(Clone, Copy)]
+struct DefaultMarket {
+    market_type: &'static str,
+    label: &'static str,
+    history: bool,
+}
+
+const DEFAULT_SPOT_MARKET: DefaultMarket = DefaultMarket {
+    market_type: "spot",
+    label: "Spot",
+    history: true,
+};
+
+const DEFAULT_PERPETUAL_MARKET: DefaultMarket = DefaultMarket {
+    market_type: "swap",
+    label: "Perpetual",
+    history: true,
+};
+
+const DEFAULT_FUTURES_MARKET: DefaultMarket = DefaultMarket {
+    market_type: "future",
+    label: "Futures",
+    history: true,
+};
+
+const DEFAULT_SPOT_ONLY: &[DefaultMarket] = &[DEFAULT_SPOT_MARKET];
+
+const DEFAULT_MARKETS_BINANCE: &[DefaultMarket] = &[
+    DEFAULT_SPOT_MARKET,
+    DefaultMarket {
+        market_type: "swap",
+        label: "USD-M Futures",
+        history: true,
+    },
+    DefaultMarket {
+        market_type: "future",
+        label: "COIN-M Futures",
+        history: false,
+    },
+];
+
+const DEFAULT_MARKETS_BINANCEUSDM: &[DefaultMarket] = &[
+    DefaultMarket {
+        market_type: "swap",
+        label: "USD-M Futures",
+        history: true,
+    },
+    DefaultMarket {
+        market_type: "future",
+        label: "USD-M Dated Futures",
+        history: true,
+    },
+];
+
+const DEFAULT_MARKETS_BITGET: &[DefaultMarket] = &[DEFAULT_SPOT_MARKET, DEFAULT_PERPETUAL_MARKET];
+
+const DEFAULT_MARKETS_BYBIT: &[DefaultMarket] = &[
+    DEFAULT_SPOT_MARKET,
+    DEFAULT_PERPETUAL_MARKET,
+    DEFAULT_FUTURES_MARKET,
+];
+
+const DEFAULT_MARKETS_HYPERLIQUID: &[DefaultMarket] =
+    &[DEFAULT_SPOT_MARKET, DEFAULT_PERPETUAL_MARKET];
+
+const DEFAULT_MARKETS_KRAKENFUTURES: &[DefaultMarket] =
+    &[DEFAULT_PERPETUAL_MARKET, DEFAULT_FUTURES_MARKET];
+
+const DEFAULT_MARKETS_OKX: &[DefaultMarket] = &[
+    DEFAULT_SPOT_MARKET,
+    DEFAULT_PERPETUAL_MARKET,
+    DEFAULT_FUTURES_MARKET,
+];
+
+/// Product matrix used when the catalog has not supplied markets.
+fn default_markets(exchange: &str) -> &'static [DefaultMarket] {
+    match exchange.trim().to_ascii_lowercase().as_str() {
+        "binance" => DEFAULT_MARKETS_BINANCE,
+        "binanceusdm" => DEFAULT_MARKETS_BINANCEUSDM,
+        "bitget" => DEFAULT_MARKETS_BITGET,
+        "bybit" => DEFAULT_MARKETS_BYBIT,
+        "hyperliquid" => DEFAULT_MARKETS_HYPERLIQUID,
+        "krakenfutures" => DEFAULT_MARKETS_KRAKENFUTURES,
+        "okx" => DEFAULT_MARKETS_OKX,
+        _ => DEFAULT_SPOT_ONLY,
+    }
+}
+
+fn fallback_market_infos(exchange: &str) -> Vec<MarketInfo> {
+    default_markets(exchange)
+        .iter()
+        .map(|market| {
+            MarketInfo::new(
+                market.market_type,
+                market.label,
+                market.market_type,
+                market.history,
+            )
+        })
+        .collect()
 }
 
 const DEFAULT_SPOT_SYMBOLS: &[&str] = &[
@@ -235,6 +338,30 @@ impl GatewayRegistry {
         } else {
             inner.exchange_infos.clone()
         }
+    }
+
+    /// Product families the loaded catalog advertises for `exchange`.
+    ///
+    /// Returns `None` when the API has not supplied markets for the venue, so
+    /// callers can keep their narrower offline fallback.
+    pub fn catalog_markets(&self, exchange: &str) -> Option<Vec<MarketInfo>> {
+        let lower = exchange.trim().to_lowercase();
+        let inner = self.inner.lock().unwrap();
+        inner
+            .exchange_infos
+            .iter()
+            .find(|info| info.id.eq_ignore_ascii_case(&lower))
+            .filter(|info| !info.markets.is_empty())
+            .map(|info| info.markets.clone())
+    }
+
+    /// Product families for `exchange`, falling back to the compiled matrix.
+    ///
+    /// The fallback matches the CoinWatch catalog so the UI can offer every
+    /// product before the exchange fetch completes.
+    pub fn markets(&self, exchange: &str) -> Vec<MarketInfo> {
+        self.catalog_markets(exchange)
+            .unwrap_or_else(|| fallback_market_infos(exchange))
     }
 
     /// Returns the symbol list for `exchange`.
@@ -611,6 +738,85 @@ mod tests {
                 .iter()
                 .all(|id| is_compiled_exchange(id))
         );
+    }
+
+    #[test]
+    fn fallback_market_matrix_matches_the_catalog() {
+        let reg = GatewayRegistry {
+            inner: Arc::new(Mutex::new(RegistryInner::default())),
+        };
+        let summary = |exchange: &str| {
+            reg.markets(exchange)
+                .into_iter()
+                .map(|market| (market.market_type, market.history))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            summary("binance"),
+            vec![
+                ("spot".to_string(), true),
+                ("swap".to_string(), true),
+                ("future".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            summary("binanceusdm"),
+            vec![("swap".to_string(), true), ("future".to_string(), true)]
+        );
+        assert_eq!(
+            summary("bitget"),
+            vec![("spot".to_string(), true), ("swap".to_string(), true)]
+        );
+        assert_eq!(
+            summary("bybit"),
+            vec![
+                ("spot".to_string(), true),
+                ("swap".to_string(), true),
+                ("future".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            summary("hyperliquid"),
+            vec![("spot".to_string(), true), ("swap".to_string(), true)]
+        );
+        assert_eq!(summary("kraken"), vec![("spot".to_string(), true)]);
+        assert_eq!(
+            summary("krakenfutures"),
+            vec![("swap".to_string(), true), ("future".to_string(), true)]
+        );
+        assert_eq!(
+            summary("okx"),
+            vec![
+                ("spot".to_string(), true),
+                ("swap".to_string(), true),
+                ("future".to_string(), true),
+            ]
+        );
+        assert!(reg.catalog_markets("binance").is_none());
+    }
+
+    #[test]
+    fn loaded_markets_override_the_fallback_matrix() {
+        let mut binance = ExchangeInfo::new("binance", "binance", "Binance");
+        binance.markets = vec![
+            MarketInfo::new("spot", "Spot", "spot", true),
+            MarketInfo::new("swap", "Perpetual", "swap", true),
+        ];
+        let reg = GatewayRegistry {
+            inner: Arc::new(Mutex::new(RegistryInner {
+                exchanges: vec!["binance".to_string()],
+                exchange_infos: vec![binance],
+                exchanges_loaded: true,
+                ..Default::default()
+            })),
+        };
+
+        let markets = reg.catalog_markets("binance").expect("loaded markets");
+        assert_eq!(markets.len(), 2);
+        assert_eq!(markets[1].label, "Perpetual");
+        assert_eq!(reg.markets("BINANCE").len(), 2);
+        assert_eq!(reg.markets("kraken")[0].market_type, "spot");
     }
 
     #[test]

@@ -1,6 +1,22 @@
 use crate::data::client::{ApiClient, parse_api_response, tokio_runtime};
 use crate::data::error::{CoinWatchError, Result};
+use crate::data::gateway_registry::GatewayRegistry;
 use crate::data::models::{ExchangeInfo, MarketInfo, OhlcvCandle, SymbolInfo};
+
+/// Parse the `markets` array of an exchange entry, tolerating both the current
+/// `{type,label,history}` contract and older `{value,label,type}` payloads.
+fn parse_markets(item: &serde_json::Value) -> Vec<MarketInfo> {
+    item.get("markets")
+        .and_then(|value| value.as_array())
+        .map(|markets| {
+            markets
+                .iter()
+                .filter_map(|market| serde_json::from_value::<MarketInfo>(market.clone()).ok())
+                .map(MarketInfo::normalized)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Parse a raw API response body for exchanges, flexibly supporting plain string arrays,
 /// objects with `id`/`value`/`label`, and wrapped envelopes (`{ "exchanges": [...] }` or `{ "data": [...] }`).
@@ -58,7 +74,9 @@ pub fn parse_exchanges_body(body: &str) -> Result<Vec<ExchangeInfo>> {
                 .or_else(|| obj.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(id);
-            result.push(ExchangeInfo::new(id, value, label));
+            let mut info = ExchangeInfo::new(id, value, label);
+            info.markets = parse_markets(&item);
+            result.push(info);
         }
     }
     Ok(result)
@@ -138,6 +156,8 @@ pub struct OhlcvParams {
     pub since: Option<i64>,
     pub limit: Option<u32>,
     pub until: Option<i64>,
+    /// Catalog product family (`spot`, `swap`, or `future`) for this request.
+    pub market_type: Option<String>,
 }
 
 impl ApiClient {
@@ -166,9 +186,13 @@ impl ApiClient {
     }
 
     /// List market types for an exchange (e.g. spot, future, swap).
-    /// Mirrors CoinWatch client fallback.
+    /// Prefers the product families advertised by the loaded gateway catalog;
+    /// falls back to the legacy one-product inference while offline.
     pub fn list_markets(&self, exchange_id: &str) -> Result<Vec<MarketInfo>> {
         let id = exchange_id.trim().to_ascii_lowercase();
+        if let Some(markets) = GatewayRegistry::global().catalog_markets(&id) {
+            return Ok(markets);
+        }
         let (value, label, market_type) = if id.ends_with("usdm") {
             ("swap", "USD-M Futures", "swap")
         } else if id.ends_with("coinm") {
@@ -178,11 +202,7 @@ impl ApiClient {
         } else {
             ("spot", "Spot", "spot")
         };
-        Ok(vec![MarketInfo {
-            value: value.to_string(),
-            label: label.to_string(),
-            market_type: market_type.to_string(),
-        }])
+        Ok(vec![MarketInfo::new(value, label, market_type, false)])
     }
 
     /// List trading symbols for an exchange asynchronously, applying login session Bearer auth when available.
@@ -264,6 +284,14 @@ impl ApiClient {
             if let Some(until) = until {
                 req = req.query(&[("until", &until.to_string())]);
             }
+            if let Some(market_type) = params
+                .market_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                req = req.query(&[("type", market_type)]);
+            }
 
             let resp = req.send().await?;
             parse_api_response(resp).await
@@ -288,6 +316,7 @@ impl ApiClient {
             since: None,
             limit,
             until: None,
+            market_type: None,
         })
     }
 }
@@ -346,6 +375,45 @@ mod tests {
         assert_eq!(list2.len(), 1);
         assert_eq!(list2[0].id, "kraken");
         assert_eq!(list2[0].label, "Kraken");
+    }
+
+    #[test]
+    fn test_parse_exchanges_body_carries_markets() {
+        let json = r#"{"success":true,"exchanges":[
+            {"id":"binance","value":"binance","label":"Binance","markets":[
+                {"type":"spot","label":"Spot","history":true},
+                {"type":"swap","label":"USD-M Futures","history":true},
+                {"type":"future","label":"COIN-M Futures","history":false}
+            ]},
+            {"id":"kraken","label":"Kraken"}
+        ]}"#;
+        let list = parse_exchanges_body(json).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].markets.len(), 3);
+        assert_eq!(list[0].markets[0].market_type, "spot");
+        assert_eq!(list[0].markets[0].value, "spot");
+        assert_eq!(list[0].markets[0].label, "Spot");
+        assert!(list[0].markets[0].history);
+        assert_eq!(list[0].markets[2].market_type, "future");
+        assert!(!list[0].markets[2].history);
+        assert!(list[1].markets.is_empty());
+    }
+
+    #[test]
+    fn test_parse_exchanges_body_markets_without_id() {
+        // The fallback object path must keep markets when `id` is absent and
+        // the strict ExchangeInfo deserialization rejects the entry.
+        let json = r#"[{"value":"bitget","label":"Bitget","markets":[
+            {"type":"spot","label":"Spot"},
+            {"type":"swap","label":"Perpetual","history":true}
+        ]}]"#;
+        let list = parse_exchanges_body(json).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "bitget");
+        assert_eq!(list[0].markets.len(), 2);
+        assert_eq!(list[0].markets[0].value, "spot");
+        assert!(!list[0].markets[0].history);
+        assert!(list[0].markets[1].history);
     }
 
     #[test]
