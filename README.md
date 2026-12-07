@@ -44,7 +44,7 @@ Most market tools ask you to choose between a browser tab that eats your RAM and
 
 | **Workspace** | **Account & updates** |
 | --- | --- |
-| A resizable pane grid with saved layouts, a filesystem-style explorer for every file in your chosen folder, and a built-in text/image viewer for non-layout files. | Optional sign-in with tokens in the OS keyring, profile/settings sync, and verified HTTPS updates with SHA-256 metadata checks. |
+| A resizable pane grid with saved layouts, an AI Agent pane that analyses the workspace and can rearrange layouts, a filesystem-style explorer for every file in your chosen folder, and a built-in text/image viewer for non-layout files. | Optional sign-in with tokens in the OS keyring, profile/settings sync, and verified HTTPS updates with SHA-256 metadata checks. |
 
 ### Indicators
 

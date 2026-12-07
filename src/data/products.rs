@@ -835,8 +835,8 @@ impl PaneModule {
 /// Every module the pane settings popup offers, in menu order.
 ///
 /// `marketcap`, `alerts` and `history` are [`ModuleKind`]s without a product
-/// dependency; `newsfeed`, `feargreed` and `time` are product-agnostic modules
-/// that deliberately have no `ModuleKind` at all.
+/// dependency; `newsfeed`, `feargreed`, `time` and `agent` are product-agnostic
+/// modules that deliberately have no `ModuleKind` at all.
 pub const PANE_MODULES: &[PaneModule] = &[
     PaneModule::Kind(ModuleKind::Chart),
     PaneModule::Kind(ModuleKind::Ticker),
@@ -859,6 +859,10 @@ pub const PANE_MODULES: &[PaneModule] = &[
     PaneModule::Agnostic {
         id: "time",
         label: "Time",
+    },
+    PaneModule::Agnostic {
+        id: "agent",
+        label: "AI Agent",
     },
 ];
 
@@ -1324,6 +1328,7 @@ mod tests {
             ("newsfeed", "Newsfeed"),
             ("feargreed", "Fear and Greed Index"),
             ("time", "Time"),
+            ("agent", "AI Agent"),
         ] {
             let entry = PANE_MODULES
                 .iter()
@@ -1334,8 +1339,8 @@ mod tests {
         }
         assert_eq!(
             PANE_MODULES.len(),
-            ModuleKind::ALL.len() + 3,
-            "one entry per module kind plus the three product-agnostic modules"
+            ModuleKind::ALL.len() + 4,
+            "one entry per module kind plus the four product-agnostic modules"
         );
         for (index, entry) in PANE_MODULES.iter().enumerate() {
             assert!(
@@ -1391,6 +1396,9 @@ mod tests {
         assert!(!PANE_MODULES[10].matches("feargreed"));
         assert!(PANE_MODULES[12].matches("Time"));
         assert!(!PANE_MODULES[12].matches("newsfeed"));
+        assert!(PANE_MODULES[13].matches("agent"));
+        assert!(!PANE_MODULES[13].matches("chart"));
+        assert!(!PANE_MODULES[0].matches("agent"));
     }
 
     #[test]

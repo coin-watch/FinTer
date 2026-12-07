@@ -224,10 +224,6 @@ pub struct MainView {
     account_refresh_task: Option<Task<()>>,
     /// Periodically republishes live panel data to every Agent pane.
     agent_context_task: Option<Task<()>>,
-    /// Workspace-level Agent surface: floating composer and transcript.
-    agent_overlay_panel: Option<Entity<crate::components::ui::agent_panel::AgentPanel>>,
-    /// Last snapshot published to the workspace overlay Agent.
-    agent_overlay_context: Option<serde_json::Value>,
     /// Bounded cache of the active file's text for the Agent.
     agent_file_snapshot: Option<AgentFileSnapshot>,
     /// True while the background session-restore task is running.
@@ -296,8 +292,6 @@ impl MainView {
             account_summary_loading: false,
             account_refresh_task: None,
             agent_context_task: None,
-            agent_overlay_panel: None,
-            agent_overlay_context: None,
             agent_file_snapshot: None,
             is_restoring: false,
             user_settings: None,
@@ -1270,68 +1264,6 @@ impl MainView {
         }
     }
 
-    /// Create (once) the workspace-level Agent used by the floating composer.
-    /// It is not tied to a dashboard or pane, so `ui` directives fall back to the
-    /// dashboard currently under the cursor.
-    fn ensure_agent_overlay_panel(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Entity<crate::components::ui::agent_panel::AgentPanel> {
-        if let Some(panel) = &self.agent_overlay_panel {
-            return panel.clone();
-        }
-        let panel = cx.new(|cx| crate::components::ui::agent_panel::AgentPanel::new(cx));
-        if let Some(context) = self.agent_overlay_context.clone() {
-            panel.update(cx, |panel, _| panel.set_context(context));
-        }
-        self.agent_overlay_panel = Some(panel.clone());
-        panel
-    }
-
-    /// Build the floating workspace Agent surfaces (transcript and composer).
-    ///
-    /// Shown on dashboards and text-file tabs. Both elements are absolutely
-    /// positioned, so the caller must place them in a `relative()` container.
-    fn agent_overlay_elements(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (Option<AnyElement>, Option<AnyElement>) {
-        if !matches!(self.current_page, Page::Home | Page::Dashboard | Page::File) {
-            return (None, None);
-        }
-
-        let overlay_panel = self.ensure_agent_overlay_panel(cx);
-        let overlay_bubbles = overlay_panel.read(cx).overlay_bubbles_visible().then(|| {
-            overlay_panel.update(cx, |panel, cx| panel.render_overlay_bubbles(window, cx))
-        });
-        let overlay_composer = if overlay_panel.read(cx).overlay_composer_visible() {
-            Some(overlay_panel.update(cx, |panel, cx| panel.render_overlay_composer(window, cx)))
-        } else {
-            let panel_for_open = overlay_panel.clone();
-            Some(
-                div()
-                    .absolute()
-                    .bottom(px(20.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        Button::new("agent-overlay-open")
-                            .label("Ask FinTer…")
-                            .on_click(move |_, _, app| {
-                                panel_for_open.update(app, |panel, cx| {
-                                    panel.set_overlay_composer_visible(true, cx);
-                                });
-                            }),
-                    )
-                    .into_any_element(),
-            )
-        };
-        (overlay_bubbles, overlay_composer)
-    }
-
     /// Applies one Agent-issued workspace command and reports the outcome.
     ///
     /// `caller_dashboard` identifies the dashboard hosting the conversation, if
@@ -2138,11 +2070,12 @@ impl MainView {
             "terminal": terminal,
             "dashboards": dashboards,
         });
-        // The workspace-level Agent lives outside every dashboard, so it needs
-        // the snapshot pushed directly.
-        self.agent_overlay_context = Some(context.clone());
-        if let Some(panel) = self.agent_overlay_panel.clone() {
-            panel.update(cx, |panel, _| panel.set_context(context));
+        // Every Agent pane keeps its own conversation but shares the workspace
+        // snapshot: push it to each dashboard's grid, which also retains it for
+        // panes created before the next refresh.
+        for home in homes.values() {
+            let grid = home.read(cx).pane_grid.clone();
+            grid.update(cx, |grid, cx| grid.set_agent_context(context.clone(), cx));
         }
     }
 
@@ -5590,7 +5523,6 @@ impl Render for MainView {
         // Generic file from the explorer: keep the icon rail and Layouts
         // sidebar visible so other files can be opened without leaving.
         if current_page == Page::File && !split_workspace {
-            let (overlay_bubbles, overlay_composer) = self.agent_overlay_elements(window, cx);
             let mono_font = cx.theme().mono_font_family.clone();
             let drag_active = cx.has_active_drag();
             let hover_left = drag_active && self.edge_hover == Some((0, true));
@@ -5630,8 +5562,6 @@ impl Render for MainView {
                             },
                         ))
                         .child(editor)
-                        .children(overlay_bubbles)
-                        .children(overlay_composer)
                         .when(hover_left, |this| {
                             this.child(Self::split_ghost(
                                 0,
@@ -5922,11 +5852,6 @@ impl Render for MainView {
             .detach();
         }
 
-        // Workspace-level Agent: a floating composer at the bottom and a
-        // transcript pinned to the top-right. Both are absolutely positioned
-        // children of the workspace body, so the pane grid keeps its full size.
-        let (overlay_bubbles, overlay_composer) = self.agent_overlay_elements(window, cx);
-
         let mono_font = cx.theme().mono_font_family.clone();
         let single_drag_active = cx.has_active_drag() && !split_workspace;
         let single_workspace_page = matches!(current_page, Page::Home | Page::Dashboard);
@@ -6036,8 +5961,6 @@ impl Render for MainView {
                             })
                             .into_any_element()
                     })
-                .children(overlay_bubbles)
-                .children(overlay_composer)
                 .when(!split_workspace, |this| {
                     this.child(Self::render_single_edge_zone(
                         true,

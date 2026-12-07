@@ -3,7 +3,6 @@ use gpui::*;
 use gpui::prelude::FluentBuilder;
 use gpui_component::{h_flex, v_flex};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::Sizable;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::theme::ActiveTheme;
@@ -79,11 +78,12 @@ pub struct AgentPanel {
     context_bytes: usize,
     /// Inline chart entities keyed by message + segment + market identity.
     chart_views: std::collections::HashMap<String, Entity<AgentChart>>,
-    /// Whether the floating transcript is expanded.
-    overlay_bubbles_visible: bool,
-    /// Whether the floating composer is shown. Hiding it leaves the compact
-    /// "Ask FinTer…" pill in the workspace.
-    overlay_composer_visible: bool,
+    /// Id of the dashboard this pane lives in. Used as the default target for
+    /// `ui` directives that omit their `dashboard` selector.
+    dashboard_id: Option<String>,
+    /// Pane-grid id of this Agent module. Layout actions use it to protect the
+    /// pane (and its conversation) from being replaced or closed.
+    pane_id: Option<String>,
 }
 
 impl AgentPanel {
@@ -136,33 +136,21 @@ impl AgentPanel {
             module_count: 0,
             context_bytes: 0,
             chart_views: std::collections::HashMap::new(),
-            overlay_bubbles_visible: true,
-            overlay_composer_visible: true,
+            dashboard_id: None,
+            pane_id: None,
         }
     }
 
-    /// Whether the floating transcript should be painted by the workspace.
-    pub fn overlay_bubbles_visible(&self) -> bool {
-        self.overlay_bubbles_visible
+    /// Records which dashboard this Agent pane belongs to, so layout directives
+    /// default to the dashboard the user is actually looking at.
+    pub fn set_dashboard_id(&mut self, dashboard_id: Option<String>) {
+        self.dashboard_id = dashboard_id;
     }
 
-    /// Whether the floating composer should be painted by the workspace.
-    pub fn overlay_composer_visible(&self) -> bool {
-        self.overlay_composer_visible
-    }
-
-    pub fn set_overlay_bubbles_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.overlay_bubbles_visible != visible {
-            self.overlay_bubbles_visible = visible;
-            cx.notify();
-        }
-    }
-
-    pub fn set_overlay_composer_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.overlay_composer_visible != visible {
-            self.overlay_composer_visible = visible;
-            cx.notify();
-        }
+    /// Records the pane hosting this conversation, so `ui` directives that omit
+    /// a pane fall back to it and layout actions can protect its slot.
+    pub fn set_pane_id(&mut self, pane_id: Option<String>) {
+        self.pane_id = pane_id;
     }
 
     pub fn current_conversation_id(&self) -> Option<String> {
@@ -525,27 +513,28 @@ impl AgentPanel {
         self.in_flight = None;
         self.request_epoch = self.request_epoch.wrapping_add(1);
         let epoch = self.request_epoch;
-        // The Agent only runs as the workspace overlay, never inside a pane, so
-        // layout directives fall back to the dashboard under the cursor.
+        // Tell the model which pane is asking. The shared snapshot is built by
+        // MainView, so caller identity is attached here, per conversation.
         if let Some(root) = context.as_object_mut() {
             root.insert(
                 "caller".to_string(),
                 serde_json::json!({
-                    "dashboard": null,
-                    "pane": null,
-                    "surface": "workspace_overlay",
+                    "dashboard": self.dashboard_id.clone(),
+                    "pane": self.pane_id.clone(),
+                    "surface": "pane",
                 }),
             );
         }
+        // Captured before the async task: layout and workspace directives need
+        // to know which dashboard/pane is asking, even if the panel moves.
+        let caller_dashboard = self.dashboard_id.clone();
+        let caller_pane = self.pane_id.clone();
         // Clear the visible editor immediately on every accepted submission,
         // rather than waiting for the asynchronous response to arrive.
         if let Some(input) = self.input.as_ref() {
             input.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.prompt.clear();
-        // A reply that is not visible is not useful. Re-open the floating
-        // transcript as soon as a message is accepted from the overlay.
-        self.overlay_bubbles_visible = true;
 
         // Create the conversation pair immediately so the question and a
         // "Thinking…" placeholder bubble appear instantly without waiting for
@@ -753,23 +742,25 @@ impl AgentPanel {
                     let trade_receipts = crate::data::agent::execute_trades_in_reply(&text);
                     // Layout and workspace directives mutate whole entities, so
                     // they run in app scope first. Executing them inside the
-                    // panel's own update would re-enter the panel while a
-                    // command refreshes the workspace snapshot.
+                    // panel's own update would re-enter `set_agent_context` on
+                    // this very entity when a command refreshes the snapshot.
                     let (ui_receipts, terminal_receipts) = {
                         let text = text.clone();
+                        let caller_dashboard = caller_dashboard.clone();
+                        let caller_pane = caller_pane.clone();
                         cx.update(|cx| {
                             let terminal_receipts =
                                 crate::components::ui::terminal_control::execute_terminal_actions_in_reply(
                                     &text,
-                                    None,
-                                    None,
+                                    caller_dashboard.as_deref(),
+                                    caller_pane.as_deref(),
                                     cx,
                                 );
                             let ui_receipts =
                                 crate::components::ui::pane_control::execute_ui_actions_in_reply(
                                     &text,
-                                    None,
-                                    None,
+                                    caller_dashboard.as_deref(),
+                                    caller_pane.as_deref(),
                                     cx,
                                 );
                             (ui_receipts, terminal_receipts)
@@ -950,8 +941,8 @@ impl AgentPanel {
 
     /// Detect provider changes and kick off model discovery exactly once.
     ///
-    /// Shared by the pane view and the floating composer so a fresh install can
-    /// select a model from the workspace overlay without opening a pane first.
+    /// Runs on every render so a fresh install can pick a model without first
+    /// opening the Agent pane.
     fn sync_provider(&mut self, cx: &mut Context<Self>) {
         let resolved = crate::data::agent::provider_config();
         let current_provider = (resolved.base_url.clone(), resolved.api_key.clone());
@@ -971,7 +962,7 @@ impl AgentPanel {
     }
 
     /// Parse every completed reply once so charts and receipts can be rendered
-    /// consistently by the pane view and the workspace overlay.
+    /// consistently by the pane view.
     fn parsed_messages(&self) -> Vec<Vec<MessageSegment>> {
         self.history
             .iter()
@@ -1127,303 +1118,8 @@ impl AgentPanel {
         }
         content.into_any_element()
     }
-
-    /// The floating transcript pinned to the top-right of the workspace.
-    ///
-    /// The returned element is absolutely positioned by this method so the
-    /// workspace container only has to append it. The transcript is a solid
-    /// instrument panel: translucency over live charts made text hard to read.
-    pub fn render_overlay_bubbles(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.ensure_input(window, cx);
-        if !self.overlay_bubbles_visible || self.history.is_empty() {
-            return div().absolute().into_any_element();
-        }
-
-        // Keep the newest reply in view unless the user has scrolled away.
-        // This mirrors the pane view; without it the overlay keeps rendering
-        // below the fold while a reply is streaming.
-        let distance_from_bottom =
-            self.chat_scroll.max_offset().height + self.chat_scroll.offset().y;
-        if distance_from_bottom <= px(2.0) {
-            self.chat_scroll.scroll_to_bottom();
-        }
-
-        let colors = cx.theme().colors.clone();
-        let mono_font = cx.theme().mono_font_family.clone();
-        let parsed_messages = self.parsed_messages();
-        let chart_entities = self.materialize_charts(&parsed_messages, cx);
-
-        let title = if self.conversation_title.trim().is_empty() {
-            "Agent".to_string()
-        } else {
-            self.conversation_title.clone()
-        };
-
-        let header = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .border_b_1()
-            .border_color(colors.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .child(title),
-            )
-            .child(
-                h_flex()
-                    .gap(px(2.0))
-                    .child(
-                        Button::new("agent-overlay-new")
-                            .label("New")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_new_conversation(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("agent-overlay-hide")
-                            .label("—")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_overlay_bubbles_visible(false, cx);
-                            })),
-                    ),
-            );
-
-        // Cap the transcript relative to the window so it never becomes a wall
-        // of panel on a short workspace.
-        let mut message_max_h = window.viewport_size().height * 0.55;
-        if message_max_h < px(220.0) {
-            message_max_h = px(220.0);
-        }
-        if message_max_h > px(560.0) {
-            message_max_h = px(560.0);
-        }
-
-        let mut messages = v_flex()
-            .id("agent-overlay-bubbles")
-            .w_full()
-            .min_h_0()
-            .max_h(message_max_h)
-            .overflow_y_scroll()
-            .track_scroll(&self.chat_scroll)
-            .gap(px(8.0))
-            .p(px(10.0));
-
-        for (idx, msg) in self.history.iter().enumerate() {
-            messages = messages.child(
-                div().w_full().flex().justify_end().child(
-                    div()
-                        .max_w(px(320.0))
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(colors.secondary)
-                        .border_1()
-                        .border_color(colors.primary.opacity(0.35))
-                        .text_color(colors.foreground)
-                        .text_sm()
-                        .child(msg.prompt.clone()),
-                ),
-            );
-
-            let (agent_bg, agent_border) = if msg.failed {
-                (colors.popover, colors.danger)
-            } else {
-                (colors.muted, colors.border)
-            };
-            messages = messages.child(
-                div().w_full().flex().justify_start().child(
-                    div()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(agent_bg)
-                        .border_1()
-                        .border_color(agent_border)
-                        .child(if msg.typing {
-                            Self::render_typing_text(
-                                &crate::data::agent::strip_chart_directives(&msg.response),
-                                &colors,
-                                self.status.as_deref(),
-                            )
-                        } else {
-                            Self::render_message_content(
-                                "agent-overlay",
-                                1_000_000,
-                                idx,
-                                msg,
-                                &parsed_messages[idx],
-                                &chart_entities,
-                                &colors,
-                                &mono_font,
-                                window,
-                                cx,
-                            )
-                        }),
-                ),
-            );
-        }
-
-        let panel = v_flex()
-            .w(px(420.0))
-            .max_h(message_max_h + px(52.0))
-            .rounded(px(12.0))
-            .bg(colors.popover)
-            .border_1()
-            .border_color(colors.border)
-            .shadow_lg()
-            .overflow_hidden()
-            .child(header)
-            .child(messages);
-
-        div()
-            .absolute()
-            .top(px(12.0))
-            .right(px(16.0))
-            .child(panel)
-            .into_any_element()
-    }
-
-    /// The floating composer anchored to the bottom of the workspace.
-    ///
-    /// The full-width wrapper is deliberately non-interactive: only the card
-    /// captures the pointer, so the pane grid remains usable either side of it.
-    pub fn render_overlay_composer(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.ensure_input(window, cx);
-        self.sync_provider(cx);
-        if !self.overlay_composer_visible {
-            return div().absolute().into_any_element();
-        }
-
-        let colors = cx.theme().colors.clone();
-        let input = self.input.as_ref().unwrap().clone();
-        let models = self.models.clone();
-        let selected = self.selected_model.clone();
-        let owner = cx.entity().downgrade();
-
-        let model_label = if self.models_loading {
-            "Loading…".to_string()
-        } else {
-            selected.clone()
-        };
-
-        let model_button = Button::new("agent-overlay-model")
-            .w(px(210.0))
-            .overflow_hidden()
-            .tooltip(model_label.clone())
-            .label(short_model_label(&model_label, 16))
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
-                for model in &models {
-                    let value = model.clone();
-                    let checked = value == selected;
-                    let owner = owner.clone();
-                    let display = short_model_label(&value, 42);
-                    menu = menu.item(
-                        PopupMenuItem::new(display)
-                            .checked(checked)
-                            .on_click(move |_, _, app| {
-                                let _ = owner.update(app, |panel, cx| {
-                                    panel.selected_model = value.clone();
-                                    if let Err(error) =
-                                        crate::data::agent::save_selected_model(&value)
-                                    {
-                                        let message = format!(
-                                            "Could not save the selected model: {error}"
-                                        );
-                                        toast::error(message).always().push_ctx(cx);
-                                    }
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu.scrollable(true).max_h(px(420.0)).max_w(px(420.0))
-            });
-
-        let footer = h_flex()
-            .w_full()
-            .items_center()
-            .gap(px(6.0))
-            .child(model_button)
-            .child(
-                Button::new("agent-overlay-history")
-                    .label("Chat")
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_overlay_bubbles_visible(true, cx);
-                    })),
-            )
-            .child(div().flex_1())
-            .child(if self.loading {
-                Button::new("agent-overlay-stop")
-                    .label("Stop")
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                    .into_any_element()
-            } else {
-                Button::new("agent-overlay-send")
-                    .label("Send")
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                    .into_any_element()
-            })
-            .child(
-                Button::new("agent-overlay-close")
-                    .label("×")
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_overlay_composer_visible(false, cx);
-                    })),
-            );
-
-        let card = v_flex()
-            .w(px(640.0))
-            .max_w(relative(0.94))
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(12.0))
-            .bg(colors.popover)
-            .border_1()
-            .border_color(colors.border)
-            .shadow_lg()
-            .occlude()
-            .child(Input::new(&input).w_full())
-            .child(footer);
-
-        let stack = v_flex().items_center().gap(px(4.0)).child(card);
-
-        div()
-            .absolute()
-            .bottom(px(20.0))
-            .left(px(0.0))
-            .right(px(0.0))
-            .flex()
-            .justify_center()
-            .child(stack)
-            .into_any_element()
-    }
 }
+
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_input(window, cx);

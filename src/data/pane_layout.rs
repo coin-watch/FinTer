@@ -1,9 +1,9 @@
 //! Validation and construction helpers for Agent-driven dashboards.
 //!
 //! The model is good at choosing modules but unreliable at producing a correct
-//! binary pane tree. This module is the safety layer between the two: it
-//! normalises module aliases and market config, clamps unsafe split ratios,
-//! and builds known-good presets.
+//! binary pane tree. This module is the safety layer between the two: it keeps
+//! the agent pane alive, normalises module aliases and market config, clamps
+//! unsafe split ratios, and builds known-good presets.
 
 use serde_json::{Map, Value, json};
 
@@ -45,10 +45,29 @@ pub fn normalize_module_type(raw: &str) -> String {
         "newsfeed" | "news_feed" | "news" => "newsfeed",
         "time" | "clock" | "clocks" => "time",
         "feargreed" | "fear_greed" | "fear_and_greed" | "sentiment" => "feargreed",
+        "agent" | "ai" | "assistant" => "agent",
         "empty" | "none" | "blank" | "placeholder" => "empty",
         _ => "empty",
     }
     .to_string()
+}
+
+/// Whether a pane hosts an Agent conversation.
+///
+/// Saved layouts spelled the module `agent`, `ai` and `assistant`, so every
+/// spelling counts; the module id itself is `agent`.
+pub fn is_agent_type(module_type: &str) -> bool {
+    normalize_module_type(module_type) == "agent"
+}
+
+/// Whether `module` is the entry a pane's `module_type` names.
+///
+/// [`crate::data::products::PaneModule::matches`] knows the spellings the
+/// taxonomy itself accepts; routing the rest through
+/// [`normalize_module_type`] means a pane saved as `ai` still shows `AI Agent`
+/// as its checked module.
+pub fn module_entry_matches(module: crate::data::products::PaneModule, module_type: &str) -> bool {
+    module.matches(module_type) || normalize_module_type(module_type) == module.id()
 }
 
 pub fn is_market_module(module_type: &str) -> bool {
@@ -132,7 +151,7 @@ fn collect_market_configs(node: &PaneNode, chart: &mut Option<Value>, market: &m
 pub fn config_for(module_type: &str, base: &Value, overrides: &Value) -> Value {
     if matches!(
         module_type,
-        "empty" | "time" | "feargreed" | "marketcap" | "newsfeed"
+        "agent" | "empty" | "time" | "feargreed" | "marketcap" | "newsfeed"
     ) {
         return if overrides.is_object() {
             overrides.clone()
@@ -183,7 +202,10 @@ fn normalize_pane_data(data: &mut ModuleData, base: &Value) {
     if !data.config.is_object() {
         data.config = json!({});
     }
-    data.config = config_for(&kind, base, &data.config);
+    // Agent config may carry conversation state; keep it verbatim.
+    if !is_agent_type(&kind) {
+        data.config = config_for(&kind, base, &data.config);
+    }
     data.module_type = Some(kind);
 }
 
@@ -288,6 +310,177 @@ pub fn find_pane(tree: &PaneNode, id: &str) -> Option<ModuleData> {
         .map(|(_, data)| data.clone())
 }
 
+fn find_pane_data_mut<'a>(node: &'a mut PaneNode, id: &str) -> Option<&'a mut ModuleData> {
+    match node {
+        PaneNode::Pane { id: pane_id, data } if pane_id == id => Some(data),
+        PaneNode::Pane { .. } => None,
+        PaneNode::Split { a, b, .. } => {
+            find_pane_data_mut(a, id).or_else(|| find_pane_data_mut(b, id))
+        }
+    }
+}
+
+fn rename_pane(node: &mut PaneNode, from: &str, to: &str) -> bool {
+    match node {
+        PaneNode::Pane { id, .. } if id == from => {
+            *id = to.to_string();
+            true
+        }
+        PaneNode::Pane { .. } => false,
+        PaneNode::Split { a, b, .. } => rename_pane(a, from, to) || rename_pane(b, from, to),
+    }
+}
+
+fn first_agent_id(tree: &PaneNode) -> Option<String> {
+    let mut entries = Vec::new();
+    pane_entries(tree, &mut entries);
+    entries
+        .into_iter()
+        .find(|(_, data)| data.module_type.as_deref().is_some_and(is_agent_type))
+        .map(|(id, _)| id.clone())
+}
+
+fn agent_ids(tree: &PaneNode) -> Vec<String> {
+    let mut entries = Vec::new();
+    pane_entries(tree, &mut entries);
+    entries
+        .into_iter()
+        .filter(|(_, data)| data.module_type.as_deref().is_some_and(is_agent_type))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The pane running the Agent conversation, preferring the caller's pane.
+pub fn find_agent_pane(tree: &PaneNode, preferred: Option<&str>) -> Option<(String, ModuleData)> {
+    if let Some(preferred) = preferred
+        && let Some(data) = find_pane(tree, preferred)
+        && data.module_type.as_deref().is_some_and(is_agent_type)
+    {
+        return Some((preferred.to_string(), data));
+    }
+
+    let id = first_agent_id(tree)?;
+    let data = find_pane(tree, &id)?;
+    Some((id, data))
+}
+
+fn first_empty_id(tree: &PaneNode) -> Option<String> {
+    let mut entries = Vec::new();
+    pane_entries(tree, &mut entries);
+    entries
+        .into_iter()
+        .find(|(_, data)| {
+            data.module_type
+                .as_deref()
+                .map(|kind| normalize_module_type(kind) == "empty")
+                .unwrap_or(true)
+        })
+        .map(|(id, _)| id.clone())
+}
+
+fn replace_empty_with_agent(tree: &mut PaneNode, id: String, data: ModuleData) -> bool {
+    let Some(empty_id) = first_empty_id(tree) else {
+        return false;
+    };
+    if !rename_pane(tree, &empty_id, &id) {
+        return false;
+    }
+    if let Some(slot) = find_pane_data_mut(tree, &id) {
+        *slot = data;
+        true
+    } else {
+        false
+    }
+}
+
+fn wrap_with_agent(tree: &mut PaneNode, id: String, data: ModuleData) {
+    let placeholder = PaneNode::Pane {
+        id: PaneNode::generate_id(),
+        data: ModuleData::default(),
+    };
+    let old = std::mem::replace(tree, placeholder);
+    *tree = PaneNode::Split {
+        id: PaneNode::generate_id(),
+        axis: Axis::Vertical,
+        ratio: 0.72,
+        a: Box::new(old),
+        b: Box::new(PaneNode::Pane { id, data }),
+    };
+}
+
+/// Guarantee that `tree` contains the current Agent pane and keeps its id, so
+/// the renderer reuses the existing AgentPanel entity and conversation.
+///
+/// This is what holds the "at most one agent pane per dashboard" invariant: a
+/// layout that arrives with an agent slot is adopted, and a layout that arrives
+/// without one gets the caller's pane back instead of silently dropping it.
+pub fn ensure_agent_pane(
+    tree: &mut PaneNode,
+    agent: Option<(String, ModuleData)>,
+) -> Result<(), String> {
+    match agent {
+        Some((id, data)) => {
+            if find_pane(tree, &id).is_some() {
+                // The new layout reused the agent pane's id. Force it back to
+                // the agent module; a model must never overwrite the caller.
+                if let Some(existing) = find_pane_data_mut(tree, &id) {
+                    *existing = data;
+                }
+                return Ok(());
+            }
+
+            if let Some(model_agent_id) = first_agent_id(tree) {
+                // Keep the model's slot but rename it to the caller's id so the
+                // AgentPanel cache survives the layout replacement.
+                if !rename_pane(tree, &model_agent_id, &id) {
+                    return Err("Could not preserve the agent pane.".into());
+                }
+                if let Some(existing) = find_pane_data_mut(tree, &id) {
+                    *existing = data;
+                }
+                return Ok(());
+            }
+
+            if agent_ids(tree).is_empty() {
+                let mut panes = 0;
+                let mut depth = 0;
+                tree_stats(tree, 0, &mut panes, &mut depth);
+                if panes >= MAX_PANES && !replace_empty_with_agent(tree, id.clone(), data.clone()) {
+                    return Err(format!(
+                        "Layout already has {panes} panes; no room to keep the agent pane."
+                    ));
+                }
+                if panes < MAX_PANES {
+                    wrap_with_agent(tree, id, data);
+                }
+            }
+            Ok(())
+        }
+        None => {
+            if !agent_ids(tree).is_empty() {
+                return Ok(());
+            }
+            let mut panes = 0;
+            let mut depth = 0;
+            tree_stats(tree, 0, &mut panes, &mut depth);
+            let data = ModuleData {
+                module_type: Some("agent".into()),
+                config: json!({}),
+            };
+            if panes >= MAX_PANES {
+                if replace_empty_with_agent(tree, PaneNode::generate_id(), data) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Layout already has {panes} panes; no room for an agent pane."
+                ));
+            }
+            wrap_with_agent(tree, PaneNode::generate_id(), data);
+            Ok(())
+        }
+    }
+}
+
 fn pane(kind: &str, base: &Value, overrides: &Value) -> PaneNode {
     PaneNode::Pane {
         id: PaneNode::generate_id(),
@@ -316,7 +509,8 @@ fn v(ratio: f32, a: PaneNode, b: PaneNode) -> PaneNode {
     split(Axis::Vertical, ratio, a, b)
 }
 
-/// Build a known-good layout.
+/// Build a known-good layout. The caller should run [`ensure_agent_pane`] with
+/// the existing agent pane afterwards.
 pub fn build_preset(name: &str, base: &Value, overrides: &Value) -> Result<PaneNode, String> {
     let preset = name.trim().to_ascii_lowercase();
     let chart = || pane("chart", base, overrides);
@@ -378,8 +572,34 @@ mod tests {
         assert_eq!(normalize_module_type("Order Book"), "orderbook");
         assert_eq!(normalize_module_type("market_cap"), "marketcap");
         assert_eq!(normalize_module_type("Trade Desk"), "execution");
-        assert_eq!(normalize_module_type("agent"), "empty");
+        // The agent pane keeps its own module id; every saved spelling maps to it.
+        assert_eq!(normalize_module_type("agent"), "agent");
+        assert_eq!(normalize_module_type("AI"), "agent");
+        assert_eq!(normalize_module_type("Assistant"), "agent");
+        assert!(is_agent_type("agent"));
+        assert!(is_agent_type("ai"));
+        assert!(is_agent_type("assistant"));
+        assert!(!is_agent_type("chart"));
         assert_eq!(normalize_module_type("wat"), "empty");
+    }
+
+    /// The agent module is offered by the single module list, so the selector
+    /// menu and the agent-facing inventory cannot disagree.
+    #[test]
+    fn agent_is_listed_once_in_the_module_inventory() {
+        let agent = crate::data::products::PANE_MODULES
+            .iter()
+            .copied()
+            .find(|module| module.id() == "agent")
+            .expect("agent must be selectable");
+        assert_eq!(agent.label(), "AI Agent");
+        assert_eq!(
+            module_types().iter().filter(|id| **id == "agent").count(),
+            1
+        );
+        assert!(module_entry_matches(agent, "agent"));
+        assert!(module_entry_matches(agent, "ai"));
+        assert!(module_entry_matches(agent, "assistant"));
     }
 
     #[test]
@@ -412,30 +632,159 @@ mod tests {
         }
     }
 
+    /// A layout saved while the agent was a pane must keep that pane, not be
+    /// migrated to an empty placeholder.
     #[test]
-    fn legacy_agent_panes_normalize_to_empty() {
+    fn saved_agent_panes_survive_normalization() {
         let mut tree: PaneNode = serde_json::from_value(json!({
-            "kind": "pane", "id": "agent-pane",
-            "data": {"type": "agent", "config": {"conversation_id": "c1"}}
+            "kind": "split", "id": "s", "axis": "vertical", "ratio": 0.5,
+            "a": {
+                "kind": "pane", "id": "chart-pane",
+                "data": {"type": "chart", "config": {"symbol": "ETH/USDT"}},
+            },
+            "b": {
+                "kind": "pane", "id": "agent-pane",
+                "data": {"type": "agent", "config": {"conversation_id": "c1"}},
+            },
         }))
         .unwrap();
         normalize_layout(&mut tree, &base()).unwrap();
         let data = find_pane(&tree, "agent-pane").expect("pane");
-        assert_eq!(data.module_type.as_deref(), Some("empty"));
+        assert_eq!(data.module_type.as_deref(), Some("agent"));
+        // Conversation state is not market config: it is preserved verbatim.
+        assert_eq!(data.config["conversation_id"], "c1");
+        assert!(data.config.get("symbol").is_none());
+        assert_eq!(
+            find_agent_pane(&tree, None).expect("agent pane").0,
+            "agent-pane"
+        );
     }
 
     #[test]
-    fn presets_have_no_agent_panes() {
+    fn agent_aliases_in_saved_layouts_normalize_to_agent() {
+        for saved in ["agent", "ai", "assistant", "AI"] {
+            let mut tree: PaneNode = serde_json::from_value(json!({
+                "kind": "pane", "id": "agent-pane",
+                "data": {"type": saved, "config": {"conversation_id": "c1"}}
+            }))
+            .unwrap();
+            normalize_layout(&mut tree, &base()).unwrap();
+            let data = find_pane(&tree, "agent-pane").expect("pane");
+            assert_eq!(
+                data.module_type.as_deref(),
+                Some("agent"),
+                "saved as {saved}"
+            );
+            assert_eq!(data.config["conversation_id"], "c1", "saved as {saved}");
+        }
+    }
+
+    #[test]
+    fn presets_stay_market_only() {
         for preset in PRESETS {
             let mut tree = build_preset(preset, &base(), &json!({})).unwrap();
             normalize_layout(&mut tree, &base()).unwrap();
             let panes = tree.describe_panes();
             assert!(
-                !panes.iter().any(|pane| pane.module_type == "agent"),
+                !panes.iter().any(|pane| is_agent_type(&pane.module_type)),
                 "preset {preset}"
             );
             assert!(panes.len() <= MAX_PANES, "preset {preset}");
         }
+    }
+
+    /// Every layout the Agent can install keeps exactly one agent pane: the
+    /// caller's, with its id and conversation intact.
+    #[test]
+    fn layout_actions_preserve_exactly_one_agent_pane() {
+        let caller = (
+            "agent-pane".to_string(),
+            ModuleData {
+                module_type: Some("agent".into()),
+                config: json!({"conversation_id": "c1"}),
+            },
+        );
+        for preset in PRESETS {
+            let mut tree = build_preset(preset, &base(), &json!({})).unwrap();
+            normalize_layout(&mut tree, &base()).unwrap();
+            ensure_agent_pane(&mut tree, Some(caller.clone())).unwrap();
+
+            let agents = agent_ids(&tree);
+            assert_eq!(agents, vec!["agent-pane".to_string()], "preset {preset}");
+            let found = find_agent_pane(&tree, Some("agent-pane")).expect("agent pane");
+            assert_eq!(found.1.config["conversation_id"], "c1", "preset {preset}");
+            assert!(tree.describe_panes().len() <= MAX_PANES, "preset {preset}");
+
+            // Running it again on the installed layout must not add a second slot.
+            let installed = find_agent_pane(&tree, Some("agent-pane"));
+            ensure_agent_pane(&mut tree, installed).unwrap();
+            assert_eq!(agent_ids(&tree).len(), 1, "preset {preset}");
+        }
+    }
+
+    #[test]
+    fn injects_the_agent_pane_when_a_model_layout_omits_it() {
+        let mut tree = pane("chart", &base(), &json!({}));
+        ensure_agent_pane(
+            &mut tree,
+            Some((
+                "agent-pane".into(),
+                ModuleData {
+                    module_type: Some("agent".into()),
+                    config: json!({}),
+                },
+            )),
+        )
+        .unwrap();
+        assert_eq!(agent_ids(&tree), vec!["agent-pane".to_string()]);
+        match tree {
+            PaneNode::Split { axis, ratio, b, .. } => {
+                assert_eq!(axis, Axis::Vertical);
+                assert_eq!(ratio, 0.72);
+                assert!(matches!(*b, PaneNode::Pane { .. }));
+            }
+            _ => panic!("expected an agent sidebar"),
+        }
+    }
+
+    #[test]
+    fn forces_the_caller_slot_back_to_agent_if_the_model_reused_it() {
+        let agent = (
+            "agent-pane".to_string(),
+            ModuleData {
+                module_type: Some("agent".into()),
+                config: json!({"conversation_id": "c1"}),
+            },
+        );
+        let mut tree: PaneNode = serde_json::from_value(json!({
+            "kind": "pane", "id": "agent-pane",
+            "data": {"type": "chart", "config": {"symbol": "SOL/USDT"}}
+        }))
+        .unwrap();
+        ensure_agent_pane(&mut tree, Some(agent)).unwrap();
+        let data = find_pane(&tree, "agent-pane").expect("pane");
+        assert_eq!(data.module_type.as_deref(), Some("agent"));
+        assert_eq!(data.config["conversation_id"], "c1");
+        assert_eq!(agent_ids(&tree).len(), 1);
+    }
+
+    /// A layout that already shipped an agent slot keeps the model's slot (with
+    /// the caller's id) instead of gaining a second agent pane.
+    #[test]
+    fn adopts_a_model_supplied_agent_slot_instead_of_adding_one() {
+        let agent = (
+            "caller-agent".to_string(),
+            ModuleData {
+                module_type: Some("agent".into()),
+                config: json!({"conversation_id": "c1"}),
+            },
+        );
+        let mut tree = build_preset("trading", &base(), &json!({})).unwrap();
+        ensure_agent_pane(&mut tree, None).unwrap();
+        ensure_agent_pane(&mut tree, Some(agent)).unwrap();
+        assert_eq!(agent_ids(&tree), vec!["caller-agent".to_string()]);
+        let found = find_agent_pane(&tree, None).expect("agent pane");
+        assert_eq!(found.1.config["conversation_id"], "c1");
     }
 
     #[test]

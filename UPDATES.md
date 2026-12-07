@@ -4,6 +4,37 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## The Agent is a pane module again
+
+The workspace Agent is a normal pane module again, and the floating workspace
+Agent is gone. The `agent` module is part of the single pane-module list
+(`products::PANE_MODULES`), so it appears in the pane settings `Module Type`
+section, in the empty-pane module grid and in the agent-facing `module_types`
+inventory as **AI Agent**; there is no second hardcoded list. Saved layouts that
+spell the module `ai` or `assistant` still load, and legacy layouts keep their
+agent panes instead of migrating them to empty placeholders.
+
+Each pane owns one conversation. The gear menu's **Conversations** section reads
+and writes that pane only: **New conversation**, the saved conversations with the
+current one checked, and loading a saved one happens without touching the other
+agent panes on the dashboard. Conversations continue to persist through
+`data::agent`.
+
+The layout rules from before the removal apply again: a dashboard keeps at most
+one agent pane, the agent cannot close, replace or swap the pane that is hosting
+it while it is the only one, and `set_layout`/`apply_preset` re-attach the
+caller's agent pane instead of dropping it. Presets stay market-only, so a new
+dashboard does not gain an AI pane unless you add one.
+
+Context delivery moved with the surface. Every agent pane now receives the same
+workspace snapshot (the pane catalog, terminal state and per-dashboard market
+data) on each refresh tick, and each dashboard's grid retains the latest snapshot
+so a pane created between ticks starts with it. Panes also report the dashboard
+and pane hosting the conversation, so a `ui` or `terminal` directive that omits
+its target addresses the dashboard the conversation lives in rather than
+whichever dashboard is under the cursor. Guest mode, layouts, feeds, the keyring
+and the updater are unchanged.
+
 ## Product family in the pane settings menu
 
 The pane settings menu (the gear in a pane title bar) used to offer only

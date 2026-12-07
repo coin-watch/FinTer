@@ -82,6 +82,10 @@ pub struct OrderBookViewState {
     pub _bridge: std::sync::Arc<crate::data::bridge::Bridge>,
 }
 
+pub struct AgentViewState {
+    pub entity: Entity<crate::components::ui::agent_panel::AgentPanel>,
+}
+
 pub struct TapeViewState {
     pub exchange: String,
     pub symbol: String,
@@ -131,6 +135,8 @@ pub struct PaneGridRenderer {
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, TickerViewState>>>,
     pub orderbook_views:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, OrderBookViewState>>>,
+    pub agent_views:
+        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AgentViewState>>>,
     pub tape_views:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, TapeViewState>>>,
     pub execution_views:
@@ -153,6 +159,12 @@ pub struct PaneGridRenderer {
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, ClockViewState>>>,
     pub fear_greed_views:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, FearGreedViewState>>>,
+    /// Latest workspace snapshot, retained so Agent panes created after a
+    /// refresh still receive it.
+    agent_context: Option<serde_json::Value>,
+    /// Id of the dashboard this grid renders, so Agent panes know their default
+    /// target for `ui` directives.
+    pub dashboard_id: Option<String>,
     pub timezone: String,
     /// Global setting; individual panels cannot bypass it.
     pub sound_alerts_enabled: bool,
@@ -419,7 +431,7 @@ fn menu_module_type_section(mut menu: PopupMenu, pane_id: &str, current_type: &s
     for module in PANE_MODULES {
         let pane_id = pane_id.to_string();
         let module_type = module.id().to_string();
-        let selected = module.matches(current_type);
+        let selected = crate::data::pane_layout::module_entry_matches(*module, current_type);
         menu = menu.item(
             gpui_component::menu::PopupMenuItem::new(module.label())
                 .checked(selected)
@@ -591,6 +603,65 @@ fn menu_timezone_section(mut menu: PopupMenu, pane_id: &str, current_timezone: &
     menu
 }
 
+/// `Conversations`: the agent pane's saved conversations.
+///
+/// A dashboard can host several agent panes and each one keeps its own
+/// conversation, so the section only ever touches `agent_view` — the panel that
+/// owns this popup.
+fn menu_agent_conversations_section(
+    mut menu: PopupMenu,
+    agent_view: Option<Entity<crate::components::ui::agent_panel::AgentPanel>>,
+    cx: &App,
+) -> PopupMenu {
+    menu = menu.separator().label("Conversations");
+    let current_conv_id = agent_view
+        .as_ref()
+        .and_then(|agent| agent.read(cx).current_conversation_id());
+    let is_new = current_conv_id.is_none();
+
+    {
+        let agent_view = agent_view.clone();
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new("New conversation")
+                .checked(is_new)
+                .on_click(move |_event, _window, cx| {
+                    if let Some(agent) = &agent_view {
+                        agent.update(cx, |panel, cx| panel.start_new_conversation(cx));
+                    }
+                }),
+        );
+    }
+
+    let saved = crate::data::agent::load_all_conversations();
+    if saved.is_empty() {
+        menu = menu
+            .item(gpui_component::menu::PopupMenuItem::new("No past conversations").disabled(true));
+    } else {
+        for conversation in saved {
+            let conversation_id = conversation.id.clone();
+            let is_selected = current_conv_id.as_deref() == Some(&conversation_id);
+            let label = if conversation.title.trim().is_empty() {
+                format!("Chat ({})", conversation.updated_at)
+            } else {
+                format!("{} ({})", conversation.title, conversation.updated_at)
+            };
+            let agent_view = agent_view.clone();
+            menu = menu.item(
+                gpui_component::menu::PopupMenuItem::new(label)
+                    .checked(is_selected)
+                    .on_click(move |_event, _window, cx| {
+                        if let Some(agent) = &agent_view {
+                            agent.update(cx, |panel, cx| {
+                                panel.load_conversation(&conversation_id, cx)
+                            });
+                        }
+                    }),
+            );
+        }
+    }
+    menu
+}
+
 /// Normalize an exchange id to the spelling the `api-service` / CCXT
 /// endpoints expect. Gate.io was renamed to Gate in CCXT, so the legacy
 /// `gateio` id (still present in older saved layouts) must be sent as `gate`.
@@ -686,6 +757,7 @@ pub(crate) fn module_title(module_type: &str, timezone: &str) -> String {
         "marketcap" => "Market Cap".to_string(),
         "newsfeed" => "Newsfeed".to_string(),
         "feargreed" => "Fear & Greed Index".to_string(),
+        "agent" | "ai" | "assistant" => "AI Agent".to_string(),
         "time" | "clock" => timezone.replace('/', ", ").replace('_', " "),
         other => other.to_string(),
     }
@@ -774,6 +846,9 @@ impl PaneGridRenderer {
             orderbook_views: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
             )),
+            agent_views: std::rc::Rc::new(
+                std::cell::RefCell::new(std::collections::HashMap::new()),
+            ),
             tape_views: std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
             execution_views: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
@@ -796,6 +871,8 @@ impl PaneGridRenderer {
             fear_greed_views: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::HashMap::new(),
             )),
+            agent_context: None,
+            dashboard_id: None,
             timezone: "UTC".into(),
             sound_alerts_enabled: true,
         }
@@ -850,6 +927,28 @@ impl PaneGridRenderer {
         self.tree.as_ref().and_then(|tree| find(tree, pane_id))
     }
 
+    /// Publish the workspace snapshot to every Agent pane on this dashboard.
+    ///
+    /// The snapshot is retained so a pane created later renders with the same
+    /// context instead of waiting for the next refresh tick.
+    pub fn set_agent_context(&mut self, context: serde_json::Value, cx: &mut Context<Self>) {
+        self.agent_context = Some(context);
+        let snapshot = self
+            .agent_context
+            .clone()
+            .unwrap_or(serde_json::Value::Null);
+        // Collect first: updating a panel must not keep the map borrowed.
+        let panels: Vec<Entity<crate::components::ui::agent_panel::AgentPanel>> = self
+            .agent_views
+            .borrow()
+            .values()
+            .map(|state| state.entity.clone())
+            .collect();
+        for panel in panels {
+            panel.update(cx, |panel, _| panel.set_context(snapshot.clone()));
+        }
+    }
+
     pub fn set_tree(&mut self, tree: PaneNode, cx: &mut Context<Self>) {
         fn collect_modules(
             node: &PaneNode,
@@ -886,6 +985,11 @@ impl PaneGridRenderer {
         self.orderbook_views
             .borrow_mut()
             .retain(|id, _| modules.get(id).is_some_and(|m| m == "orderbook"));
+        self.agent_views.borrow_mut().retain(|id, _| {
+            modules
+                .get(id)
+                .is_some_and(|m| crate::data::pane_layout::is_agent_type(m))
+        });
         self.tape_views.borrow_mut().retain(|id, _| {
             modules
                 .get(id)
@@ -947,7 +1051,7 @@ impl PaneGridRenderer {
         let theme = cx.theme().clone();
         let colors = &theme.colors;
 
-        let modules: [(&str, &str, &str, &str); 11] = [
+        let modules: [(&str, &str, &str, &str); 12] = [
             (
                 "chart",
                 "Chart",
@@ -1013,6 +1117,12 @@ impl PaneGridRenderer {
                 "Fear & Greed",
                 "Crypto market sentiment index",
                 "icons/chart-pie.svg",
+            ),
+            (
+                "agent",
+                "AI Agent",
+                "Market analysis, layout & workspace control",
+                "icons/cpu.svg",
             ),
         ];
 
@@ -1482,6 +1592,7 @@ impl PaneGridRenderer {
                                         "chart" => self.chart_views.borrow().get(&pane_id).map(|s| DragContent::Chart(s.entity.clone())),
                                         "ticker" => self.ticker_views.borrow().get(&pane_id).map(|s| DragContent::Ticker(s.entity.clone())),
                                         "orderbook" => self.orderbook_views.borrow().get(&pane_id).map(|s| DragContent::Orderbook(s.entity.clone())),
+                                        "agent" | "ai" | "assistant" => self.agent_views.borrow().get(&pane_id).map(|s| DragContent::Agent(s.entity.clone())),
                                         "trades" | "tape" => self.tape_views.borrow().get(&pane_id).map(|s| DragContent::Tape(s.entity.clone())),
                                         "execution" | "tradedesk" => self.execution_views.borrow().get(&pane_id).map(|s| DragContent::Execution(s.entity.clone())),
                                         "positions" => self.positions_views.borrow().get(&pane_id).map(|s| DragContent::Positions(s.clone())),
@@ -1775,6 +1886,7 @@ impl PaneGridRenderer {
                                             "chart" => "Chart",
                                             "ticker" => "Ticker",
                                             "orderbook" => "OrderBook",
+                                            "agent" | "ai" | "assistant" => "AI Agent",
                                             "trades" | "tape" => "Tape",
                                             "execution" | "tradedesk" => "Trade",
                                             "watchlist" => "Watchlist",
@@ -1939,11 +2051,21 @@ impl PaneGridRenderer {
                                                 let current_exchange = current_exchange.clone();
                                                 let current_symbol = current_symbol.clone();
                                                 let current_timezone = current_timezone.clone();
-                                                move |mut menu, _window, _cx| {
+                                                let agent_views = self.agent_views.clone();
+                                                move |mut menu, _window, cx| {
                                                     menu = menu_module_type_section(menu, &pane_id_cfg, &current_type);
                                                     let module = crate::data::products::ModuleKind::from_pane_type(&current_type)
                                                         .filter(|module| module.needs_product_selection());
                                                     match current_type.as_str() {
+                                                        // Each agent pane owns one conversation, so the
+                                                        // section reads and writes this pane's panel only.
+                                                        "agent" | "ai" | "assistant" => {
+                                                            let agent_view = agent_views
+                                                                .borrow()
+                                                                .get(&pane_id_cfg)
+                                                                .map(|state| state.entity.clone());
+                                                            menu = menu_agent_conversations_section(menu, agent_view, cx);
+                                                        }
                                                         "time" => {
                                                             menu = menu_timezone_section(menu, &pane_id_cfg, &current_timezone);
                                                         }
@@ -2290,6 +2412,27 @@ impl PaneGridRenderer {
                                         }
                                         cached_panel(ent)
                                     }
+                                }
+                                "agent" | "ai" | "assistant" => {
+                                    let mut agent_map = self.agent_views.borrow_mut();
+                                    if !agent_map.contains_key(&pane_id) {
+                                        let panel = cx.new(crate::components::ui::agent_panel::AgentPanel::new);
+                                        let dashboard_id = self.dashboard_id.clone();
+                                        let context = self.agent_context.clone();
+                                        panel.update(cx, |agent, _| {
+                                            agent.set_dashboard_id(dashboard_id);
+                                            agent.set_pane_id(Some(pane_id.clone()));
+                                            if let Some(context) = context {
+                                                agent.set_context(context);
+                                            }
+                                        });
+                                        agent_map.insert(pane_id.clone(), AgentViewState { entity: panel });
+                                    }
+                                    let ent = agent_map.get(&pane_id).unwrap().entity.clone();
+                                    if !ent.read(cx).has_size(content_w, content_h) {
+                                        ent.update(cx, |p, _| p.set_size(content_w, content_h));
+                                    }
+                                    cached_panel(ent)
                                 }
                                 "trades" | "tape" => {
                                     let config = data.config.as_object();
