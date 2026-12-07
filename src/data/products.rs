@@ -14,7 +14,7 @@
 //! | product / instrument | [`MarketType`] | `spot`, `swap` (perpetual), `future` (dated) |
 //! | account / margin mode | [`AccountMode`] | `cash`, `margin` — a venue account capability, not a catalog product |
 //! | execution mode | [`TradingMode`](crate::data::trade_store::TradingMode) | `paper`, `live` |
-//! | venue adapter | [`exchange_adapter_id`] | the ccxt class serving a product (`binance` + `swap` → `binanceusdm`) |
+//! | venue adapter | [`exchange_adapter_id`] | the ccxt class serving a product (one catalog id is one venue) |
 //!
 //! The product axis, the per-venue matrix and the adapter resolution mirror
 //! `packages/contracts/src/exchanges.ts` in the realtime-ondemand workspace
@@ -23,6 +23,15 @@
 //! and no margin product** — "there is no feed or storage contract for them
 //! yet" — so neither does this module: [`MarketType`] has exactly three
 //! variants and margin lives on the account axis.
+//!
+//! **One catalog id is one venue.** A venue advertises only the product
+//! families that do not have a dedicated catalog id of their own: Binance is
+//! three ids (`binance` spot, `binanceusdm` USD-M, `binancecoinm` COIN-M), so
+//! `binance` offers no futures at all. The inference helpers below therefore
+//! clamp their answer to what the venue advertises ([`advertises`]): the
+//! contract leaves that gate to `marketForExchange`, and FinTer's panes are
+//! keyed by catalog id, so a product the row does not carry is never returned
+//! for it.
 //!
 //! [`EXCHANGE_CATALOG`] is a *fallback*: the runtime source is
 //! `/api/v1/exchanges` through
@@ -308,18 +317,15 @@ fn ends_with_ignore_ascii_case(id: &str, suffix: &str) -> bool {
 
 /// The ccxt adapter class for a catalog id + product.
 ///
-/// Mirrors `exchangeAdapterId`: Binance multiplexes its product families
-/// through separate adapters; every dedicated adapter (e.g. `binanceusdm`,
-/// `krakenfutures`) stays itself. Balance and credential lookups keep using the
-/// pane's venue id, because credentials are configured per catalog id.
-pub fn exchange_adapter_id(id: &str, product: MarketType) -> String {
-    if id.trim().eq_ignore_ascii_case("binance") {
-        match product {
-            MarketType::Swap => return "binanceusdm".to_string(),
-            MarketType::Future => return "binancecoinm".to_string(),
-            MarketType::Spot => {}
-        }
-    }
+/// Mirrors `exchangeAdapterId`: one catalog id is one venue, so the adapter is
+/// the id itself — `binanceusdm` and `binancecoinm` resolve to themselves.
+/// `binance` used to multiplex all three families (`binance` + `swap` →
+/// `binanceusdm`, + `future` → `binancecoinm`); it advertises spot only now, so
+/// those mappings are gone on purpose: a stale `binance` + derivatives request
+/// must fail instead of silently serving another venue's product under the
+/// wrong catalog id. Balance and credential lookups keep using the pane's venue
+/// id, because credentials are configured per catalog id.
+pub fn exchange_adapter_id(id: &str, _product: MarketType) -> String {
     id.to_string()
 }
 
@@ -344,14 +350,31 @@ pub fn is_dedicated_derivative_adapter(id: &str) -> bool {
 }
 
 /// A requested product wins when the venue advertises it; otherwise a dedicated
-/// derivative adapter keeps its historical fallback. Mirrors
-/// `resolveMarketType`.
+/// derivative adapter keeps its historical fallback; otherwise the venue's own
+/// first advertised product is served.
+///
+/// Mirrors `resolveMarketType` for the first two steps, with one deliberate
+/// FinTer-side clamp: the contract answers with the request and leaves the gate
+/// to `marketForExchange`, but a pane here is keyed by catalog id and must never
+/// hold a product the venue does not advertise. So `binance` + `future` resolves
+/// to `spot` (its only row), never to futures. A venue with no product contract
+/// keeps the request.
 pub fn resolve_product(id: &str, requested: MarketType) -> MarketType {
     if advertises(id, requested) {
-        requested
-    } else {
-        dedicated_product(id).unwrap_or(requested)
+        return requested;
     }
+    if let Some(dedicated) = dedicated_product(id) {
+        return dedicated;
+    }
+    default_product(id).unwrap_or(requested)
+}
+
+/// The first product `id` advertises, i.e. the one a pane falls back to.
+///
+/// `None` means FinTer has no product contract for the venue; callers must keep
+/// their own documented fallback rather than inventing a product.
+pub fn default_product(id: &str) -> Option<MarketType> {
+    products_for(id).first().map(|entry| entry.product)
 }
 
 // ---------------------------------------------------------------------------
@@ -413,22 +436,32 @@ pub struct ExchangeCatalog {
     pub products: &'static [ExchangeProduct],
 }
 
-/// Authoritative fallback product matrix for the eight advertised catalog ids.
+/// Authoritative fallback product matrix for the nine advertised catalog ids.
 ///
 /// Mirrors `EXCHANGE_MARKETS` in
 /// `realtime-ondemand/packages/contracts/src/exchanges.ts` exactly — same ids,
 /// same order, same products, same labels, same `history` flags. The tests in
 /// this module pin it to that fixture. `history: false` means live-only
-/// (Binance COIN-M today: ccxt.pro streams it, CHD publishes no COIN-M venue, so
+/// (Binance COIN-M: ccxt.pro streams it, CHD publishes no COIN-M venue, so
 /// replay must report `unsupported` rather than replay it as USD-M).
+///
+/// One catalog id is one venue: `binance` carries spot only, and USD-M/COIN-M
+/// appear under their own ids `binanceusdm`/`binancecoinm`. A product that has
+/// its own catalog id is never advertised by a sibling venue.
 pub const EXCHANGE_CATALOG: &[ExchangeCatalog] = &[
     ExchangeCatalog {
         id: "binance",
         label: "Binance",
+        // Spot only: USD-M and COIN-M have their own catalog ids, so offering
+        // them here would advertise the same products twice under one venue.
+        products: &[ExchangeProduct::new(MarketType::Spot, "Spot", true)],
+    },
+    ExchangeCatalog {
+        id: "binancecoinm",
+        label: "Binance COIN-M Futures",
         products: &[
-            ExchangeProduct::new(MarketType::Spot, "Spot", true),
-            ExchangeProduct::new(MarketType::Swap, "USD-M Futures", true),
-            ExchangeProduct::new(MarketType::Future, "COIN-M Futures", false),
+            ExchangeProduct::new(MarketType::Swap, "COIN-M Perpetual", false),
+            ExchangeProduct::new(MarketType::Future, "COIN-M Dated Futures", false),
         ],
     },
     ExchangeCatalog {
@@ -488,17 +521,19 @@ pub const EXCHANGE_CATALOG: &[ExchangeCatalog] = &[
     },
 ];
 
-/// Derivatives reached through [`exchange_adapter_id`] rather than as catalog
-/// ids of their own.
+/// Dedicated derivative adapters that are not catalog ids of their own.
 ///
-/// A build may still enable such an adapter directly (`--features
-/// exchange-kucoinfutures`, or `binancecoinm`), so these rows keep the fallback
-/// honest instead of reporting a spot market the venue does not have.
-const DEDICATED_COINM: &[ExchangeProduct] = &[ExchangeProduct::new(
-    MarketType::Future,
-    "COIN-M Futures",
-    false,
-)];
+/// Ordinary builds reach every advertised family through a catalog id
+/// (`binanceusdm`, `binancecoinm`, `krakenfutures`). A build may still enable
+/// such an adapter directly (`--features exchange-kucoinfutures`, or any venue
+/// whose ccxt id ends in `usdm`/`coinm`/`futures`), so these rows keep the
+/// fallback honest instead of reporting a spot market the venue does not have.
+/// They mirror the catalog rows with the same shape, so two COIN-M ids cannot
+/// describe the family differently.
+const DEDICATED_COINM: &[ExchangeProduct] = &[
+    ExchangeProduct::new(MarketType::Swap, "COIN-M Perpetual", false),
+    ExchangeProduct::new(MarketType::Future, "COIN-M Dated Futures", false),
+];
 const DEDICATED_USDM: &[ExchangeProduct] = &[
     ExchangeProduct::new(MarketType::Swap, "USD-M Futures", true),
     ExchangeProduct::new(MarketType::Future, "USD-M Dated Futures", true),
@@ -570,7 +605,7 @@ pub fn exchange_product_label(id: &str, product: MarketType) -> String {
 }
 
 /// Products `id` advertises: the catalog row, else the dedicated-derivative
-/// fallback for adapter ids the catalog reaches through `exchangeAdapterId`.
+/// fallback for adapter ids that are not catalog ids of their own.
 ///
 /// `None` means FinTer has no product contract for the venue. Callers must
 /// degrade to an honest empty state (or their own documented display default)
@@ -625,15 +660,6 @@ pub fn is_derivative_symbol(symbol: &str) -> bool {
     symbol.contains(':') || is_dated_symbol(symbol.trim())
 }
 
-fn settle_is_base(symbol: &str) -> bool {
-    let Some((base, settle)) = symbol.split_once(':') else {
-        return false;
-    };
-    let base_currency = base.split('/').next().unwrap_or("");
-    let settle_currency = settle.split('-').next().unwrap_or("");
-    !settle_currency.is_empty() && settle_currency == base_currency
-}
-
 /// Product family for a symbol when the client did not supply one.
 ///
 /// Mirrors `inferMarketType`, in contract order:
@@ -641,9 +667,25 @@ fn settle_is_base(symbol: &str) -> bool {
 /// - dedicated adapter ids keep their historical fallback;
 /// - no settle colon → spot;
 /// - `-YYMMDD` expiry → future;
-/// - Binance settle == base (`BTC/USD:BTC`) → COIN-M future;
 /// - any other settle colon → swap.
+///
+/// The answer is then clamped to what `id` actually advertises: a product the
+/// venue has no row for is never returned, so `binance` cannot infer `future`
+/// for `BTC/USD:BTC` — that contract belongs to the `binancecoinm` id. The
+/// contract leaves this gate to `marketForExchange`; FinTer's panes are keyed by
+/// catalog id, so it is applied here instead. A venue with no product contract
+/// keeps the pure shape inference.
 pub fn infer_product(id: &str, symbol: &str, requested: Option<MarketType>) -> MarketType {
+    let inferred = infer_product_shape(id, symbol, requested);
+    if advertised(id).is_some() && !advertises(id, inferred) {
+        return default_product(id).unwrap_or(inferred);
+    }
+    inferred
+}
+
+/// [`infer_product`] without the advertised-product clamp: the contract's own
+/// symbol-shape rules, in contract order.
+fn infer_product_shape(id: &str, symbol: &str, requested: Option<MarketType>) -> MarketType {
     if let Some(requested) = requested
         && advertises(id, requested)
     {
@@ -658,28 +700,34 @@ pub fn infer_product(id: &str, symbol: &str, requested: Option<MarketType>) -> M
     if is_dated_symbol(symbol) {
         return MarketType::Future;
     }
-    if id.trim().eq_ignore_ascii_case("binance") && settle_is_base(symbol) {
-        return MarketType::Future;
-    }
     MarketType::Swap
 }
 
 /// Product for an explicit derivative desk selection.
 ///
-/// The desk's `FUTURES` selection stays on the venue's perpetual/linear product
-/// unless the symbol itself names a dated or COIN-M contract. Deliberately
-/// narrower than [`infer_product`]: the gateway infers `future` for a
-/// `*futures` adapter id, while execution stays on USD-M perpetuals, and this
-/// preserves the request types FinTer already produced.
+/// The desk's `FUTURES` selection follows the symbol first (a `-YYMMDD` expiry
+/// is a dated contract) and then the venue's own catalog: a venue that
+/// advertises a perpetual stays on it (`binancecoinm` + `BTC/USD:BTC` →
+/// `COIN-M Perpetual`), and a venue that advertises no derivative at all answers
+/// with the product it does serve, never with an invented futures family.
+/// Deliberately narrower than [`infer_product`]: the gateway infers `future`
+/// for a `*futures` adapter id, while execution stays on the venue's perpetual
+/// product.
 pub fn desk_derivative_product(id: &str, symbol: &str) -> MarketType {
-    if ends_with_ignore_ascii_case(id, "coinm")
-        || is_dated_symbol(symbol)
-        || id.trim().eq_ignore_ascii_case("binance") && settle_is_base(symbol)
-    {
+    let preferred = if is_dated_symbol(symbol) {
         MarketType::Future
     } else {
         MarketType::Swap
+    };
+    if advertises(id, preferred) {
+        return preferred;
     }
+    products_for(id)
+        .iter()
+        .map(|row| row.product)
+        .find(|product| product.is_derivative())
+        .or_else(|| default_product(id))
+        .unwrap_or(preferred)
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,13 +1087,14 @@ mod tests {
     );
 
     const CONTRACT_MARKETS: &[ContractRow] = &[
+        // Spot only: USD-M and COIN-M have their own catalog ids below.
+        ("binance", "Binance", &[("spot", "Spot", true)]),
         (
-            "binance",
-            "Binance",
+            "binancecoinm",
+            "Binance COIN-M Futures",
             &[
-                ("spot", "Spot", true),
-                ("swap", "USD-M Futures", true),
-                ("future", "COIN-M Futures", false),
+                ("swap", "COIN-M Perpetual", false),
+                ("future", "COIN-M Dated Futures", false),
             ],
         ),
         (
@@ -1183,34 +1232,28 @@ mod tests {
 
     #[test]
     fn adapter_ids_match_the_contract() {
-        // exchangeAdapterId: binance multiplexes, dedicated ids stay themselves.
-        assert_eq!(
-            exchange_adapter_id("binance", MarketType::Spot),
-            "binance",
-            "binance spot keeps the venue id"
-        );
-        assert_eq!(
-            exchange_adapter_id("binance", MarketType::Swap),
-            "binanceusdm"
-        );
-        assert_eq!(
-            exchange_adapter_id("binance", MarketType::Future),
-            "binancecoinm"
-        );
+        // exchangeAdapterId: one catalog id is one venue, so the adapter is the
+        // id itself — `binance` no longer multiplexes USD-M/COIN-M.
         for (id, _, products) in CONTRACT_MARKETS {
             for (market_type, _, _) in *products {
                 let product = MarketType::from_str(market_type).expect("contract name");
-                let adapter = exchange_adapter_id(id, product);
-                if *id == "binance" && product != MarketType::Spot {
-                    continue; // covered above
-                }
                 assert_eq!(
-                    adapter.as_str(),
+                    exchange_adapter_id(id, product),
                     *id,
                     "{id}/{market_type} must keep its own id"
                 );
             }
         }
+        assert_eq!(
+            exchange_adapter_id("binance", MarketType::Future),
+            "binance",
+            "a stale binance + future request must not be served as another venue"
+        );
+        assert_eq!(exchange_adapter_id("binance", MarketType::Swap), "binance");
+        assert_eq!(
+            exchange_adapter_id("BINANCEUSDM", MarketType::Swap),
+            "BINANCEUSDM"
+        );
         assert_eq!(dedicated_product("binanceusdm"), Some(MarketType::Swap));
         assert_eq!(dedicated_product("binancecoinm"), Some(MarketType::Future));
         assert_eq!(dedicated_product("krakenfutures"), Some(MarketType::Future));
@@ -1222,9 +1265,6 @@ mod tests {
     fn inference_matches_the_contract_rules() {
         let cases: &[(&str, &str, Option<MarketType>, MarketType)] = &[
             ("binance", "BTC/USDT", None, MarketType::Spot),
-            ("binance", "BTC/USDT:USDT", None, MarketType::Swap),
-            ("binance", "BTC/USD:BTC", None, MarketType::Future),
-            ("binance", "BTC/USD:BTC-250926", None, MarketType::Future),
             ("binanceusdm", "BTC/USDT:USDT", None, MarketType::Swap),
             ("binancecoinm", "BTC/USD:BTC", None, MarketType::Future),
             ("krakenfutures", "BTC/USD:USD", None, MarketType::Future),
@@ -1241,14 +1281,9 @@ mod tests {
                 MarketType::Swap,
             ),
             ("kraken", "BTC/USD", None, MarketType::Spot),
-            (
-                "kraken",
-                "BTC/USD:USD",
-                Some(MarketType::Swap),
-                MarketType::Swap,
-            ),
             ("okx", "BTC/USDT:USDT", None, MarketType::Swap),
             ("bybit", "BTC/USDT:USDT", None, MarketType::Swap),
+            ("bybit", "BTC/USDT:USDT-261225", None, MarketType::Future),
             ("unknownvenue", "BTC/USDT", None, MarketType::Spot),
             ("unknownvenue", "BTC/USDT:USDT", None, MarketType::Swap),
         ];
@@ -1261,24 +1296,61 @@ mod tests {
         }
     }
 
+    /// The `binance` id is spot-only, so no symbol shape — a USD-M settle
+    /// colon, a `-YYMMDD` expiry, or a COIN-M `BTC/USD:BTC` — may infer a
+    /// derivative for it. COIN-M belongs to the `binancecoinm` catalog id.
     #[test]
-    fn desk_derivative_requests_keep_their_catalog_type() {
-        // Behaviour preserved from the pre-taxonomy `futures_catalog_market_type`:
-        // the desk stays on perpetuals unless the symbol names the product.
+    fn spot_only_binance_never_infers_a_derivative() {
+        for symbol in [
+            "BTC/USDT",
+            "BTC/USDT:USDT",
+            "BTC/USD:BTC",
+            "BTC/USD:BTC-261225",
+        ] {
+            assert_eq!(
+                infer_product("binance", symbol, None),
+                MarketType::Spot,
+                "binance {symbol} must stay spot"
+            );
+            assert_eq!(
+                infer_product("binance", symbol, Some(MarketType::Future)),
+                MarketType::Spot,
+                "binance {symbol} must not accept a futures request"
+            );
+            assert_eq!(
+                resolve_product("binance", MarketType::Future),
+                MarketType::Spot,
+                "binance {symbol}: the venue serves its first advertised product"
+            );
+        }
+    }
+
+    #[test]
+    fn desk_derivative_requests_follow_the_catalog() {
+        // The desk stays on the venue's perpetual unless the symbol itself names
+        // a dated contract; `binance` has no derivative row at all, so it can
+        // never be on futures — not even for a derivative-shaped symbol.
         assert_eq!(
             desk_derivative_product("binance", "BTC/USDT:USDT"),
-            MarketType::Swap
+            MarketType::Spot
         );
         assert_eq!(
             desk_derivative_product("binance", "BTC/USD:BTC"),
-            MarketType::Future
+            MarketType::Spot
         );
         assert_eq!(
             desk_derivative_product("binance", "BTC/USD:BTC-250926"),
-            MarketType::Future
+            MarketType::Spot,
+            "a venue with no derivative row answers with the product it serves"
         );
+        // COIN-M is its own venue now: perpetuals by default, dated by shape.
         assert_eq!(
             desk_derivative_product("binancecoinm", "BTC/USD:BTC"),
+            MarketType::Swap,
+            "binancecoinm trades COIN-M perpetuals unless the symbol is dated"
+        );
+        assert_eq!(
+            desk_derivative_product("binancecoinm", "BTC/USD:BTC-261225"),
             MarketType::Future
         );
         assert_eq!(
@@ -1290,23 +1362,42 @@ mod tests {
             MarketType::Swap,
             "krakenfutures keeps the perpetual request type it had before"
         );
+        // An adapter id outside the catalog keeps its own derivative rows.
+        assert_eq!(
+            desk_derivative_product("kucoinfutures", "BTC/USDT:USDT"),
+            MarketType::Swap
+        );
+        assert_eq!(
+            desk_derivative_product("kucoinfutures", "BTC/USDT:USDT-261225"),
+            MarketType::Future
+        );
     }
 
     #[test]
     fn dedicated_adapters_keep_their_family() {
+        // COIN-M is a catalog id of its own, and it is live-only.
         assert_eq!(
             products_for("binancecoinm"),
-            &[ExchangeProduct::new(
-                MarketType::Future,
-                "COIN-M Futures",
-                false
-            )]
+            &[
+                ExchangeProduct::new(MarketType::Swap, "COIN-M Perpetual", false),
+                ExchangeProduct::new(MarketType::Future, "COIN-M Dated Futures", false),
+            ]
         );
+        assert!(advertises("binancecoinm", MarketType::Swap));
         assert!(advertises("binancecoinm", MarketType::Future));
         assert!(!advertises("binancecoinm", MarketType::Spot));
+        // ...while `binance` itself is spot only.
+        assert_eq!(
+            products_for("binance"),
+            &[ExchangeProduct::new(MarketType::Spot, "Spot", true)]
+        );
+        assert!(!advertises("binance", MarketType::Swap));
+        assert!(!advertises("binance", MarketType::Future));
         // Catalog ids win over the adapter heuristic.
         assert_eq!(products_for("binanceusdm").len(), 2);
         assert_eq!(products_for("krakenfutures").len(), 2);
+        // An adapter id outside the catalog keeps the COIN-M rows.
+        assert_eq!(products_for("xyzcoinm"), products_for("binancecoinm"));
     }
 
     #[test]
@@ -1326,15 +1417,19 @@ mod tests {
     fn capability_matrix_gates_replay_and_positions() {
         // Binance COIN-M is live-only: replay must degrade honestly.
         assert_eq!(
-            module_support("binance", MarketType::Future, ModuleKind::History),
+            module_support("binancecoinm", MarketType::Future, ModuleKind::History),
             ModuleSupport::LiveOnly
         );
         assert_eq!(
-            module_support("binance", MarketType::Future, ModuleKind::Chart),
+            module_support("binancecoinm", MarketType::Swap, ModuleKind::History),
+            ModuleSupport::LiveOnly
+        );
+        assert_eq!(
+            module_support("binancecoinm", MarketType::Future, ModuleKind::Chart),
             ModuleSupport::Supported
         );
         assert_eq!(
-            module_support("binance", MarketType::Swap, ModuleKind::History),
+            module_support("binanceusdm", MarketType::Swap, ModuleKind::History),
             ModuleSupport::Supported
         );
         // Spot has no positions; derivatives do.
@@ -1353,10 +1448,20 @@ mod tests {
                 ModuleSupport::Unsupported,
                 "bitget advertises no future product"
             );
+            assert_eq!(
+                module_support("binance", MarketType::Future, module),
+                ModuleSupport::Unsupported,
+                "binance is spot only, so {} cannot come from it",
+                module.as_str()
+            );
         }
         assert_eq!(
             supported_products("binance", ModuleKind::Chart),
-            vec![MarketType::Spot, MarketType::Swap, MarketType::Future]
+            vec![MarketType::Spot]
+        );
+        assert_eq!(
+            supported_products("binancecoinm", ModuleKind::Chart),
+            vec![MarketType::Swap, MarketType::Future]
         );
     }
 
@@ -1473,19 +1578,30 @@ mod tests {
             "Binance · Spot"
         );
         assert_eq!(
-            exchange_product_label("binance", MarketType::Swap),
-            "Binance · USD-M Futures"
-        );
-        assert_eq!(
-            exchange_product_label("binance", MarketType::Future),
-            "Binance · COIN-M Futures"
+            exchange_product_label("binanceusdm", MarketType::Swap),
+            "Binance USD-M Futures · USD-M Futures"
         );
         assert_eq!(
             exchange_product_label("binanceusdm", MarketType::Future),
             "Binance USD-M Futures · USD-M Dated Futures"
         );
-        // A dedicated adapter reached through `exchangeAdapterId` keeps its
-        // catalog label rather than its id.
+        // COIN-M has its own venue, and its two families never read the same.
+        assert_eq!(
+            exchange_product_label("binancecoinm", MarketType::Swap),
+            "Binance COIN-M Futures · COIN-M Perpetual"
+        );
+        assert_eq!(
+            exchange_product_label("binancecoinm", MarketType::Future),
+            "Binance COIN-M Futures · COIN-M Dated Futures"
+        );
+        // A product the venue does not advertise falls back to the generic
+        // name: `binance` advertises no futures at all.
+        assert_eq!(
+            exchange_product_label("binance", MarketType::Future),
+            "Binance · Futures",
+            "no catalog row means no venue-specific product label"
+        );
+        // A dedicated adapter outside the catalog keeps a capitalised name.
         assert_eq!(
             exchange_product_label("krakenfutures", MarketType::Swap),
             "Kraken Futures · Perpetual"
@@ -1500,6 +1616,10 @@ mod tests {
         assert_eq!(
             exchange_display_name("BINANCEUSDM"),
             "Binance USD-M Futures"
+        );
+        assert_eq!(
+            exchange_display_name("binancecoinm"),
+            "Binance COIN-M Futures"
         );
     }
 
@@ -1565,19 +1685,42 @@ mod tests {
     #[test]
     fn resolve_product_prefers_an_advertised_request() {
         assert_eq!(
+            resolve_product("binance", MarketType::Spot),
+            MarketType::Spot
+        );
+        assert_eq!(
             resolve_product("binance", MarketType::Future),
-            MarketType::Future
+            MarketType::Spot,
+            "a spot-only venue serves its first advertised product"
         );
         assert_eq!(
             resolve_product("kraken", MarketType::Future),
-            MarketType::Future,
-            "a spot-only venue keeps the request; callers must gate on advertisment"
+            MarketType::Spot,
+            "a spot-only venue serves its first advertised product"
         );
         assert_eq!(
             resolve_product("binancecoinm", MarketType::Spot),
             MarketType::Future,
             "dedicated adapters keep their historical fallback"
         );
+        assert_eq!(
+            resolve_product("kucoin", MarketType::Future),
+            MarketType::Future,
+            "a venue with no product contract keeps the request"
+        );
+        // Whatever comes back is a product the venue advertises, or a venue
+        // with no contract at all.
+        for entry in EXCHANGE_CATALOG {
+            for requested in MarketType::ALL {
+                let resolved = resolve_product(entry.id, requested);
+                assert!(
+                    advertises(entry.id, resolved),
+                    "{}/{} resolved to unadvertised {resolved}",
+                    entry.id,
+                    requested.as_str()
+                );
+            }
+        }
     }
 
     #[test]

@@ -19,9 +19,45 @@ use crate::data::api_management;
 use crate::data::feed::TickFeed;
 use crate::data::gateway_registry::GatewayRegistry;
 pub use crate::data::trade_store::{
-    DeskPosition, DeskMarket, TradeOrder as PaperOrder, TradeOrderType as OrderType,
+    DeskMarket, DeskPosition, TradeOrder as PaperOrder, TradeOrderType as OrderType,
     TradeSide as Side, TradeStore, TradingMode,
 };
+
+/// One order action of the trade desk's action bar.
+///
+/// Label, hover text and the side each button submits are data, so the button
+/// text cannot drift away from the order it places: the action bar renders this
+/// table and the tests assert it. The pairing is fixed — `ASK` buys at the
+/// offer, `BID` sells into the bid — for every trade type (spot, margin,
+/// futures) and every mode (paper, live), and it does not vary with pane width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradeAction {
+    /// Stable element id, so automation can target the button.
+    pub id: &'static str,
+    /// Button text. Never abbreviated, decorated or swapped.
+    pub label: &'static str,
+    /// Hover text: `bid`/`ask` can also read as price levels, so the mapping is
+    /// spelled out on hover.
+    pub hover: &'static str,
+    /// Side the button submits: `ASK` is `Side::Long`, `BID` is `Side::Short`.
+    pub side: Side,
+}
+
+/// The action bar, left to right: ASK (buy) then BID (sell).
+pub const TRADE_ACTIONS: [TradeAction; 2] = [
+    TradeAction {
+        id: "submit-ask-btn",
+        label: "ASK",
+        hover: "Buy at ask",
+        side: Side::Long,
+    },
+    TradeAction {
+        id: "submit-bid-btn",
+        label: "BID",
+        hover: "Sell at bid",
+        side: Side::Short,
+    },
+];
 
 pub struct ExecutionPanel {
     feed: TickFeed,
@@ -46,6 +82,13 @@ pub struct ExecutionPanel {
     /// so it is recomputed when the venue/product changes and once more when the
     /// venue's catalog finishes loading.
     product_problem: Option<String>,
+    /// Why the pane's saved `Type` is not the one it trades, when it is not.
+    ///
+    /// The pane resolver replaces a saved product the venue no longer advertises
+    /// (`binance` + `futures`, after COIN-M became the `binancecoinm` catalog
+    /// id) and hands the desk the reason. The layout file is never rewritten, so
+    /// this line is how the user learns about the fallback.
+    market_fallback: Option<String>,
     /// True once the availability check has seen the venue's loaded catalog.
     catalog_seen: bool,
     /// Real quote-currency balance fetched from the selected exchange.
@@ -180,6 +223,7 @@ impl ExecutionPanel {
             is_live_mode: true,
             market_type,
             product_problem: None,
+            market_fallback: None,
             catalog_seen: false,
             live_balance: None,
             live_balance_loading: false,
@@ -270,6 +314,22 @@ impl ExecutionPanel {
         // A symbol from another product is replaced by one from this product.
         self.reconcile_symbol();
         self.refresh_product_problem();
+    }
+
+    /// Explain a saved `Type` the pane had to replace.
+    ///
+    /// Set by the pane resolver every frame it renders the desk, so the note
+    /// disappears as soon as the pane's saved product is one the venue serves
+    /// again. `None` when nothing was replaced.
+    pub fn set_market_fallback(&mut self, note: Option<String>) {
+        if self.market_fallback != note {
+            self.market_fallback = note;
+        }
+    }
+
+    /// [`ExecutionPanel::set_market_fallback`]: the note to display, if any.
+    pub fn market_fallback(&self) -> Option<&str> {
+        self.market_fallback.as_deref()
     }
 
     /// Persist the current live/paper mode into the pane's module config.
@@ -1049,9 +1109,9 @@ impl ExecutionPanel {
                     } else {
                         ""
                     };
-                    format!("⚡ LIVE{testnet_tag} ({label})")
+                    format!("LIVE{testnet_tag} ({label})")
                 } else {
-                    "🛡 PAPER".to_string()
+                    "PAPER".to_string()
                 };
                 toast::order(format!(
                     "{mode_prefix} [{}] {}: {type_str} {side_str} {} {base} @ ${} (Notional: ${:.2})",
@@ -1344,7 +1404,7 @@ impl Render for ExecutionPanel {
             .size_full()
             .overflow_hidden()
             .bg(c.background)
-            // ── Top Tactical Control Bar ─────────────────────────────────────
+            // Top Tactical Control Bar
             .child(
                 h_flex()
                     .w_full()
@@ -1401,17 +1461,10 @@ impl Render for ExecutionPanel {
                                                 "${}",
                                                 mark.map(Self::fmt_price).unwrap_or_else(|| "—".into())
                                             )),
-                                    )
-                                    .when(self.price_direction != 0, |this| {
-                                        let is_up = self.price_direction > 0;
-                                        this.child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(if is_up { c.bullish } else { c.bearish })
-                                                .child(if is_up { "▲" } else { "▼" }),
-                                        )
-                                    }),
+                                    ),
+                                // The mark price is already coloured
+                                // bullish/bearish, so the direction needs no
+                                // glyph of its own.
                             ),
                     )
                     // Right Header Controls: Mode Switcher & API Badge
@@ -1481,11 +1534,9 @@ impl Render for ExecutionPanel {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(if is_narrow {
-                                        if self.is_live_mode { "LIVE" } else { "SIM" }
-                                    } else {
-                                        if self.is_live_mode { "⚡ LIVE" } else { "🛡 PAPER" }
-                                    }),
+                                    // One word per mode at every width: the pill
+                                    // does not abbreviate PAPER.
+                                    .child(if self.is_live_mode { "LIVE" } else { "PAPER" }),
                             )
                             .when(has_api && self.width >= 460.0, |this| {
                                 this.child(
@@ -1504,7 +1555,7 @@ impl Render for ExecutionPanel {
                             }),
                     ),
             )
-            // ── Main Body Station ────────────────────────────────────────────
+            // Main Body Station
             .child({
                 let is_spot = self.market_type == DeskMarket::Spot;
 
@@ -1512,25 +1563,43 @@ impl Render for ExecutionPanel {
                 // pane's `Type` selected. Read-only on purpose — the product is
                 // the pane's, so it cannot be changed from the desk, and the
                 // desk cannot display a market the pane settings did not pick.
-                let market_row = h_flex()
+                let venue_label = self.venue_label();
+                let market_row = v_flex()
                     .w_full()
-                    .gap_1()
-                    .items_center()
-                    .flex_wrap()
+                    .gap(px(2.0))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.muted_foreground)
-                            .child("VENUE"),
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.muted_foreground)
+                                    .child("VENUE"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c.foreground)
+                                    .child(venue_label),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.foreground)
-                            .child(self.venue_label()),
-                    );
+                    // A saved `Type` the venue no longer trades is replaced by
+                    // the pane resolver; say so here instead of trading a
+                    // different product silently. The layout keeps its value.
+                    .when_some(self.market_fallback.clone(), |this, note| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(c.warning)
+                                .child(note),
+                        )
+                    });
 
                 // 1. Order Execution Type Row (Exchange Segmented Control)
                 let type_row = h_flex()
@@ -2223,7 +2292,14 @@ impl Render for ExecutionPanel {
                         )
                     });
 
-                // 5. Tactical Execution Action Bar — dual BUY/LONG & SELL/SHORT
+                // 5. Tactical Execution Action Bar: ASK buys, BID sells.
+                //
+                // The two words are order actions, not price levels: ASK lifts
+                // the offer (the existing `Side::Long` path, bullish), BID hits
+                // the bid (the existing `Side::Short` path, bearish). The
+                // mapping is the same for spot, margin, futures, paper and live,
+                // and the hover text names it, because "bid"/"ask" can also be
+                // read as quotes.
                 let exec_h = px(if is_micro_h {
                     25.0
                 } else if is_compact_h {
@@ -2232,22 +2308,15 @@ impl Render for ExecutionPanel {
                     29.0
                 });
                 // Spot markets can only sell an existing holding; derivatives can
-                // always open either side.
+                // always open either side. The guard stays on the sell (BID)
+                // button, which is the side that disposes of a holding.
                 let can_execute_sell = !is_spot || can_sell_spot;
-                let long_label = if is_spot || is_very_narrow {
-                    "▲ BUY"
-                } else {
-                    "▲ BUY / LONG"
-                };
-                let short_label = if is_spot || is_very_narrow {
-                    "▼ SELL"
-                } else {
-                    "▼ SELL / SHORT"
-                };
-                let mode_icon = if self.is_live_mode { "⚡" } else { "🛡" };
 
-                let buy_btn = h_flex()
-                    .id("submit-buy-btn")
+                let ask = TRADE_ACTIONS[0];
+                let bid = TRADE_ACTIONS[1];
+
+                let ask_btn = h_flex()
+                    .id(ask.id)
                     .flex_1()
                     .min_w_0()
                     .h(exec_h)
@@ -2261,39 +2330,26 @@ impl Render for ExecutionPanel {
                     .text_color(Self::contrasting_text(c.bullish))
                     .shadow_sm()
                     .hover(|s| s.opacity(0.92))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(ask.hover).build(window, cx)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.side = Side::Long;
+                        cx.listener(move |this, _, window, cx| {
+                            this.side = ask.side;
                             this.execute_order(window, cx);
                         }),
                     )
                     .child(
-                        // Keep the emoji in its own element: emoji fallback fonts can
-                        // have very different ascent/descent metrics, which would shift
-                        // the label's shared baseline and make the text look off-center.
-                        h_flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(gpui::relative(1.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(mode_icon),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(gpui::relative(1.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(long_label),
-                            ),
+                        div()
+                            .text_xs()
+                            .line_height(gpui::relative(1.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(ask.label),
                     );
 
-                let sell_btn = h_flex()
-                    .id("submit-sell-btn")
+                let bid_btn = h_flex()
+                    .id(bid.id)
                     .flex_1()
                     .min_w_0()
                     .h(exec_h)
@@ -2317,13 +2373,16 @@ impl Render for ExecutionPanel {
                         c.muted_foreground
                     })
                     .shadow_sm()
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(bid.hover).build(window, cx)
+                    })
                     .when(can_execute_sell, |this| {
                         this.cursor_pointer()
                             .hover(|s| s.opacity(0.92))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.side = Side::Short;
+                                cx.listener(move |this, _, window, cx| {
+                                    this.side = bid.side;
                                     // Never default a spot sell above the
                                     // quantity actually held.
                                     if this.market_type == DeskMarket::Spot {
@@ -2338,31 +2397,18 @@ impl Render for ExecutionPanel {
                     })
                     .when(!can_execute_sell, |this| this.opacity(0.55))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(gpui::relative(1.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(mode_icon),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(gpui::relative(1.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(short_label),
-                            ),
+                        div()
+                            .text_xs()
+                            .line_height(gpui::relative(1.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(bid.label),
                     );
 
                 let execute_btn_el = h_flex()
                     .w_full()
                     .gap_1p5()
-                    .child(buy_btn)
-                    .child(sell_btn);
+                    .child(ask_btn)
+                    .child(bid_btn);
 
                 v_flex()
                     .id("trade-desk-body")
@@ -2449,7 +2495,7 @@ impl Render for ExecutionPanel {
                             .into_any_element()
                     })
             })
-            // ── Interactive Terminal Footer Telemetry ────────────────────────
+            // Interactive Terminal Footer Telemetry
             .child(
                 h_flex()
                     .w_full()
@@ -2578,6 +2624,175 @@ impl Focusable for ExecutionPanel {
 
 #[cfg(test)]
 mod tests {
+    use super::{Side, TRADE_ACTIONS};
+
+    /// Source of this file, compiled in so the checks below need no filesystem.
+    const DESK_SOURCE: &str = include_str!("execution_panel.rs");
+
+    /// The slice of the source between two markers.
+    fn source_region(start: &str, end: &str) -> &'static str {
+        let from = DESK_SOURCE
+            .find(start)
+            .unwrap_or_else(|| panic!("{start} is missing from the trade desk"));
+        let rest = &DESK_SOURCE[from..];
+        let to = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("{end} is missing from the trade desk"));
+        &rest[..to]
+    }
+
+    /// Whether `ch` is an icon/emoji glyph rather than text.
+    ///
+    /// Covers every block the trade desk used to carry a symbol from: arrows,
+    /// geometric shapes (black up/down triangles, circles, diamonds), technical
+    /// and dingbat symbols (lightning, warning), pictographs and emoji (shield,
+    /// lock), box drawing, and the Greek delta that venue labels used as a
+    /// glyph. Typographic punctuation (middle dot, em dash) is text, not an
+    /// icon, and stays allowed.
+    fn is_icon_glyph(ch: char) -> bool {
+        matches!(
+            ch as u32,
+            0x0394 // Greek capital delta, used as a symbol
+                | 0x2190..=0x21FF // arrows
+                | 0x2300..=0x23FF // technical symbols
+                | 0x2500..=0x257F // box drawing
+                | 0x2580..=0x259F // block elements
+                | 0x25A0..=0x25FF // geometric shapes: triangles, circles, diamonds
+                | 0x2600..=0x27BF // misc symbols and dingbats: lightning, warning
+                | 0x2B00..=0x2BFF // misc symbols and arrows
+                | 0x200D // zero-width joiner, emoji sequences only
+                | 0xFE0F // emoji variation selector
+                // emoji, pictographs and regional-indicator flag glyphs
+                | 0x1F000..=0x1FAFF
+        )
+    }
+
+    /// Requirement: the trade desk carries no icon or emoji at all — not in its
+    /// labels, not in its toasts, not in its comments. A grep-style check over
+    /// the compiled source, the same way the pane chrome is checked.
+    #[test]
+    fn trade_desk_has_no_icon_or_emoji() {
+        for (index, line) in DESK_SOURCE.lines().enumerate() {
+            for ch in line.chars() {
+                assert!(
+                    !is_icon_glyph(ch),
+                    "line {}: the trade desk still carries the glyph {}",
+                    index + 1,
+                    ch.escape_unicode()
+                );
+            }
+        }
+        // The desk renders no svg/icon element either.
+        let icon_constructor = concat!("Icon", "::");
+        assert!(
+            !DESK_SOURCE.contains(icon_constructor),
+            "the trade desk must not render an Icon"
+        );
+        assert!(
+            !DESK_SOURCE.contains(concat!("icons", "/")),
+            "the trade desk must not reference an icon path"
+        );
+    }
+
+    /// Requirement: the two action buttons are `ASK` (buy) and `BID` (sell), in
+    /// that left-to-right order, and the mapping is a constant of the desk —
+    /// not a function of the product, the mode or the pane width.
+    #[test]
+    fn action_bar_is_bid_and_ask_for_every_trade_type() {
+        let [ask, bid] = TRADE_ACTIONS;
+        assert_eq!(ask.label, "ASK");
+        assert_eq!(bid.label, "BID");
+        assert_eq!(ask.hover, "Buy at ask");
+        assert_eq!(bid.hover, "Sell at bid");
+        // ASK is the buy action, BID is the sell action, for every product.
+        assert_eq!(ask.side, Side::Long, "ASK buys at the offer");
+        assert_eq!(bid.side, Side::Short, "BID sells into the bid");
+        assert_ne!(ask.id, bid.id);
+
+        // The render reads the table, so no product or width condition can
+        // relabel either button: no `BUY`/`SELL`/`LONG`/`SHORT` label strings
+        // and no width-dependent label variables survive in the action bar.
+        let bar = source_region("let ask = TRADE_ACTIONS[0];", "let execute_btn_el");
+        assert!(bar.contains(".child(ask.label)"), "ASK renders its label");
+        assert!(bar.contains(".child(bid.label)"), "BID renders its label");
+        assert!(bar.contains("this.side = ask.side"), "ASK submits its side");
+        assert!(bar.contains("this.side = bid.side"), "BID submits its side");
+        assert!(
+            bar.find("let ask_btn").unwrap() < bar.find("let bid_btn").unwrap(),
+            "ASK stays on the left, BID on the right"
+        );
+        // Built from parts so this assertion cannot find its own literal.
+        for retired in [
+            concat!("long", "_label"),
+            concat!("short", "_label"),
+            concat!("mode", "_icon"),
+        ] {
+            assert!(
+                !DESK_SOURCE.contains(retired),
+                "{retired} was a width/product-dependent label"
+            );
+        }
+        for glyph_label in ["BUY / LONG", "SELL / SHORT", "BUY", "SELL"] {
+            assert!(
+                !bar.contains(glyph_label),
+                "the action bar must not label a button {glyph_label}"
+            );
+        }
+    }
+
+    /// Requirement: the spot-can-only-sell-a-holding guard, the live/paper
+    /// checks and the disabled state stay on the action buttons — only the
+    /// wording changed.
+    #[test]
+    fn action_bar_keeps_its_guards() {
+        let bar = source_region("let ask = TRADE_ACTIONS[0];", "let execute_btn_el");
+        // The sell (BID) button stays disabled without a holding to dispose of.
+        let bid = source_region("let bid_btn = h_flex()", "let execute_btn_el");
+        assert!(
+            bid.contains("can_execute_sell"),
+            "BID keeps the spot-holding guard"
+        );
+        assert!(
+            bid.contains(".when(!can_execute_sell, |this| this.opacity(0.55))"),
+            "BID keeps its disabled state"
+        );
+        // Both buttons submit through the unchanged order path.
+        assert_eq!(
+            bar.matches("this.execute_order(window, cx);").count(),
+            2,
+            "both actions go through execute_order"
+        );
+        assert!(
+            bar.contains("this.max_order_amount(this.active_mode())"),
+            "a spot sell is still capped by the holding"
+        );
+        // The live/paper key check still runs before any order is placed.
+        let execution = source_region("pub fn execute_order", "pub fn reset_balance");
+        assert!(
+            execution.contains("api_management::has_credential(&self.exchange)"),
+            "the live-mode API-key check is unchanged"
+        );
+        assert!(execution.contains("mode == TradingMode::Live"));
+    }
+
+    /// Requirement: both buttons are rendered in every layout branch, so no
+    /// pane shape drops one of them.
+    #[test]
+    fn both_actions_are_always_rendered() {
+        let layouts = source_region("let execute_btn_el", "// Interactive Terminal Footer");
+        assert_eq!(
+            layouts.matches(".child(execute_btn_el)").count(),
+            3,
+            "ultra-wide, wide and stacked layouts each render the action bar"
+        );
+        let bar = source_region(
+            "let execute_btn_el",
+            "v_flex()\n                    .id(\"trade-desk-body\")",
+        );
+        assert!(bar.contains(".child(ask_btn)"));
+        assert!(bar.contains(".child(bid_btn)"));
+    }
+
     #[test]
     fn test_liquidation_calculation_long_and_short() {
         let entry = 50_000.0;

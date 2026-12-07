@@ -70,13 +70,22 @@ also answers which pane modules can serve a product, so a venue that publishes n
 COIN-M replay history reports its COIN-M markets as live-only instead of
 replaying them as USD-M.
 
+**One catalog id is one venue.** A venue advertises only the products that do not
+have a dedicated catalog id of their own, so Binance is three entries: `binance`
+(spot and margin only, no futures), `binanceusdm` (USD-M Futures and USD-M Dated
+Futures) and `binancecoinm` (COIN-M Perpetual and COIN-M Dated Futures, both
+live-only). A pane saved as `binance` + `futures` from an older build falls back
+to the venue's first advertised product — spot — and the trade desk says so in a
+one-line note; the layout file is never rewritten, so picking a `Type` the venue
+trades fixes the pane. `binancecoinm` is part of the default build.
+
 Each pane's settings menu shows that classification as a `Type` group next to
 `Exchange` and `Symbol`, for the modules whose data depends on the product
 family (chart, ticker, order book, trade tape, trade desk, positions, watchlist
 and replay). The entries are generated from the same matrix and filtered by the
 module capability matrix, so a product a pane cannot serve is never listed, and
 the item text uses the venue's own product labels (`Spot`, `USD-M Futures`,
-`COIN-M Futures`, `Perpetual`) with `(live only)` where replay is unavailable
+`COIN-M Perpetual`, `USD-M Dated Futures`) with `(live only)` where replay is unavailable
 and the asset class prefixed when the catalog marks a family as non-crypto. The
 class always comes from the catalog's optional `assetClass`, never from a
 symbol convention.

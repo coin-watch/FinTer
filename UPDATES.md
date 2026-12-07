@@ -4,6 +4,46 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## One catalog id is one venue: Binance is spot-only, COIN-M is its own venue, and the desk speaks BID/ASK
+
+The product contract now treats a catalog id as a venue. Binance's families were
+split into three catalog ids, so `binance` advertises **spot only** and never
+futures; `binanceusdm` keeps USD-M Futures and USD-M Dated Futures, and the new
+`binancecoinm` carries **COIN-M Perpetual** and **COIN-M Dated Futures** (both
+live-only — CHD publishes no COIN-M replay venue, so replay keeps reporting
+`unsupported`). `binancecoinm` is now in the default feature set, the default
+venue registry and the fallback catalog, with COIN-M symbols
+(`BTC/USD:BTC`, …) and the display name `Binance COIN-M Futures`; before this
+change the binary could not open the venue at all. A product that has its own
+catalog id is never advertised by a sibling venue: `binance` cannot resolve,
+infer or select a futures product anywhere, and `exchangeAdapterId` is the id
+itself again instead of multiplexing `binance` + USD-M/COIN-M.
+
+The settings `Type` section follows the matrix, so `binance` lists exactly
+`Spot` and `Spot (margin)` (positions gets no `Type` section there, because spot
+has no positions), while `binanceusdm` and `binancecoinm` each list one
+`Futures` entry naming their own product families. A pane saved as `binance` +
+`futures` by an older build is no longer valid: it falls back to the venue's
+first advertised product (spot) and the trade desk prints one line saying so
+(`Type saved as futures; Binance does not offer it. Showing Spot.`) instead of
+silently continuing on futures. **Your layout file is not rewritten** — pick a
+`Type` the venue trades in the pane's module settings to clear the note. The
+same fallback applies to any saved selection a venue stops advertising
+(`binancecoinm` + `spot` → its futures desk). Sibling `binance` panes whose
+catalog rows are derivative-shaped (`BTC/USDT:USDT`, `BTC/USD:BTC`) are still
+classified as derivatives, so a spot desk is never handed one.
+
+The trade desk lost its glyph icons: the order toast, the live/paper mode pill,
+the price-direction marker and both action buttons are plain text plus colour.
+The two action buttons are now **ASK** (left, bullish) and **BID** (right,
+bearish) for every trade type and mode — spot, margin, futures, paper and live —
+with no width-dependent labels. **ASK buys at the ask** (the existing
+`Side::Long` path) and **BID sells into the bid** (the existing `Side::Short`
+path); each button's hover text spells the mapping out (`Buy at ask`,
+`Sell at bid`). Order placement is unchanged: the live/paper API-key check, the
+spot-can-only-sell-a-holding guard (`can_execute_sell`), the disabled state and
+the paper/live execution path are all untouched.
+
 ## Module names in text, and a desk that trades the pane's product
 
 Module-type components no longer carry icons. The empty-pane selector, the

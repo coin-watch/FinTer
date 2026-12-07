@@ -242,16 +242,36 @@ fn resolve_market_type(
     symbol: &str,
     module_type: &str,
 ) -> crate::data::trade_store::DeskMarket {
-    use crate::data::trade_store::DeskMarket;
+    resolve_market(config, exchange, symbol, module_type).0
+}
+
+/// [`resolve_market_type`] plus the reason, when a *saved* selection had to be
+/// replaced.
+///
+/// The pane keeps its saved `market_type` on disk — FinTer never rewrites the
+/// user's layout — so the caller shows the reason instead: `binance` + `futures`
+/// was written when COIN-M reached the venue through the multiplexed adapter,
+/// and COIN-M is the `binancecoinm` catalog id now. The pane falls back to the
+/// venue's first advertised product (spot) and says so.
+fn resolve_market(
+    config: Option<&serde_json::Map<String, serde_json::Value>>,
+    exchange: &str,
+    symbol: &str,
+    module_type: &str,
+) -> (
+    crate::data::trade_store::DeskMarket,
+    Option<crate::data::trade_store::MarketFallback>,
+) {
+    use crate::data::trade_store::{DeskMarket, MarketFallback};
     let saved = config_str(config, "market_type", "");
-    let requested =
-        DeskMarket::try_from_str(&saved).unwrap_or_else(|| infer_market_type(exchange, symbol));
+    let parsed_saved = DeskMarket::try_from_str(&saved);
+    let requested = parsed_saved.unwrap_or_else(|| infer_market_type(exchange, symbol));
     let available = DeskMarket::desk_markets_for(exchange);
     if available.contains(&requested) {
-        return requested;
+        return (requested, None);
     }
     let module = crate::data::products::ModuleKind::from_pane_type(module_type);
-    available
+    let resolved = available
         .iter()
         .copied()
         .find(|market| {
@@ -264,7 +284,12 @@ fn resolve_market_type(
                 .is_usable()
             })
         })
-        .unwrap_or(available[0])
+        .unwrap_or(available[0]);
+    // Only a *saved* selection the venue dropped is worth explaining; a pane
+    // with no saved product simply inferred one.
+    let fallback =
+        parsed_saved.and_then(|saved| MarketFallback::detect(saved, resolved, &available));
+    (resolved, fallback)
 }
 
 fn infer_market_type(exchange: &str, symbol: &str) -> crate::data::trade_store::DeskMarket {
@@ -2463,8 +2488,12 @@ impl PaneGridRenderer {
                                     let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let live_mode = config_bool(config, "live_mode", true);
-                                    let market_type =
-                                        resolve_market_type(config, &exchange, &symbol, module_type);
+                                    let (market_type, market_fallback) =
+                                        resolve_market(config, &exchange, &symbol, module_type);
+                                    // The desk names the product it actually trades, so a
+                                    // saved selection the venue dropped (`binance` + futures)
+                                    // is explained in the pane instead of being traded quietly.
+                                    let market_fallback_label = market_fallback.map(|fallback| fallback.note(&exchange, &symbol));
                                     let mut execution_map = self.execution_views.borrow_mut();
                                     let needs_recreate = match execution_map.get(&pane_id) {
                                         Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.market_type != market_type,
@@ -2506,6 +2535,7 @@ impl PaneGridRenderer {
                                                     p.set_exchange(exchange.clone());
                                                     p.set_live_mode(live_mode);
                                                     p.set_market_type(market_type);
+                                                    p.set_market_fallback(market_fallback_label.clone());
                                                     p
                                                 });
                                                 execution_map.insert(pane_id.clone(), ExecutionViewState {
@@ -2524,6 +2554,7 @@ impl PaneGridRenderer {
                                             }
                                             panel.set_pane_id(pane_id.clone());
                                             panel.set_exchange(exchange.clone());
+                                            panel.set_market_fallback(market_fallback_label.clone());
                                         });
                                         cached_panel(entity)
                                     }
@@ -3007,7 +3038,92 @@ impl Default for PaneGridRenderer {
 mod tests {
     // Import explicitly rather than `use super::*`: the parent pulls in
     // `gpui::test`, which would shadow the built-in `#[test]` attribute.
-    use super::{PrecisionInfo, SymbolInfo, chart_precision_from_infos, module_title};
+    use super::{
+        PrecisionInfo, SymbolInfo, chart_precision_from_infos, module_title, resolve_market,
+    };
+    use crate::data::products::ModuleKind;
+    use crate::data::trade_store::DeskMarket;
+
+    /// A pane config written by an older build: `binance` + `futures`, which
+    /// was a real product while COIN-M reached the venue through the
+    /// multiplexed adapter.
+    fn saved_futures_pane() -> serde_json::Map<String, serde_json::Value> {
+        let mut config = serde_json::Map::new();
+        config.insert("exchange".to_string(), serde_json::json!("binance"));
+        config.insert("symbol".to_string(), serde_json::json!("BTC/USDT"));
+        config.insert("market_type".to_string(), serde_json::json!("futures"));
+        config
+    }
+
+    /// Requirement: a pane saved as `binance` + `futures` degrades to the
+    /// venue's first advertised product and says why — in every product-aware
+    /// module, and without rewriting the layout.
+    #[test]
+    fn saved_binance_futures_pane_degrades_to_spot_with_a_reason() {
+        let config = saved_futures_pane();
+        for module in ModuleKind::ALL
+            .iter()
+            .copied()
+            .filter(|m| m.needs_product_selection())
+        {
+            let (market, fallback) =
+                resolve_market(Some(&config), "binance", "BTC/USDT", module.as_str());
+            assert_eq!(
+                market,
+                DeskMarket::Spot,
+                "binance/{} must fall back to spot",
+                module.as_str()
+            );
+            let fallback = fallback
+                .unwrap_or_else(|| panic!("binance/{} must say why it fell back", module.as_str()));
+            assert_eq!(fallback.saved, DeskMarket::Futures);
+            assert_eq!(fallback.resolved, DeskMarket::Spot);
+            assert_eq!(
+                fallback.note("binance", "BTC/USDT"),
+                "Type saved as futures; Binance does not offer it. Showing Spot."
+            );
+        }
+        // The user's file is untouched: resolution only reads the config.
+        assert_eq!(config["market_type"], serde_json::json!("futures"));
+    }
+
+    /// A saved selection the venue still serves keeps its pane and needs no
+    /// explanation, and the derivative venues keep their futures pane.
+    #[test]
+    fn valid_saved_selections_keep_their_pane() {
+        for (exchange, saved, expected) in [
+            ("binance", "spot", DeskMarket::Spot),
+            ("binance", "margin", DeskMarket::Margin),
+            ("binanceusdm", "futures", DeskMarket::Futures),
+            ("binancecoinm", "futures", DeskMarket::Futures),
+        ] {
+            let mut config = serde_json::Map::new();
+            config.insert("market_type".to_string(), serde_json::json!(saved));
+            let (market, fallback) =
+                resolve_market(Some(&config), exchange, "BTC/USDT:USDT", "execution");
+            assert_eq!(market, expected, "{exchange} + {saved}");
+            assert!(
+                fallback.is_none(),
+                "{exchange} + {saved} is still offered, so nothing to explain"
+            );
+        }
+    }
+
+    /// COIN-M is a venue now: a pane saved as `binancecoinm` + `spot` falls
+    /// back to its futures desk and says so.
+    #[test]
+    fn saved_coinm_spot_pane_degrades_to_its_futures_desk() {
+        let mut config = serde_json::Map::new();
+        config.insert("market_type".to_string(), serde_json::json!("spot"));
+        let (market, fallback) =
+            resolve_market(Some(&config), "binancecoinm", "BTC/USD:BTC", "execution");
+        assert_eq!(market, DeskMarket::Futures);
+        let fallback = fallback.expect("the pane must be told why");
+        assert_eq!(
+            fallback.note("binancecoinm", "BTC/USD:BTC"),
+            "Type saved as spot; Binance COIN-M Futures does not offer it. Showing COIN-M Perpetual."
+        );
+    }
 
     #[test]
     fn precision_falls_back_to_flat_catalog_fields() {

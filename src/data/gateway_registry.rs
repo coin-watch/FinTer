@@ -21,7 +21,11 @@ use crate::data::session_store;
 /// Exchange catalog advertised by CoinWatch (`COINWATCH_EXCHANGES`).
 /// Used only until the API fetch completes or when it is unreachable.
 const DEFAULT_EXCHANGES: &[&str] = &[
+    // Contract order: one catalog id is one venue, and Binance is three of
+    // them — spot, COIN-M and USD-M. A product with a dedicated id of its own
+    // is never reached through a sibling venue's row.
     "binance",
+    "binancecoinm",
     "binanceusdm",
     "bitget",
     "bybit",
@@ -68,13 +72,18 @@ const DEFAULT_USDM_SYMBOLS: &[&str] = &[
     "DOGE/USDT:USDT",
 ];
 
+/// COIN-M contracts settle in the base currency (`BTC/USD:BTC`), so they are
+/// not interchangeable with USDⓈ-M symbols.
+const DEFAULT_COINM_SYMBOLS: &[&str] = &[
+    "BTC/USD:BTC",
+    "ETH/USD:BTC",
+    "SOL/USD:BTC",
+    "XRP/USD:BTC",
+    "DOGE/USD:BTC",
+];
+
 const DEFAULT_KRAKEN_SYMBOLS: &[&str] = &[
-    "BTC/USD",
-    "ETH/USD",
-    "SOL/USD",
-    "XRP/USD",
-    "ADA/USD",
-    "DOGE/USD",
+    "BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "ADA/USD", "DOGE/USD",
 ];
 
 const DEFAULT_HYPERLIQUID_SYMBOLS: &[&str] = &[
@@ -86,13 +95,13 @@ const DEFAULT_HYPERLIQUID_SYMBOLS: &[&str] = &[
     "SOL/USDC:USDC",
 ];
 
-const DEFAULT_KRAKEN_FUTURES_SYMBOLS: &[&str] =
-    &["BTC/USD:USD", "ETH/USD:USD", "SOL/USD:USD"];
+const DEFAULT_KRAKEN_FUTURES_SYMBOLS: &[&str] = &["BTC/USD:USD", "ETH/USD:USD", "SOL/USD:USD"];
 
 /// Quote and settle conventions differ per venue; keep the fallback usable
 /// until `/api/v1/symbols` responds.
 fn default_symbols(exchange: &str) -> &'static [&'static str] {
     match exchange.trim().to_ascii_lowercase().as_str() {
+        "binancecoinm" => DEFAULT_COINM_SYMBOLS,
         "binanceusdm" => DEFAULT_USDM_SYMBOLS,
         "hyperliquid" => DEFAULT_HYPERLIQUID_SYMBOLS,
         "kraken" => DEFAULT_KRAKEN_SYMBOLS,
@@ -276,7 +285,10 @@ impl GatewayRegistry {
         let lower = exchange.trim().to_lowercase();
         let fetching = {
             let inner = self.inner.lock().unwrap();
-            if let Some(syms) = inner.symbols.get(exchange).or_else(|| inner.symbols.get(&lower))
+            if let Some(syms) = inner
+                .symbols
+                .get(exchange)
+                .or_else(|| inner.symbols.get(&lower))
                 && !syms.is_empty()
             {
                 return syms.clone();
@@ -300,7 +312,10 @@ impl GatewayRegistry {
         let lower = exchange.trim().to_lowercase();
         let fetching = {
             let inner = self.inner.lock().unwrap();
-            if let Some(syms) = inner.symbol_infos.get(exchange).or_else(|| inner.symbol_infos.get(&lower))
+            if let Some(syms) = inner
+                .symbol_infos
+                .get(exchange)
+                .or_else(|| inner.symbol_infos.get(&lower))
                 && !syms.is_empty()
             {
                 return syms.clone();
@@ -322,9 +337,20 @@ impl GatewayRegistry {
     /// Snapshot of fetched exchange IDs and their fetched symbols, without fallback entries.
     pub fn fetched_catalog(&self) -> Vec<(String, Vec<SymbolInfo>)> {
         let inner = self.inner.lock().unwrap();
-        inner.exchanges.iter().map(|exchange| {
-            (exchange.clone(), inner.symbol_infos.get(exchange).cloned().unwrap_or_default())
-        }).collect()
+        inner
+            .exchanges
+            .iter()
+            .map(|exchange| {
+                (
+                    exchange.clone(),
+                    inner
+                        .symbol_infos
+                        .get(exchange)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
     }
 
     /// Check if symbols for `exchange` have been loaded from the API.
@@ -467,34 +493,32 @@ async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) 
     }
 
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            match resp.text().await {
-                Ok(body) => match parse_exchanges_body(&body) {
-                    Ok(infos) => {
-                        let infos = compiled_exchange_infos(infos);
-                        let ids: Vec<String> = infos.iter().map(|e| e.id.clone()).collect();
-                        info!(
-                            "GatewayRegistry: {} usable exchanges loaded from CoinWatch API",
-                            ids.len()
-                        );
-                        let mut guard = inner.lock().unwrap();
-                        guard.exchanges = ids;
-                        guard.exchange_infos = infos;
-                        guard.exchanges_loaded = true;
-                        guard.fetch_failed = false;
-                        guard.exchanges_fetch_in_flight = false;
-                    }
-                    Err(e) => {
-                        error!("GatewayRegistry: exchanges parse error: {e}");
-                        inner.lock().unwrap().fetch_failed = true;
-                    }
-                },
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => match parse_exchanges_body(&body) {
+                Ok(infos) => {
+                    let infos = compiled_exchange_infos(infos);
+                    let ids: Vec<String> = infos.iter().map(|e| e.id.clone()).collect();
+                    info!(
+                        "GatewayRegistry: {} usable exchanges loaded from CoinWatch API",
+                        ids.len()
+                    );
+                    let mut guard = inner.lock().unwrap();
+                    guard.exchanges = ids;
+                    guard.exchange_infos = infos;
+                    guard.exchanges_loaded = true;
+                    guard.fetch_failed = false;
+                    guard.exchanges_fetch_in_flight = false;
+                }
                 Err(e) => {
-                    error!("GatewayRegistry: failed to read exchanges response: {e}");
+                    error!("GatewayRegistry: exchanges parse error: {e}");
                     inner.lock().unwrap().fetch_failed = true;
                 }
+            },
+            Err(e) => {
+                error!("GatewayRegistry: failed to read exchanges response: {e}");
+                inner.lock().unwrap().fetch_failed = true;
             }
-        }
+        },
         Ok(resp) => {
             let status = resp.status();
             if status.as_u16() == 402 {
@@ -545,35 +569,40 @@ async fn fetch_symbols(inner: Arc<Mutex<RegistryInner>>, exchange: &str, token: 
     }
 
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            match resp.text().await {
-                Ok(body) => match parse_symbols_body(&body) {
-                    Ok(infos) => {
-                        let sym_strings: Vec<String> = infos.iter().map(|s| s.symbol.clone()).collect();
-                        info!("GatewayRegistry: {} symbols loaded for {exchange}", sym_strings.len());
-                        let mut guard = inner.lock().unwrap();
-                        guard.symbols.insert(exchange.to_string(), sym_strings.clone());
-                        guard.symbols.insert(lower_exchange.clone(), sym_strings);
-                        guard.symbol_infos.insert(exchange.to_string(), infos.clone());
-                        guard.symbol_infos.insert(lower_exchange.clone(), infos);
-                        guard.symbol_fetches_in_flight.remove(exchange);
-                        guard.symbol_fetches_in_flight.remove(&lower_exchange);
-                    }
-                    Err(e) => {
-                        error!("GatewayRegistry: symbols parse error for {exchange}: {e}");
-                        let mut guard = inner.lock().unwrap();
-                        guard.symbol_fetches_in_flight.remove(exchange);
-                        guard.symbol_fetches_in_flight.remove(&lower_exchange);
-                    }
-                },
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => match parse_symbols_body(&body) {
+                Ok(infos) => {
+                    let sym_strings: Vec<String> = infos.iter().map(|s| s.symbol.clone()).collect();
+                    info!(
+                        "GatewayRegistry: {} symbols loaded for {exchange}",
+                        sym_strings.len()
+                    );
+                    let mut guard = inner.lock().unwrap();
+                    guard
+                        .symbols
+                        .insert(exchange.to_string(), sym_strings.clone());
+                    guard.symbols.insert(lower_exchange.clone(), sym_strings);
+                    guard
+                        .symbol_infos
+                        .insert(exchange.to_string(), infos.clone());
+                    guard.symbol_infos.insert(lower_exchange.clone(), infos);
+                    guard.symbol_fetches_in_flight.remove(exchange);
+                    guard.symbol_fetches_in_flight.remove(&lower_exchange);
+                }
                 Err(e) => {
-                    error!("GatewayRegistry: failed to read symbols response for {exchange}: {e}");
+                    error!("GatewayRegistry: symbols parse error for {exchange}: {e}");
                     let mut guard = inner.lock().unwrap();
                     guard.symbol_fetches_in_flight.remove(exchange);
                     guard.symbol_fetches_in_flight.remove(&lower_exchange);
                 }
+            },
+            Err(e) => {
+                error!("GatewayRegistry: failed to read symbols response for {exchange}: {e}");
+                let mut guard = inner.lock().unwrap();
+                guard.symbol_fetches_in_flight.remove(exchange);
+                guard.symbol_fetches_in_flight.remove(&lower_exchange);
             }
-        }
+        },
         Ok(resp) => {
             let status = resp.status();
             if status.as_u16() == 402 {
@@ -656,13 +685,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
+        // `binance` is spot only: USD-M and COIN-M are venues of their own.
+        assert_eq!(summary("binance"), vec![("spot".to_string(), true)]);
         assert_eq!(
-            summary("binance"),
-            vec![
-                ("spot".to_string(), true),
-                ("swap".to_string(), true),
-                ("future".to_string(), false),
-            ]
+            summary("binancecoinm"),
+            vec![("swap".to_string(), false), ("future".to_string(), false),]
         );
         assert_eq!(
             summary("binanceusdm"),
@@ -728,11 +755,29 @@ mod tests {
         let reg = GatewayRegistry {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
         };
-        assert!(reg.symbols("binanceusdm").contains(&"BTC/USDT:USDT".to_string()));
+        assert!(
+            reg.symbols("binanceusdm")
+                .contains(&"BTC/USDT:USDT".to_string())
+        );
+        assert!(
+            reg.symbols("binancecoinm")
+                .contains(&"BTC/USD:BTC".to_string())
+        );
+        assert!(
+            !reg.symbols("binancecoinm")
+                .contains(&"BTC/USDT".to_string()),
+            "COIN-M defaults are coin-margined symbols, never spot pairs"
+        );
         assert!(reg.symbols("hyperliquid").contains(&"BTC/USDC".to_string()));
-        assert!(reg.symbols("hyperliquid").contains(&"BTC/USDC:USDC".to_string()));
+        assert!(
+            reg.symbols("hyperliquid")
+                .contains(&"BTC/USDC:USDC".to_string())
+        );
         assert!(reg.symbols("kraken").contains(&"BTC/USD".to_string()));
-        assert!(reg.symbols("krakenfutures").contains(&"BTC/USD:USD".to_string()));
+        assert!(
+            reg.symbols("krakenfutures")
+                .contains(&"BTC/USD:USD".to_string())
+        );
         assert!(reg.symbols("bitget").contains(&"BTC/USDT".to_string()));
     }
 
@@ -783,6 +828,7 @@ mod tests {
         };
         let catalog = [
             "binance",
+            "binancecoinm",
             "binanceusdm",
             "bitget",
             "bybit",

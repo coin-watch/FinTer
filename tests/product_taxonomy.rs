@@ -11,14 +11,14 @@ use finter::data::trade_store::DeskMarket;
 
 #[test]
 fn market_info_keeps_the_wire_shape() {
-    let entry = products::product_for("binance", MarketType::Future).expect("COIN-M row");
+    let entry = products::product_for("binancecoinm", MarketType::Future).expect("COIN-M row");
     let info = MarketInfo::from_product(entry);
 
     // `type` stays a string on the wire; only the *value* is contract-typed.
     let value = serde_json::to_value(&info).expect("serialize");
     assert_eq!(value["type"], "future");
     assert_eq!(value["value"], "future");
-    assert_eq!(value["label"], "COIN-M Futures");
+    assert_eq!(value["label"], "COIN-M Dated Futures");
     assert_eq!(value["history"], false);
 
     // Round-trip through the catalog payload shape.
@@ -92,6 +92,58 @@ fn desk_selections_derive_from_the_product_matrix() {
                 );
             }
         }
+    }
+}
+
+/// The contract matrix this build ships: one catalog id is one venue, so
+/// `binance` is spot-only and COIN-M is a catalog id of its own with exactly two
+/// live-only rows.
+#[test]
+fn binance_is_spot_only_and_coinm_is_its_own_venue() {
+    assert_eq!(
+        products::products_for("binance"),
+        &[products::ExchangeProduct::new(
+            MarketType::Spot,
+            "Spot",
+            true
+        )],
+        "binance advertises spot only"
+    );
+    assert!(!products::advertises("binance", MarketType::Swap));
+    assert!(!products::advertises("binance", MarketType::Future));
+
+    let coinm = products::products_for("binancecoinm");
+    assert_eq!(
+        coinm,
+        &[
+            products::ExchangeProduct::new(MarketType::Swap, "COIN-M Perpetual", false),
+            products::ExchangeProduct::new(MarketType::Future, "COIN-M Dated Futures", false),
+        ],
+        "binancecoinm advertises exactly the COIN-M rows"
+    );
+    assert!(
+        coinm.iter().all(|row| !row.history),
+        "COIN-M stays live-only: CHD publishes no COIN-M replay venue"
+    );
+    for row in coinm {
+        assert_eq!(
+            products::module_support("binancecoinm", row.product, ModuleKind::History),
+            ModuleSupport::LiveOnly
+        );
+    }
+
+    // The desk never offers a futures selection on the spot-only venue, and
+    // offers exactly one on each derivative venue.
+    assert_eq!(
+        DeskMarket::desk_markets_for("binance"),
+        vec![DeskMarket::Spot, DeskMarket::Margin]
+    );
+    for exchange in ["binanceusdm", "binancecoinm"] {
+        assert_eq!(
+            DeskMarket::desk_markets_for(exchange),
+            vec![DeskMarket::Futures],
+            "{exchange}"
+        );
     }
 }
 

@@ -8,6 +8,8 @@ edition = "2024"
 # matches the CoinWatch catalog, including its derivative adapters.
 default = [
     "exchange-binance",
+    # COIN-M is a catalog id of its own, so the shipped binary must open it.
+    "exchange-binancecoinm",
     "exchange-binanceusdm",
     "exchange-bitget",
     "exchange-bybit",

@@ -21,12 +21,14 @@ fn parse_markets(item: &serde_json::Value) -> Vec<MarketInfo> {
 /// Parse a raw API response body for exchanges, flexibly supporting plain string arrays,
 /// objects with `id`/`value`/`label`, and wrapped envelopes (`{ "exchanges": [...] }` or `{ "data": [...] }`).
 pub fn parse_exchanges_body(body: &str) -> Result<Vec<ExchangeInfo>> {
-    let val: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| CoinWatchError::Deserialization(e.to_string()))?;
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| CoinWatchError::Deserialization(e.to_string()))?;
 
     // Check if it's an error envelope
     if let Some(false) = val.get("success").and_then(|v| v.as_bool()) {
-        let msg = val.get("error").or_else(|| val.get("message"))
+        let msg = val
+            .get("error")
+            .or_else(|| val.get("message"))
             .and_then(|v| v.as_str())
             .unwrap_or("API error");
         return Err(CoinWatchError::Api {
@@ -56,19 +58,22 @@ pub fn parse_exchanges_body(body: &str) -> Result<Vec<ExchangeInfo>> {
         } else if let Ok(info) = serde_json::from_value::<ExchangeInfo>(item.clone()) {
             result.push(info.normalized());
         } else if let Some(obj) = item.as_object() {
-            let id = obj.get("id")
+            let id = obj
+                .get("id")
                 .or_else(|| obj.get("value"))
                 .or_else(|| obj.get("exchange"))
                 .or_else(|| obj.get("exchange_id"))
                 .or_else(|| obj.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let label = obj.get("label")
+            let label = obj
+                .get("label")
                 .or_else(|| obj.get("name"))
                 .or_else(|| obj.get("exchange"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(id);
-            let value = obj.get("value")
+            let value = obj
+                .get("value")
                 .or_else(|| obj.get("exchange_id"))
                 .or_else(|| obj.get("exchange"))
                 .or_else(|| obj.get("name"))
@@ -85,12 +90,14 @@ pub fn parse_exchanges_body(body: &str) -> Result<Vec<ExchangeInfo>> {
 /// Parse a raw API response body for symbols, flexibly supporting symbol objects,
 /// plain string arrays, and wrapped envelopes (`{ "symbols": [...] }` or `{ "data": [...] }`).
 pub fn parse_symbols_body(body: &str) -> Result<Vec<SymbolInfo>> {
-    let val: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| CoinWatchError::Deserialization(e.to_string()))?;
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| CoinWatchError::Deserialization(e.to_string()))?;
 
     // Check if it's an error envelope
     if let Some(false) = val.get("success").and_then(|v| v.as_bool()) {
-        let msg = val.get("error").or_else(|| val.get("message"))
+        let msg = val
+            .get("error")
+            .or_else(|| val.get("message"))
             .and_then(|v| v.as_str())
             .unwrap_or("API error");
         return Err(CoinWatchError::Api {
@@ -122,22 +129,37 @@ pub fn parse_symbols_body(body: &str) -> Result<Vec<SymbolInfo>> {
                 result.push(sym.normalized());
             }
         } else if let Some(obj) = item.as_object() {
-            let symbol_str = obj.get("symbol")
+            let symbol_str = obj
+                .get("symbol")
                 .or_else(|| obj.get("s"))
                 .or_else(|| obj.get("pair"))
                 .or_else(|| obj.get("name"))
                 .and_then(|v| v.as_str());
-            let active = obj.get("active").or_else(|| obj.get("is_active")).and_then(|v| v.as_bool()).unwrap_or(true);
+            let active = obj
+                .get("active")
+                .or_else(|| obj.get("is_active"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             if active {
                 if let Some(sym) = symbol_str {
                     let mut s_info = SymbolInfo::from_symbol(sym);
                     if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
                         s_info.symbol_type = t.to_string();
                     }
-                    if let Some(base) = obj.get("base").or_else(|| obj.get("base_currency")).or_else(|| obj.get("baseAsset")).and_then(|v| v.as_str()) {
+                    if let Some(base) = obj
+                        .get("base")
+                        .or_else(|| obj.get("base_currency"))
+                        .or_else(|| obj.get("baseAsset"))
+                        .and_then(|v| v.as_str())
+                    {
                         s_info.base = base.to_string();
                     }
-                    if let Some(quote) = obj.get("quote").or_else(|| obj.get("quote_currency")).or_else(|| obj.get("quoteAsset")).and_then(|v| v.as_str()) {
+                    if let Some(quote) = obj
+                        .get("quote")
+                        .or_else(|| obj.get("quote_currency"))
+                        .or_else(|| obj.get("quoteAsset"))
+                        .and_then(|v| v.as_str())
+                    {
                         s_info.quote = quote.to_string();
                     }
                     result.push(s_info.normalized());
@@ -221,13 +243,19 @@ impl ApiClient {
             }
         }
 
-        let resp = self.auth_get("/api/v1/symbols").query(&query).send().await?;
+        let resp = self
+            .auth_get("/api/v1/symbols")
+            .query(&query)
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await.map_err(CoinWatchError::Network)?;
         if !status.is_success() {
             return Err(CoinWatchError::Api {
                 status: status.as_u16(),
-                message: format!("GET /api/v1/symbols?exchange={lower_exchange} returned HTTP {status}: {text}"),
+                message: format!(
+                    "GET /api/v1/symbols?exchange={lower_exchange} returned HTTP {status}: {text}"
+                ),
             });
         }
         parse_symbols_body(&text)
@@ -250,9 +278,21 @@ impl ApiClient {
     /// Mirrors CoinWatch `defaultTimeframes`.
     pub fn list_timeframes(&self, _exchange_id: &str) -> Result<Vec<String>> {
         Ok(vec![
-            "1s".into(), "1m".into(), "3m".into(), "5m".into(), "15m".into(),
-            "30m".into(), "1h".into(), "2h".into(), "4h".into(), "6h".into(),
-            "8h".into(), "12h".into(), "1d".into(), "1w".into(), "1M".into(),
+            "1s".into(),
+            "1m".into(),
+            "3m".into(),
+            "5m".into(),
+            "15m".into(),
+            "30m".into(),
+            "1h".into(),
+            "2h".into(),
+            "4h".into(),
+            "6h".into(),
+            "8h".into(),
+            "12h".into(),
+            "1d".into(),
+            "1w".into(),
+            "1M".into(),
         ])
     }
 
@@ -270,14 +310,16 @@ impl ApiClient {
         let until = params.until;
 
         rt.block_on(async {
-            let mut req = self.auth_get("/api/v1/ohlcv")
-                .query(&[
-                    ("exchange", lower_exchange.as_str()),
-                    ("symbol", symbol.as_str()),
-                    ("timeframe", timeframe.as_str()),
-                    ("limit", &limit.to_string()),
-                    ("module", &format!("FinTer Chart · {} ({})", symbol, timeframe)),
-                ]);
+            let mut req = self.auth_get("/api/v1/ohlcv").query(&[
+                ("exchange", lower_exchange.as_str()),
+                ("symbol", symbol.as_str()),
+                ("timeframe", timeframe.as_str()),
+                ("limit", &limit.to_string()),
+                (
+                    "module",
+                    &format!("FinTer Chart · {} ({})", symbol, timeframe),
+                ),
+            ]);
 
             if let Some(since) = since {
                 req = req.query(&[("since", &since.to_string())]);
@@ -380,24 +422,30 @@ mod tests {
 
     #[test]
     fn test_parse_exchanges_body_carries_markets() {
+        // The shipped catalog shape: `binance` is spot-only and COIN-M is the
+        // `binancecoinm` catalog id with two live-only rows.
         let json = r#"{"success":true,"exchanges":[
             {"id":"binance","value":"binance","label":"Binance","markets":[
-                {"type":"spot","label":"Spot","history":true},
-                {"type":"swap","label":"USD-M Futures","history":true},
-                {"type":"future","label":"COIN-M Futures","history":false}
+                {"type":"spot","label":"Spot","history":true}
+            ]},
+            {"id":"binancecoinm","value":"binancecoinm","label":"Binance COIN-M Futures","markets":[
+                {"type":"swap","label":"COIN-M Perpetual","history":false},
+                {"type":"future","label":"COIN-M Dated Futures","history":false}
             ]},
             {"id":"kraken","label":"Kraken"}
         ]}"#;
         let list = parse_exchanges_body(json).unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].markets.len(), 3);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].markets.len(), 1);
         assert_eq!(list[0].markets[0].market_type, "spot");
         assert_eq!(list[0].markets[0].value, "spot");
         assert_eq!(list[0].markets[0].label, "Spot");
         assert!(list[0].markets[0].history);
-        assert_eq!(list[0].markets[2].market_type, "future");
-        assert!(!list[0].markets[2].history);
-        assert!(list[1].markets.is_empty());
+        assert_eq!(list[1].markets.len(), 2);
+        assert_eq!(list[1].markets[1].market_type, "future");
+        assert_eq!(list[1].markets[1].label, "COIN-M Dated Futures");
+        assert!(!list[1].markets[1].history);
+        assert!(list[2].markets.is_empty());
     }
 
     #[test]
@@ -419,7 +467,8 @@ mod tests {
 
     #[test]
     fn test_parse_symbols_body_compact_and_wrapped() {
-        let json_compact = r#"[{"symbol":"ETH/USDT","active":true},{"symbol":"INACTIVE/USDT","active":false}]"#;
+        let json_compact =
+            r#"[{"symbol":"ETH/USDT","active":true},{"symbol":"INACTIVE/USDT","active":false}]"#;
         let list1 = parse_symbols_body(json_compact).unwrap();
         assert_eq!(list1.len(), 1);
         assert_eq!(list1[0].symbol, "ETH/USDT");

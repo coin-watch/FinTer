@@ -219,8 +219,10 @@ impl DeskMarket {
             DeskMarket::Spot | DeskMarket::Margin => {
                 self.account_mode().ccxt_default_type(exchange)
             }
-            // Execution stays on USD-M perpetuals. COIN-M (`future`) requires
-            // an explicit pane request and is not offered by this enum.
+            // Unified venues settle derivatives through their `swap` account;
+            // the dedicated derivative venues (`*usdm`, `*coinm`,
+            // `*futures`) configure their own account type and never read this
+            // (see `exchange_balance`), so COIN-M needs no separate name here.
             DeskMarket::Futures => products::MarketType::Swap.as_str(),
         }
     }
@@ -229,6 +231,63 @@ impl DeskMarket {
 fn push_unique(markets: &mut Vec<DeskMarket>, market: DeskMarket) {
     if !markets.contains(&market) {
         markets.push(market);
+    }
+}
+
+/// A pane's saved product selection that its venue does not serve, and the
+/// selection the pane traded instead.
+///
+/// A layout keeps whatever `market_type` it was written with — FinTer never
+/// rewrites the user's file. When the catalog stops advertising that product the
+/// pane falls back to the venue's first advertised one, and this says so, so the
+/// pane can explain the change instead of silently trading something else.
+/// Today's case: `binance` + `futures`, after COIN-M became the `binancecoinm`
+/// catalog id and `binance` went spot-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketFallback {
+    /// Selection the layout asked for.
+    pub saved: DeskMarket,
+    /// Selection the pane actually trades.
+    pub resolved: DeskMarket,
+}
+
+impl MarketFallback {
+    /// The fallback, when `saved` had to be replaced.
+    ///
+    /// `None` when the saved selection is the resolved one, or when it is still
+    /// available (nothing to explain).
+    pub fn detect(
+        saved: DeskMarket,
+        resolved: DeskMarket,
+        available: &[DeskMarket],
+    ) -> Option<Self> {
+        (!available.contains(&saved) && saved != resolved).then_some(Self { saved, resolved })
+    }
+
+    /// One-line explanation for the pane.
+    ///
+    /// The saved half is the persisted name the pane menu appends in
+    /// parentheses (`(futures)`), because the saved product may not have a
+    /// catalog row left to label it; the resolved half uses the venue's own
+    /// product words.
+    pub fn note(&self, exchange: &str, symbol: &str) -> String {
+        format!(
+            "Type saved as {}; {} does not offer it. Showing {}.",
+            self.saved.as_str(),
+            products::exchange_display_name(exchange),
+            self.resolved_selection_label(exchange, symbol),
+        )
+    }
+
+    /// Catalog label of the resolved selection, with the `(margin)` suffix the
+    /// pane menu uses, so both places name a selection the same way.
+    fn resolved_selection_label(&self, exchange: &str, symbol: &str) -> String {
+        let label = self.resolved.product_label(exchange, symbol);
+        if self.resolved == DeskMarket::Margin {
+            format!("{label} (margin)")
+        } else {
+            label
+        }
     }
 }
 
@@ -267,6 +326,20 @@ pub fn desk_market_of(exchange: &str, symbol: &str, infos: &[SymbolInfo]) -> Des
     }
 }
 
+/// Whether `symbol` is one of `exchange`'s instruments for `market`'s product
+/// class.
+///
+/// One product class can collapse several advertised rows (`futures`), and a
+/// derivative-shaped symbol never trades in a spot product: `BTC/USDT:USDT` is
+/// not a spot instrument even when the compiled fallback types it `spot` or when
+/// its venue has no derivative row at all.
+fn symbol_in_class(exchange: &str, market: DeskMarket, symbol: &str, symbol_type: &str) -> bool {
+    if market.symbol_class() == DeskMarket::Spot && products::is_derivative_symbol(symbol) {
+        return false;
+    }
+    desk_market_for_symbol(exchange, symbol, symbol_type).symbol_class() == market.symbol_class()
+}
+
 /// Symbols of `infos` that belong to `market`, in catalog order.
 ///
 /// Empty means the venue has no symbol in that product; callers must show an
@@ -274,13 +347,9 @@ pub fn desk_market_of(exchange: &str, symbol: &str, infos: &[SymbolInfo]) -> Des
 /// margin desk lists the spot instruments, because margin is the spot product
 /// traded on a margin account.
 pub fn symbols_for_market(exchange: &str, market: DeskMarket, infos: &[SymbolInfo]) -> Vec<String> {
-    let wanted = market.symbol_class();
     infos
         .iter()
-        .filter(|info| {
-            desk_market_for_symbol(exchange, &info.symbol, &info.symbol_type).symbol_class()
-                == wanted
-        })
+        .filter(|info| symbol_in_class(exchange, market, &info.symbol, &info.symbol_type))
         .map(|info| info.symbol.clone())
         .collect()
 }
@@ -296,10 +365,15 @@ pub fn symbol_for_market(
     current: &str,
     infos: &[SymbolInfo],
 ) -> Option<String> {
-    if !current.trim().is_empty()
-        && desk_market_of(exchange, current, infos).symbol_class() == market.symbol_class()
-    {
-        return Some(current.to_string());
+    if !current.trim().is_empty() {
+        let symbol_type = infos
+            .iter()
+            .find(|info| info.symbol == current)
+            .map(|info| info.symbol_type.as_str())
+            .unwrap_or("");
+        if symbol_in_class(exchange, market, current, symbol_type) {
+            return Some(current.to_string());
+        }
     }
     symbols_for_market(exchange, market, infos)
         .into_iter()
@@ -439,14 +513,16 @@ impl TradeStore {
         // price is unchanged so charts never take over mid-session.
         self.feed_mark_at
             .insert(key.clone(), std::time::Instant::now());
-        if prev.map(|p| (p - price).abs() <= f64::EPSILON).unwrap_or(false) {
+        if prev
+            .map(|p| (p - price).abs() <= f64::EPSILON)
+            .unwrap_or(false)
+        {
             return;
         }
         // First time this logical symbol is seen under this spelling: drop any
         // stale duplicate keys so only one canonical entry survives.
         if prev.is_none() {
-            self.mark_prices
-                .retain(|s, _| normalize_symbol(s) != key);
+            self.mark_prices.retain(|s, _| normalize_symbol(s) != key);
         }
         self.mark_prices.insert(key, price);
         self.check_open_orders(symbol, price);
@@ -479,11 +555,13 @@ impl TradeStore {
             .iter()
             .find(|(s, _)| normalize_symbol(s) == key)
             .map(|(_, p)| *p);
-        if prev.map(|p| (p - price).abs() <= f64::EPSILON).unwrap_or(false) {
+        if prev
+            .map(|p| (p - price).abs() <= f64::EPSILON)
+            .unwrap_or(false)
+        {
             return false;
         }
-        self.mark_prices
-            .retain(|s, _| normalize_symbol(s) != key);
+        self.mark_prices.retain(|s, _| normalize_symbol(s) != key);
         self.mark_prices.insert(key, price);
         self.check_open_orders(symbol, price);
         self.version = self.version.wrapping_add(1);
@@ -492,18 +570,15 @@ impl TradeStore {
 
     pub fn get_mark_price(&self, symbol: &str) -> Option<f64> {
         let key = normalize_symbol(symbol);
-        self.mark_prices
-            .get(&key)
-            .copied()
-            .or_else(|| {
-                self.mark_prices.iter().find_map(|(s, &p)| {
-                    if symbol_matches(s, symbol) {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                })
+        self.mark_prices.get(&key).copied().or_else(|| {
+            self.mark_prices.iter().find_map(|(s, &p)| {
+                if symbol_matches(s, symbol) {
+                    Some(p)
+                } else {
+                    None
+                }
             })
+        })
     }
 
     /// Unrealized P&L for a single position, using the freshest mark price.
@@ -511,9 +586,7 @@ impl TradeStore {
     /// This is the single source of truth used by the trade desk, the positions
     /// panel, and the chart overlays so every module shows identical numbers.
     pub fn position_unrealized_pnl(&self, pos: &DeskPosition) -> f64 {
-        let mark = self
-            .get_mark_price(&pos.symbol)
-            .unwrap_or(pos.entry_price);
+        let mark = self.get_mark_price(&pos.symbol).unwrap_or(pos.entry_price);
         match pos.side {
             TradeSide::Long => (mark - pos.entry_price) * pos.quantity,
             TradeSide::Short => (pos.entry_price - mark) * pos.quantity,
@@ -522,8 +595,7 @@ impl TradeStore {
 
     /// Mark price used for a position's P&L / display.
     pub fn position_mark_price(&self, pos: &DeskPosition) -> f64 {
-        self.get_mark_price(&pos.symbol)
-            .unwrap_or(pos.entry_price)
+        self.get_mark_price(&pos.symbol).unwrap_or(pos.entry_price)
     }
 
     /// Backwards-compatible entry point used by older callers/tests. Treats the
@@ -900,12 +972,15 @@ impl TradeStore {
 
     /// Spot quantity that can still be sold without overselling the holding.
     pub fn available_spot_quantity(&self, mode: TradingMode, symbol: &str) -> f64 {
-        (self.spot_holding_quantity(mode, symbol)
-            - self.reserved_spot_sell_quantity(mode, symbol))
-        .max(0.0)
+        (self.spot_holding_quantity(mode, symbol) - self.reserved_spot_sell_quantity(mode, symbol))
+            .max(0.0)
     }
 
-    pub fn close_position(&mut self, pos_id: &str, current_price: Option<f64>) -> Result<TradeOrder, String> {
+    pub fn close_position(
+        &mut self,
+        pos_id: &str,
+        current_price: Option<f64>,
+    ) -> Result<TradeOrder, String> {
         let pos_idx = self
             .positions
             .iter()
@@ -1015,7 +1090,11 @@ impl TradeStore {
     }
 
     pub fn deployed_margin(&self, mode: TradingMode) -> f64 {
-        self.positions.iter().filter(|p| p.mode == mode).map(|p| p.margin).sum()
+        self.positions
+            .iter()
+            .filter(|p| p.mode == mode)
+            .map(|p| p.margin)
+            .sum()
     }
 
     pub fn deployed_margin_all(&self) -> f64 {
@@ -1192,7 +1271,10 @@ mod tests {
             )
             .expect("spot buy should succeed");
         assert_eq!(buy.quantity, 0.02);
-        assert_eq!(store.spot_holding_quantity(TradingMode::Paper, "BTC/USDT"), 0.02);
+        assert_eq!(
+            store.spot_holding_quantity(TradingMode::Paper, "BTC/USDT"),
+            0.02
+        );
         assert_eq!(store.paper_balance, 99_000.0);
 
         // Sell half at a profit: 0.01 BTC * $55,000 = $550 proceeds.
@@ -1263,7 +1345,11 @@ mod tests {
             0.03,
         );
         assert!(oversized.is_err());
-        assert!(oversized.unwrap_err().contains("Insufficient spot holdings"));
+        assert!(
+            oversized
+                .unwrap_err()
+                .contains("Insufficient spot holdings")
+        );
     }
 
     #[test]
@@ -1294,9 +1380,18 @@ mod tests {
             )
             .expect("spot limit sell should succeed");
         assert_eq!(sell.status, "OPEN");
-        assert_eq!(store.spot_holding_quantity(TradingMode::Paper, "BTC/USDT"), 0.02);
-        assert_eq!(store.reserved_spot_sell_quantity(TradingMode::Paper, "BTC/USDT"), 0.02);
-        assert_eq!(store.available_spot_quantity(TradingMode::Paper, "BTC/USDT"), 0.0);
+        assert_eq!(
+            store.spot_holding_quantity(TradingMode::Paper, "BTC/USDT"),
+            0.02
+        );
+        assert_eq!(
+            store.reserved_spot_sell_quantity(TradingMode::Paper, "BTC/USDT"),
+            0.02
+        );
+        assert_eq!(
+            store.available_spot_quantity(TradingMode::Paper, "BTC/USDT"),
+            0.0
+        );
 
         // Below the limit the order stays open and the holding is untouched.
         store.set_mark_price("BTC/USDT", 55_000.0);
@@ -1337,12 +1432,18 @@ mod tests {
                 0.01,
             )
             .expect("spot limit sell should succeed");
-        assert_eq!(store.available_spot_quantity(TradingMode::Paper, "BTC/USDT"), 0.01);
+        assert_eq!(
+            store.available_spot_quantity(TradingMode::Paper, "BTC/USDT"),
+            0.01
+        );
 
         store
             .cancel_order(&sell.id)
             .expect("spot sell cancel should succeed");
-        assert_eq!(store.available_spot_quantity(TradingMode::Paper, "BTC/USDT"), 0.02);
+        assert_eq!(
+            store.available_spot_quantity(TradingMode::Paper, "BTC/USDT"),
+            0.02
+        );
         assert_eq!(store.positions.len(), 1);
     }
 
@@ -1451,13 +1552,19 @@ mod tests {
     #[test]
     fn test_market_types_for_catalog_exchanges() {
         // Derived from the product matrix, not a second hand-written table.
-        for exchange in ["binance", "bitget", "bybit", "okx"] {
+        for exchange in ["bitget", "bybit", "okx"] {
             assert_eq!(
                 DeskMarket::desk_markets_for(exchange),
                 vec![DeskMarket::Spot, DeskMarket::Margin, DeskMarket::Futures],
                 "exchange={exchange}"
             );
         }
+        // Binance is spot only: USD-M and COIN-M have their own catalog ids, so
+        // the venue can never offer a `Futures` selection.
+        assert_eq!(
+            DeskMarket::desk_markets_for("binance"),
+            vec![DeskMarket::Spot, DeskMarket::Margin]
+        );
         for exchange in ["binanceusdm", "krakenfutures", "binancecoinm"] {
             assert_eq!(
                 DeskMarket::desk_markets_for(exchange),
@@ -1486,14 +1593,98 @@ mod tests {
         );
     }
 
+    /// No catalog venue may offer a selection whose product it does not
+    /// advertise: `binance` is the reported case, and the rule holds for every
+    /// row so a future matrix edit cannot quietly reintroduce one.
+    #[test]
+    fn every_desk_selection_resolves_to_an_advertised_product() {
+        for entry in products::EXCHANGE_CATALOG {
+            let markets = DeskMarket::desk_markets_for(entry.id);
+            for market in &markets {
+                for symbol in ["BTC/USDT", "BTC/USDT:USDT", "BTC/USD:BTC-261225"] {
+                    let product = market.product(entry.id, symbol);
+                    assert!(
+                        products::advertises(entry.id, product),
+                        "{}/{:?} on {symbol} resolves to unadvertised {}",
+                        entry.id,
+                        market,
+                        product.as_str()
+                    );
+                }
+            }
+            if !entry.products.iter().any(|row| row.product.is_derivative()) {
+                assert!(
+                    !markets.contains(&DeskMarket::Futures),
+                    "{} advertises no derivative, so it cannot offer a futures desk",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    /// The saved-selection migration: `binance` + `futures` is no longer a
+    /// product the venue trades, so it degrades to the first advertised
+    /// selection and says why — without touching the user's layout file.
+    #[test]
+    fn saved_binance_futures_degrades_to_spot_with_a_reason() {
+        let available = DeskMarket::desk_markets_for("binance");
+        let resolved = available[0];
+        assert_eq!(resolved, DeskMarket::Spot);
+        let fallback = MarketFallback::detect(DeskMarket::Futures, resolved, &available)
+            .expect("a saved futures selection is not offered by binance");
+        assert_eq!(fallback.saved, DeskMarket::Futures);
+        assert_eq!(fallback.resolved, DeskMarket::Spot);
+        let note = fallback.note("binance", "BTC/USDT");
+        assert_eq!(
+            note,
+            "Type saved as futures; Binance does not offer it. Showing Spot."
+        );
+        // A selection the venue still serves needs no explanation.
+        assert!(MarketFallback::detect(DeskMarket::Spot, DeskMarket::Spot, &available).is_none());
+        assert!(
+            MarketFallback::detect(DeskMarket::Margin, DeskMarket::Margin, &available).is_none()
+        );
+    }
+
+    /// The fallback names COIN-M by its own catalog words, so the note a
+    /// migrated pane shows can never read as USD-M.
+    #[test]
+    fn fallback_note_uses_the_venue_product_labels() {
+        let available = DeskMarket::desk_markets_for("binancecoinm");
+        let fallback = MarketFallback::detect(DeskMarket::Spot, available[0], &available)
+            .expect("COIN-M has no spot desk");
+        assert_eq!(
+            fallback.note("binancecoinm", "BTC/USD:BTC"),
+            "Type saved as spot; Binance COIN-M Futures does not offer it. Showing COIN-M Perpetual."
+        );
+        // A margin selection is named the way the pane menu names it.
+        let kraken = DeskMarket::desk_markets_for("kraken");
+        let fallback = MarketFallback::detect(DeskMarket::Futures, kraken[1], &kraken)
+            .expect("kraken has no futures desk");
+        assert_eq!(
+            fallback.note("kraken", "BTC/USD"),
+            "Type saved as futures; Kraken does not offer it. Showing Spot (margin)."
+        );
+    }
+
     #[test]
     fn test_catalog_market_types_follow_the_symbol() {
+        // USD-M: a perpetual request unless the symbol is dated.
         assert_eq!(
-            DeskMarket::Futures.catalog_type("binance", "BTC/USDT"),
+            DeskMarket::Futures.catalog_type("binanceusdm", "BTC/USDT"),
             "swap"
         );
         assert_eq!(
-            DeskMarket::Futures.catalog_type("binance", "BTC/USD:BTC"),
+            DeskMarket::Futures.catalog_type("binanceusdm", "BTC/USDT:USDT-261225"),
+            "future"
+        );
+        // COIN-M: perpetuals by default, dated by shape.
+        assert_eq!(
+            DeskMarket::Futures.catalog_type("binancecoinm", "BTC/USD:BTC"),
+            "swap"
+        );
+        assert_eq!(
+            DeskMarket::Futures.catalog_type("binancecoinm", "BTC/USD:BTC-261225"),
             "future"
         );
         assert_eq!(
@@ -1504,15 +1695,16 @@ mod tests {
     }
 
     #[test]
-    fn test_binance_futures_ccxt_type_is_usdm_swap() {
+    fn test_futures_ccxt_type_is_the_unified_swap_account() {
         assert_eq!(DeskMarket::Futures.ccxt_type("binance"), "swap");
         assert_eq!(DeskMarket::Futures.ccxt_type("binanceusdm"), "swap");
         assert_eq!(DeskMarket::Margin.ccxt_type("bybit"), "spot");
     }
 
-    /// A Binance catalog with the three advertised families, typed the way
-    /// `/api/v1/symbols?type=…` types them.
-    fn binance_infos() -> Vec<SymbolInfo> {
+    /// A catalog mixing the families the binance *venue* no longer owns: the
+    /// spot feed can still be handed a derivative row (saved layout, stale
+    /// cache), and it must never trade it.
+    fn mixed_binance_infos() -> Vec<SymbolInfo> {
         let mut spot = SymbolInfo::from_symbol("BTC/USDT");
         spot.quote = "USDT".to_string();
         let mut usdm = SymbolInfo::from_symbol("BTC/USDT:USDT");
@@ -1525,7 +1717,7 @@ mod tests {
     /// The reported bug: a spot-scoped desk resolved `BTC/USDT:USDT`.
     #[test]
     fn spot_desk_never_resolves_a_futures_symbol() {
-        let infos = binance_infos();
+        let infos = mixed_binance_infos();
         let spot: Vec<String> = symbols_for_market("binance", DeskMarket::Spot, &infos);
         assert_eq!(spot, vec!["BTC/USDT".to_string()]);
         // ...including via the "first symbol of the product" fallback.
@@ -1539,24 +1731,38 @@ mod tests {
             symbol_for_market("binance", DeskMarket::Spot, "BTC/USDT", &infos),
             Some("BTC/USDT".to_string())
         );
-        // A futures desk keeps its derivative symbol and never falls to spot.
+        // A futures desk never falls back to a spot symbol.
+        let bybit = vec![
+            SymbolInfo::from_symbol("BTC/USDT"),
+            SymbolInfo::from_symbol("BTC/USDT:USDT"),
+        ];
         assert_eq!(
-            symbol_for_market("binance", DeskMarket::Futures, "BTC/USDT", &infos),
+            symbol_for_market("bybit", DeskMarket::Futures, "BTC/USDT", &bybit),
             Some("BTC/USDT:USDT".to_string())
         );
-        for symbol in symbols_for_market("binance", DeskMarket::Futures, &infos) {
+        for symbol in symbols_for_market("bybit", DeskMarket::Futures, &bybit) {
             assert!(
                 products::is_derivative_symbol(&symbol),
                 "{symbol} is not a derivative"
             );
         }
+        // COIN-M is its own venue: it lists the COIN-M contract, not USD-M.
+        let coinm = vec![
+            SymbolInfo::from_symbol("BTC/USDT:USDT"),
+            SymbolInfo::from_symbol("BTC/USD:BTC"),
+        ];
+        assert_eq!(
+            symbols_for_market("binancecoinm", DeskMarket::Futures, &coinm),
+            vec!["BTC/USDT:USDT".to_string(), "BTC/USD:BTC".to_string()],
+            "a dedicated venue classifies every row as its own product family"
+        );
     }
 
     /// Requirement: `binance` + spot offers only spot-compatible symbols, and
     /// the classification never invents a product the venue lacks.
     #[test]
     fn binance_spot_offers_only_spot_compatible_symbols() {
-        let infos = binance_infos();
+        let infos = mixed_binance_infos();
         for symbol in symbols_for_market("binance", DeskMarket::Spot, &infos) {
             assert_eq!(
                 desk_market_for_symbol("binance", &symbol, "spot"),
@@ -1612,12 +1818,17 @@ mod tests {
     #[test]
     fn displayed_product_labels_come_from_the_contract() {
         assert_eq!(
-            DeskMarket::Futures.product_label("binance", "BTC/USDT:USDT"),
+            DeskMarket::Futures.product_label("binanceusdm", "BTC/USDT:USDT"),
             "USD-M Futures"
         );
+        // COIN-M is its own venue and never reads as USD-M.
         assert_eq!(
-            DeskMarket::Futures.product_label("binance", "BTC/USD:BTC"),
-            "COIN-M Futures"
+            DeskMarket::Futures.product_label("binancecoinm", "BTC/USD:BTC"),
+            "COIN-M Perpetual"
+        );
+        assert_eq!(
+            DeskMarket::Futures.product_label("binancecoinm", "BTC/USD:BTC-261225"),
+            "COIN-M Dated Futures"
         );
         assert_eq!(
             DeskMarket::Futures.product_label("binanceusdm", "BTC/USDT"),
@@ -1676,7 +1887,9 @@ mod tests {
         assert_eq!(store.total_equity(TradingMode::Paper), 100_000.0);
 
         // Cancel order -> refunds margin to paper balance
-        let cancelled = store.cancel_order(&order.id).expect("cancel should succeed");
+        let cancelled = store
+            .cancel_order(&order.id)
+            .expect("cancel should succeed");
         assert_eq!(cancelled.status, "CANCELLED");
         assert_eq!(store.paper_balance, 100_000.0);
         assert_eq!(store.reserved_order_margin(TradingMode::Paper), 0.0);

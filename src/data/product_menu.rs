@@ -247,12 +247,8 @@ mod tests {
     #[test]
     fn collapsed_futures_rows_show_every_label_and_the_selection() {
         assert_eq!(
-            labels("binance", ModuleKind::Chart),
-            vec![
-                "Spot",
-                "Spot (margin)",
-                "USD-M Futures + COIN-M Futures (futures)"
-            ]
+            labels("binancecoinm", ModuleKind::Chart),
+            vec!["COIN-M Perpetual + COIN-M Dated Futures (futures)"]
         );
         assert_eq!(
             labels("okx", ModuleKind::Chart),
@@ -260,24 +256,77 @@ mod tests {
         );
     }
 
+    /// Requirement: `binance` is spot-only now, so its `Type` section offers
+    /// exactly `Spot` and `Spot (margin)` in every product-aware module — and
+    /// never a `futures` row. Positions stays empty because spot has none.
+    #[test]
+    fn binance_offers_spot_and_margin_only() {
+        for module in ModuleKind::ALL
+            .iter()
+            .copied()
+            .filter(|m| m.needs_product_selection())
+        {
+            let offered: Vec<DeskMarket> = product_entries("binance", module)
+                .iter()
+                .map(|entry| entry.market)
+                .collect();
+            assert!(
+                !offered.contains(&DeskMarket::Futures),
+                "binance/{} must not offer a futures selection",
+                module.as_str()
+            );
+            if module == ModuleKind::Positions {
+                assert!(
+                    offered.is_empty(),
+                    "spot has no positions, so binance gets no Type section"
+                );
+                continue;
+            }
+            assert_eq!(
+                labels("binance", module),
+                vec!["Spot", "Spot (margin)"],
+                "binance/{}",
+                module.as_str()
+            );
+        }
+        // The derivative venues keep exactly one selection instead.
+        for exchange in ["binanceusdm", "binancecoinm"] {
+            for module in ModuleKind::ALL
+                .iter()
+                .copied()
+                .filter(|m| m.needs_product_selection())
+            {
+                let entry = product_entries(exchange, module);
+                assert_eq!(
+                    entry.iter().map(|entry| entry.market).collect::<Vec<_>>(),
+                    vec![DeskMarket::Futures],
+                    "{exchange}/{}",
+                    module.as_str()
+                );
+            }
+        }
+    }
+
     #[test]
     fn live_only_rows_are_marked() {
         // Binance COIN-M has no CHD replay venue, so it is live-only there.
         assert_eq!(
+            labels("binancecoinm", ModuleKind::History),
+            vec!["COIN-M Perpetual (live only) + COIN-M Dated Futures (live only) (futures)"]
+        );
+        // `binance` advertises no derivative, so its replay section has nothing
+        // to mark.
+        assert_eq!(
             labels("binance", ModuleKind::History),
-            vec![
-                "Spot",
-                "Spot (margin)",
-                "USD-M Futures + COIN-M Futures (live only) (futures)"
-            ]
+            vec!["Spot", "Spot (margin)"]
         );
     }
 
     #[test]
     fn positions_are_not_offered_for_spot() {
         assert_eq!(
-            labels("binance", ModuleKind::Positions),
-            vec!["USD-M Futures + COIN-M Futures (futures)"]
+            labels("binancecoinm", ModuleKind::Positions),
+            vec!["COIN-M Perpetual + COIN-M Dated Futures (futures)"]
         );
         // A spot-only venue has no positions to show at all.
         assert!(labels("kraken", ModuleKind::Positions).is_empty());
