@@ -4,6 +4,54 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Product family in the pane settings menu
+
+The pane settings menu (the gear in a pane title bar) used to offer only
+`Exchange` and `Symbol`; which product family a pane ran on was inferred and
+never visible or choosable. It now has a `Type` section between them for the
+modules whose data depends on the product family — chart, ticker, order book,
+trade tape, trade desk, positions, watchlist and replay. The menu structure,
+order and styling are unchanged: the section reuses the same separators, labels
+and checked items as every other group.
+
+Entries are generated, not written down: `src/data/product_menu.rs` turns the
+venue's advertised products into desk selections and drops everything the
+module capability matrix reports `Unsupported`, so a spot-only venue shows no
+`positions` type and a venue that advertises one product shows one entry. When
+nothing is usable the section is omitted rather than faked. Selecting an entry
+writes the existing `market_type` config key, so persisted `spot`, `margin` and
+`futures` values keep round-tripping; a value FinTer does not recognise now
+falls back to the pane's market inference instead of silently becoming spot.
+
+Labels are the catalog's own product names. A `market_type` selection can cover
+several advertised products (exchange × product is many-to-one for `futures`),
+so a collapsed entry shows every product plus the selection it persists —
+`USD-M Futures + COIN-M Futures (futures)`, `Spot (margin)`. Products the replay
+path cannot serve stay selectable but are marked `(live only)` in the item text.
+
+Asset class follows the contract's optional `assetClass` field: `products::AssetClass`
+mirrors `ASSET_CLASSES` (`crypto`, `equity`, `commodity`, `fx`, `index`, crypto
+when absent) and a family the catalog marks as TradFi is prefixed in the item
+text — `Equity · Perpetual` — so it is distinguishable from a crypto family.
+The class is never inferred from a ticker: `AAPLB`, `XAAPL`, `RAAPL` and `TSLAX`
+are venue branding that changes. `EXCHANGE_MARKETS` currently marks no family
+(it deliberately withholds the field where a family mixes crypto with tokenized
+equities, since one family-level value cannot describe it), so today every entry
+still reads as crypto; `MarketInfo` carries the wire field for when one does.
+`product_menu::entry_label` is the single place the prefix is applied.
+
+The module list itself is now one list,
+`products::PANE_MODULES`: every `ModuleKind` (chart, ticker, order book, trades,
+watchlist, positions, trade desk, market cap, alerts, history) plus the three
+product-agnostic modules (newsfeed, fear and greed, time). The agent-facing
+`module_types` inventory derives from it too, so adding a module is one entry
+rather than two arrays. The chart's candle rendering group is now labelled
+`Chart Type` so it is not confused with the new product `Type`.
+
+Chart, ticker, order book, trade tape and trade-desk panes also rebuild their
+feed when the selection changes; before, only exchange, symbol, timeframe or
+size did, so a `market_type` change waited for an unrelated edit.
+
 ## One product taxonomy for exchanges
 
 FinTer answered "which exchange provides which product" in three disagreeing

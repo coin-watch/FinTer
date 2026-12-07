@@ -70,6 +70,17 @@ also answers which pane modules can serve a product, so a venue that publishes n
 COIN-M replay history reports its COIN-M markets as live-only instead of
 replaying them as USD-M.
 
+Each pane's settings menu shows that classification as a `Type` group next to
+`Exchange` and `Symbol`, for the modules whose data depends on the product
+family (chart, ticker, order book, trade tape, trade desk, positions, watchlist
+and replay). The entries are generated from the same matrix and filtered by the
+module capability matrix, so a product a pane cannot serve is never listed, and
+the item text uses the venue's own product labels (`Spot`, `USD-M Futures`,
+`COIN-M Futures`, `Perpetual`) with `(live only)` where replay is unavailable
+and the asset class prefixed when the catalog marks a family as non-crypto. The
+class always comes from the catalog's optional `assetClass`, never from a
+symbol convention.
+
 ## Quick start
 
 **Requirements:** a stable Rust toolchain with Cargo, plus the platform libraries GPUI needs.

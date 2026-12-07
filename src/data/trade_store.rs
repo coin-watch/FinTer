@@ -82,8 +82,26 @@ impl DeskMarket {
     }
 
     /// Parse a persisted desk selection (a layout's `market_type`).
+    ///
+    /// Lossy on purpose: an unknown value falls back to `Spot`, the gateway's
+    /// own default product. Use [`DeskMarket::try_from_str`] where an unknown
+    /// value must degrade to the pane's inference instead.
     pub fn from_str(value: &str) -> Self {
-        DeskMarket::from_symbol_type(value)
+        DeskMarket::try_from_str(value).unwrap_or(DeskMarket::Spot)
+    }
+
+    /// Parse a persisted desk selection strictly, accepting the same vocabulary
+    /// [`DeskMarket::from_str`] does (`spot`/`cash`, `margin`, `swap`/
+    /// `perpetual`/`perp`, `future`/`futures`).
+    ///
+    /// Returns `None` for anything else so a layout written by a future version
+    /// degrades to the pane's market inference rather than to a wrong product.
+    pub fn try_from_str(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("margin") {
+            return Some(DeskMarket::Margin);
+        }
+        products::MarketType::parse_gateway(value).map(DeskMarket::from_product)
     }
 
     /// Map a gateway `SymbolInfo.symbol_type` value onto a desk selection.

@@ -10,20 +10,17 @@ use serde_json::{Map, Value, json};
 use crate::data::pane_tree::{Axis, ModuleData, PaneNode};
 
 /// Supported module types, in the order the selector shows them.
-pub const MODULE_TYPES: &[&str] = &[
-    "chart",
-    "ticker",
-    "orderbook",
-    "trades",
-    "watchlist",
-    "positions",
-    "execution",
-    "marketcap",
-    "newsfeed",
-    "time",
-    "feargreed",
-    "empty",
-];
+///
+/// Derived from [`crate::data::products::PANE_MODULES`] so the popup and this
+/// inventory cannot disagree; `empty` is the placeholder a pane starts with, not
+/// a module.
+pub fn module_types() -> Vec<&'static str> {
+    crate::data::products::PANE_MODULES
+        .iter()
+        .map(|module| module.id())
+        .chain(["empty"])
+        .collect()
+}
 
 /// Presets that are safe to hand to a user without further editing.
 pub const PRESETS: &[&str] = &["trading", "analysis", "monitoring", "execution", "minimal"];

@@ -3,7 +3,7 @@ use gpui::InteractiveElement;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::menu::{DropdownMenu, GroupListPopup};
+use gpui_component::menu::{DropdownMenu, GroupListPopup, PopupMenu};
 use gpui_component::popover::Popover;
 use gpui_component::theme::ActiveTheme;
 use gpui_component::{Selectable, Sizable};
@@ -19,6 +19,8 @@ pub struct ChartViewState {
     pub symbol: String,
     pub timeframe: String,
     pub chart_type: String,
+    /// Resolved product selection; a change rebuilds the bridge.
+    pub market_type: crate::data::trade_store::DeskMarket,
     pub entity: Entity<crate::components::ui::chart_panel::ChartPanel>,
     pub _bridge: std::sync::Arc<crate::data::bridge::Bridge>,
 }
@@ -67,12 +69,14 @@ fn chart_precision_from_infos(infos: &[SymbolInfo], symbol: &str) -> Option<Prec
 pub struct TickerViewState {
     pub exchange: String,
     pub symbol: String,
+    pub market_type: crate::data::trade_store::DeskMarket,
     pub entity: Entity<crate::components::ui::ticker_panel::TickerPanel>,
 }
 
 pub struct OrderBookViewState {
     pub exchange: String,
     pub symbol: String,
+    pub market_type: crate::data::trade_store::DeskMarket,
     pub limit: usize,
     pub entity: Entity<crate::components::ui::orderbook_panel::OrderBookPanel>,
     pub _bridge: std::sync::Arc<crate::data::bridge::Bridge>,
@@ -81,6 +85,7 @@ pub struct OrderBookViewState {
 pub struct TapeViewState {
     pub exchange: String,
     pub symbol: String,
+    pub market_type: crate::data::trade_store::DeskMarket,
     pub entity: Entity<crate::components::ui::tape_panel::TapePanel>,
     pub _bridge: std::sync::Arc<crate::data::bridge::Bridge>,
 }
@@ -88,6 +93,7 @@ pub struct TapeViewState {
 pub struct ExecutionViewState {
     pub exchange: String,
     pub symbol: String,
+    pub market_type: crate::data::trade_store::DeskMarket,
     pub entity: Entity<crate::components::ui::execution_panel::ExecutionPanel>,
     pub _bridge: std::sync::Arc<crate::data::bridge::Bridge>,
 }
@@ -215,7 +221,9 @@ fn config_bool(
 /// otherwise the first selection the pane's module can serve.
 ///
 /// Both the product matrix and the module capability matrix come from
-/// [`crate::data::products`]; no panel keeps its own per-venue list.
+/// [`crate::data::products`]; no panel keeps its own per-venue list. A missing
+/// `market_type` (old layouts, new panes) is inferred from the symbol, and an
+/// unrecognised one degrades to the same inference instead of erroring.
 fn resolve_market_type(
     config: Option<&serde_json::Map<String, serde_json::Value>>,
     exchange: &str,
@@ -224,11 +232,8 @@ fn resolve_market_type(
 ) -> crate::data::trade_store::DeskMarket {
     use crate::data::trade_store::DeskMarket;
     let saved = config_str(config, "market_type", "");
-    let requested = if saved.is_empty() {
-        infer_market_type(exchange, symbol)
-    } else {
-        DeskMarket::from_str(&saved)
-    };
+    let requested =
+        DeskMarket::try_from_str(&saved).unwrap_or_else(|| infer_market_type(exchange, symbol));
     let available = DeskMarket::desk_markets_for(exchange);
     if available.contains(&requested) {
         return requested;
@@ -395,6 +400,195 @@ fn timezone_choices() -> &'static [(&'static str, &'static str)] {
         ("Africa/Tunis", "Tunis, Tunisia"),
         ("Africa/Algiers", "Algiers, Algeria"),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// Pane settings popup sections
+//
+// One builder per section keeps the popup's order and visual language in one
+// place: `Module Type`, then per module `Exchange`, `Type` (product family),
+// `Symbol`, `Chart Type`, `Timezone`. Every list a section renders comes from
+// the shared taxonomy ([`crate::data::products`],
+// [`crate::data::product_menu`]) — never from a local array.
+// ---------------------------------------------------------------------------
+
+/// `Module Type`: the pane's module, from the single module list.
+fn menu_module_type_section(mut menu: PopupMenu, pane_id: &str, current_type: &str) -> PopupMenu {
+    use crate::data::products::PANE_MODULES;
+    menu = menu.label("Module Type");
+    for module in PANE_MODULES {
+        let pane_id = pane_id.to_string();
+        let module_type = module.id().to_string();
+        let selected = module.matches(current_type);
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(module.label())
+                .checked(selected)
+                .on_click(move |_event, window, cx| {
+                    let pane_id = pane_id.clone();
+                    let module_type = module_type.clone();
+                    window.defer(cx, move |_window, cx| {
+                        cx.update_global::<crate::components::pages::home::GlobalHomeView, _>(
+                            |global, cx| {
+                                let _ = global.view.update(cx, |view, cx| {
+                                    view.handle_pane_event(
+                                        &PaneGridEvent::SetModuleType {
+                                            pane_id,
+                                            module_type,
+                                        },
+                                        cx,
+                                    )
+                                });
+                            },
+                        );
+                    });
+                }),
+        );
+    }
+    menu
+}
+
+/// `Exchange`: the venue the pane feeds from.
+fn menu_exchange_section(mut menu: PopupMenu, pane_id: &str, current_exchange: &str) -> PopupMenu {
+    menu = menu.separator().label("Exchange");
+    for exchange in exchange_choices() {
+        let pane_id = pane_id.to_string();
+        let selected = current_exchange == exchange;
+        let exchange_id = exchange.clone();
+        let label = exchange.to_uppercase();
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(label)
+                .checked(selected)
+                .on_click(move |_event, window, cx| {
+                    update_exchange_config(pane_id.clone(), exchange_id.clone(), window, cx);
+                }),
+        );
+    }
+    menu
+}
+
+/// `Type`: the product family the pane is classified on.
+///
+/// Entries come from [`crate::data::product_menu`], which filters the venue's
+/// advertised products through the module capability matrix: a `Type` the module
+/// cannot serve is never listed, and a module with nothing to serve gets no
+/// section. Selecting one writes the persisted `market_type` key.
+fn menu_product_type_section(
+    mut menu: PopupMenu,
+    pane_id: &str,
+    exchange: &str,
+    module: crate::data::products::ModuleKind,
+    current_market: crate::data::trade_store::DeskMarket,
+) -> PopupMenu {
+    let entries = crate::data::product_menu::product_entries(exchange, module);
+    if entries.is_empty() {
+        return menu;
+    }
+    menu = menu.separator().label("Type");
+    for entry in entries {
+        let pane_id = pane_id.to_string();
+        let selected = entry.market == current_market;
+        let value = entry.market.as_str().to_string();
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(entry.label)
+                .checked(selected)
+                .on_click(move |_event, window, cx| {
+                    update_pane_config(
+                        pane_id.clone(),
+                        "market_type",
+                        serde_json::Value::String(value.clone()),
+                        window,
+                        cx,
+                    );
+                }),
+        );
+    }
+    menu
+}
+
+/// `Symbol`: the instrument, already filtered by the caller's market selection.
+fn menu_symbol_section(
+    mut menu: PopupMenu,
+    pane_id: &str,
+    current_symbol: &str,
+    symbols: Vec<String>,
+) -> PopupMenu {
+    menu = menu.label("Symbol");
+    for symbol in symbols {
+        let pane_id = pane_id.to_string();
+        let selected = current_symbol == symbol;
+        let value = symbol.clone();
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(symbol.clone())
+                .checked(selected)
+                .on_click(move |_event, window, cx| {
+                    update_pane_config(
+                        pane_id.clone(),
+                        "symbol",
+                        serde_json::Value::String(value.clone()),
+                        window,
+                        cx,
+                    );
+                }),
+        );
+    }
+    menu
+}
+
+/// `Chart Type`: the candle rendering, for chart panes only.
+fn menu_candle_type_section(
+    mut menu: PopupMenu,
+    pane_id: &str,
+    current_chart_type: &str,
+) -> PopupMenu {
+    menu = menu.label("Chart Type");
+    for (value, label) in CANDLE_TYPES {
+        let pane_id = pane_id.to_string();
+        let selected = current_chart_type == value;
+        let value = value.to_string();
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(label)
+                .checked(selected)
+                .on_click(move |_event, window, cx| {
+                    update_pane_config(
+                        pane_id.clone(),
+                        "type",
+                        serde_json::Value::String(value.clone()),
+                        window,
+                        cx,
+                    );
+                }),
+        );
+    }
+    menu
+}
+
+/// `Timezone`: the clock pane's zone.
+fn menu_timezone_section(mut menu: PopupMenu, pane_id: &str, current_timezone: &str) -> PopupMenu {
+    menu = menu.separator().label("Timezone");
+    for (tz_val, tz_lbl) in timezone_choices() {
+        let pane_id = pane_id.to_string();
+        let selected = current_timezone == *tz_val;
+        let value = tz_val.to_string();
+        let item_label = if *tz_val == *tz_lbl {
+            tz_val.to_string()
+        } else {
+            format!("{tz_val} ({tz_lbl})")
+        };
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new(item_label)
+                .checked(selected)
+                .on_click(move |_event, window, cx| {
+                    update_pane_config(
+                        pane_id.clone(),
+                        "timezone",
+                        serde_json::Value::String(value.clone()),
+                        window,
+                        cx,
+                    );
+                }),
+        );
+    }
+    menu
 }
 
 /// Normalize an exchange id to the spelling the `api-service` / CCXT
@@ -1746,128 +1940,35 @@ impl PaneGridRenderer {
                                                 let current_symbol = current_symbol.clone();
                                                 let current_timezone = current_timezone.clone();
                                                 move |mut menu, _window, _cx| {
-                                                    let module_types = [
-                                                        ("chart", "Chart"),
-                                                        ("ticker", "Ticker"),
-                                                        ("orderbook", "Order Book"),
-                                                        ("trades", "Trades / Tape"),
-                                                        ("positions", "Positions"),
-                                                        ("execution", "Trade Desk"),
-                                                        ("watchlist", "Watchlist"),
-                                                        ("marketcap", "Market Cap"),
-                                                        ("newsfeed", "Newsfeed"),
-                                                        ("feargreed", "Fear and Greed Index"),
-                                                        ("time", "Time"),
-                                                    ];
-
-                                                    menu = menu.label("Module Type");
-                                                    for (value, label) in module_types {
-                                                        let pane_id = pane_id_cfg.clone();
-                                                        let value = value.to_string();
-                                                        menu = menu.item(gpui_component::menu::PopupMenuItem::new(label).checked(current_type == value).on_click(move |_event, window, cx| {
-                                                            let pane_id = pane_id.clone();
-                                                            let value = value.clone();
-                                                            window.defer(cx, move |_window, cx| {
-                                                                cx.update_global::<crate::components::pages::home::GlobalHomeView, _>(|global, cx| {
-                                                                    let _ = global.view.update(cx, |view, cx| view.handle_pane_event(&PaneGridEvent::SetModuleType { pane_id, module_type: value }, cx));
-                                                                });
-                                                            });
-                                                        }));
-                                                    }
-
+                                                    menu = menu_module_type_section(menu, &pane_id_cfg, &current_type);
+                                                    let module = crate::data::products::ModuleKind::from_pane_type(&current_type)
+                                                        .filter(|module| module.needs_product_selection());
                                                     match current_type.as_str() {
                                                         "time" => {
-                                                            menu = menu.separator().label("Timezone");
-                                                            for (tz_val, tz_lbl) in timezone_choices() {
-                                                                let pane_id = pane_id_cfg.clone();
-                                                                let selected = current_timezone == *tz_val;
-                                                                let value = tz_val.to_string();
-                                                                let item_label = if *tz_val == *tz_lbl {
-                                                                    tz_val.to_string()
-                                                                } else {
-                                                                    format!("{tz_val} ({tz_lbl})")
-                                                                };
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new(item_label)
-                                                                        .checked(selected)
-                                                                        .on_click(move |_event, window, cx| {
-                                                                            update_pane_config(pane_id.clone(), "timezone", serde_json::Value::String(value.clone()), window, cx);
-                                                                        }),
-                                                                );
-                                                            }
+                                                            menu = menu_timezone_section(menu, &pane_id_cfg, &current_timezone);
                                                         }
                                                         "ticker" | "orderbook" | "trades" | "tape" | "execution" | "tradedesk" => {
-                                                            menu = menu.separator().label("Exchange");
-                                                            for exchange in exchange_choices() {
-                                                                let pane_id = pane_id_cfg.clone();
-                                                                let selected = current_exchange == exchange;
-                                                                let exchange_id = exchange.clone();
-                                                                let label = exchange.to_uppercase();
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new(label)
-                                                                        .checked(selected)
-                                                                        .on_click(move |_event, window, cx| {
-                                                                            update_exchange_config(pane_id.clone(), exchange_id.clone(), window, cx);
-                                                                        }),
-                                                                );
+                                                            menu = menu_exchange_section(menu, &pane_id_cfg, &current_exchange);
+                                                            if let Some(module) = module {
+                                                                menu = menu_product_type_section(menu, &pane_id_cfg, &current_exchange, module, current_market_type);
                                                             }
-
-                                                            menu = menu.label("Symbol");
-                                                            for symbol in symbol_choices_for_market(&current_exchange, current_market_type) {
-                                                                let pane_id = pane_id_cfg.clone();
-                                                                let selected = current_symbol == symbol;
-                                                                let value = symbol.clone();
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new(symbol)
-                                                                        .checked(selected)
-                                                                        .on_click(move |_event, window, cx| {
-                                                                            update_pane_config(pane_id.clone(), "symbol", serde_json::Value::String(value.clone()), window, cx);
-                                                                        }),
-                                                                );
-                                                            }
+                                                            let symbols = symbol_choices_for_market(&current_exchange, current_market_type);
+                                                            menu = menu_symbol_section(menu, &pane_id_cfg, &current_symbol, symbols);
                                                         }
                                                         "chart" => {
-                                                            menu = menu.separator().label("Exchange");
-                                                            for exchange in exchange_choices() {
-                                                                let pane_id = pane_id_cfg.clone();
-                                                                let selected = current_exchange == exchange;
-                                                                let exchange_id = exchange.clone();
-                                                                let label = exchange.to_uppercase();
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new(label)
-                                                                        .checked(selected)
-                                                                        .on_click(move |_event, window, cx| {
-                                                                            update_exchange_config(pane_id.clone(), exchange_id.clone(), window, cx);
-                                                                        }),
-                                                                );
+                                                            menu = menu_exchange_section(menu, &pane_id_cfg, &current_exchange);
+                                                            if let Some(module) = module {
+                                                                menu = menu_product_type_section(menu, &pane_id_cfg, &current_exchange, module, current_market_type);
                                                             }
-
-                                                            menu = menu.label("Symbol");
-                                                            for symbol in symbol_choices_for_menu(&current_exchange, &current_symbol) {
-                                                                let pane_id = pane_id_cfg.clone();
-                                                                let selected = current_symbol == symbol;
-                                                                let value = symbol.clone();
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new(symbol)
-                                                                        .checked(selected)
-                                                                        .on_click(move |_event, window, cx| {
-                                                                            update_pane_config(pane_id.clone(), "symbol", serde_json::Value::String(value.clone()), window, cx);
-                                                                        }),
-                                                                );
-                                                            }
-
-                                                            menu = menu.label("Type");
-                                                            for (value, label) in CANDLE_TYPES {
-                                                                let pane_id = pane_id_cfg.clone();
-                                                                let selected = current_chart_type == value;
-                                                                let value = value.to_string();
-                                                                menu = menu.item(
-                                                                    gpui_component::menu::PopupMenuItem::new(label)
-                                                                        .checked(selected)
-                                                                        .on_click(move |_event, window, cx| {
-                                                                            update_pane_config(pane_id.clone(), "type", serde_json::Value::String(value.clone()), window, cx);
-                                                                        }),
-                                                                );
+                                                            let symbols = symbol_choices_for_menu(&current_exchange, &current_symbol);
+                                                            menu = menu_symbol_section(menu, &pane_id_cfg, &current_symbol, symbols);
+                                                            menu = menu_candle_type_section(menu, &pane_id_cfg, &current_chart_type);
+                                                        }
+                                                        // These modules have no exchange/symbol picker yet,
+                                                        // but the product family still classifies the pane.
+                                                        "positions" | "watchlist" => {
+                                                            if let Some(module) = module {
+                                                                menu = menu_product_type_section(menu, &pane_id_cfg, &current_exchange, module, current_market_type);
                                                             }
                                                         }
                                                         _ => {}
@@ -1949,7 +2050,7 @@ impl PaneGridRenderer {
 
                                     // 1. If only the chart_type changed, don't recreate the data bridge, just update the property.
                                     if let Some(existing) = chart_map.get_mut(&pane_id) {
-                                        if existing.exchange == exchange && existing.symbol == symbol && existing.timeframe == timeframe && existing.chart_type != chart_type {
+                                        if existing.exchange == exchange && existing.symbol == symbol && existing.timeframe == timeframe && existing.market_type == market_type && existing.chart_type != chart_type {
                                             existing.chart_type = chart_type.clone();
                                             let candle_type = candle_type_from_config(&chart_type);
                                             existing.entity.update(cx, |chart, _| {
@@ -1959,7 +2060,7 @@ impl PaneGridRenderer {
                                     }
 
                                     let needs_recreate = match chart_map.get(&pane_id) {
-                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.timeframe != timeframe,
+                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.timeframe != timeframe || existing.market_type != market_type,
                                         None => true,
                                     };
 
@@ -2072,6 +2173,7 @@ impl PaneGridRenderer {
                                                     symbol: symbol.clone(),
                                                     timeframe: timeframe.clone(),
                                                     chart_type: chart_type.clone(),
+                                                    market_type,
                                                     entity: chart_panel.clone(),
                                                     _bridge: std::sync::Arc::new(bridge),
                                                 };
@@ -2107,7 +2209,7 @@ impl PaneGridRenderer {
 
                                     let mut ticker_map = self.ticker_views.borrow_mut();
                                     let needs_recreate = match ticker_map.get(&pane_id) {
-                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol,
+                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.market_type != market_type,
                                         None => true,
                                     };
 
@@ -2120,6 +2222,7 @@ impl PaneGridRenderer {
                                         let state = TickerViewState {
                                             exchange: exchange.clone(),
                                             symbol: symbol.clone(),
+                                            market_type,
                                             entity: panel.clone(),
                                         };
                                         ticker_map.insert(pane_id.clone(), state);
@@ -2144,7 +2247,7 @@ impl PaneGridRenderer {
 
                                     let mut orderbook_map = self.orderbook_views.borrow_mut();
                                     let needs_recreate = match orderbook_map.get(&pane_id) {
-                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.limit != limit,
+                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.market_type != market_type || existing.limit != limit,
                                         None => true,
                                     };
 
@@ -2170,6 +2273,7 @@ impl PaneGridRenderer {
                                                 let state = OrderBookViewState {
                                                     exchange: exchange.clone(),
                                                     symbol: symbol.clone(),
+                                                    market_type,
                                                     limit,
                                                     entity: panel.clone(),
                                                     _bridge: std::sync::Arc::new(bridge),
@@ -2196,7 +2300,7 @@ impl PaneGridRenderer {
                                         resolve_market_type(config, &exchange, &symbol, module_type);
                                     let mut tape_map = self.tape_views.borrow_mut();
                                     let needs_recreate = match tape_map.get(&pane_id) {
-                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol,
+                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.market_type != market_type,
                                         None => true,
                                     };
 
@@ -2224,6 +2328,7 @@ impl PaneGridRenderer {
                                                 tape_map.insert(pane_id.clone(), TapeViewState {
                                                     exchange: exchange.clone(),
                                                     symbol: symbol.clone(),
+                                                    market_type,
                                                     entity: panel.clone(),
                                                     _bridge: std::sync::Arc::new(bridge),
                                                 });
@@ -2269,7 +2374,7 @@ impl PaneGridRenderer {
                                         resolve_market_type(config, &exchange, &symbol, module_type);
                                     let mut execution_map = self.execution_views.borrow_mut();
                                     let needs_recreate = match execution_map.get(&pane_id) {
-                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol,
+                                        Some(existing) => existing.exchange != exchange || existing.symbol != symbol || existing.market_type != market_type,
                                         None => true,
                                     };
                                     if needs_recreate {
@@ -2296,7 +2401,7 @@ impl PaneGridRenderer {
                                                     p
                                                 });
                                                 execution_map.insert(pane_id.clone(), ExecutionViewState {
-                                                    exchange, symbol, entity: panel.clone(), _bridge: std::sync::Arc::new(bridge),
+                                                    exchange, symbol, market_type, entity: panel.clone(), _bridge: std::sync::Arc::new(bridge),
                                                 });
                                                 cached_panel(panel)
                                             }

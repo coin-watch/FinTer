@@ -221,6 +221,80 @@ pub fn account_modes_for(exchange: &str) -> &'static [AccountMode] {
 }
 
 // ---------------------------------------------------------------------------
+// Axis 3 — asset class
+// ---------------------------------------------------------------------------
+
+/// What an instrument tracks, orthogonal to [`MarketType`] and to the venue.
+///
+/// Mirrors `ASSET_CLASSES` in the contract. Stock and commodity products are
+/// listed inside the ordinary spot/swap/future catalogs, so `product` alone
+/// cannot tell a tokenized equity from a crypto pair; the asset class carries
+/// that distinction. `crypto` is the default: the contract omits
+/// `assetClass` for any family that is crypto-only *or* that mixes classes,
+/// because one family-level value cannot describe a mixed family and a wrong
+/// label is worse than the default.
+///
+/// This is **not** inferred from symbols. `AAPLB`, `XAAPL`, `RAAPL` and `TSLAX`
+/// are venue branding conventions that change; the catalog is the only source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum AssetClass {
+    /// Crypto pair, tokenized or native. The default when the catalog is silent.
+    #[default]
+    Crypto,
+    /// Tokenized equity.
+    Equity,
+    /// Commodity (`XAAPL`-style token or a commodity derivative).
+    Commodity,
+    /// Foreign-exchange pair.
+    Fx,
+    /// Equity/volatility index.
+    Index,
+}
+
+impl AssetClass {
+    /// Every asset class the contract defines, in contract order.
+    pub const ALL: [AssetClass; 5] = [
+        AssetClass::Crypto,
+        AssetClass::Equity,
+        AssetClass::Commodity,
+        AssetClass::Fx,
+        AssetClass::Index,
+    ];
+
+    /// Serde name used by the contract and by `/api/v1/exchanges`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AssetClass::Crypto => "crypto",
+            AssetClass::Equity => "equity",
+            AssetClass::Commodity => "commodity",
+            AssetClass::Fx => "fx",
+            AssetClass::Index => "index",
+        }
+    }
+
+    /// Parse a contract serde name; `None` for anything the contract does not
+    /// define, so callers default to [`AssetClass::Crypto`] instead of guessing.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        let value = value.trim();
+        AssetClass::ALL
+            .into_iter()
+            .find(|class| class.as_str().eq_ignore_ascii_case(value))
+    }
+
+    /// Whether this is the default class (the catalog said nothing).
+    pub const fn is_crypto(self) -> bool {
+        matches!(self, AssetClass::Crypto)
+    }
+}
+
+impl fmt::Display for AssetClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Axis 4 — venue adapter resolution
 // ---------------------------------------------------------------------------
 
@@ -287,7 +361,7 @@ pub fn resolve_product(id: &str, requested: MarketType) -> MarketType {
 /// One tradable product family a catalog id exposes.
 ///
 /// Mirrors `ExchangeMarket` in the contract: `type` → [`ExchangeProduct::product`],
-/// `label`, `history`.
+/// `label`, `history`, and the optional `assetClass` → [`ExchangeProduct::asset_class`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExchangeProduct {
     pub product: MarketType,
@@ -296,14 +370,28 @@ pub struct ExchangeProduct {
     pub label: &'static str,
     /// Whether the CHD replay/backfill path covers this product family.
     pub history: bool,
+    /// Asset class of the whole family; [`AssetClass::Crypto`] when the contract
+    /// omits `assetClass`.
+    pub asset_class: AssetClass,
 }
 
 impl ExchangeProduct {
+    /// A crypto product family, i.e. one the contract leaves `assetClass` unset.
     pub const fn new(product: MarketType, label: &'static str, history: bool) -> Self {
         Self {
             product,
             label,
             history,
+            asset_class: AssetClass::Crypto,
+        }
+    }
+
+    /// A family the contract marks as one non-crypto class
+    /// (`ExchangeMarket.assetClass`).
+    pub const fn with_asset_class(self, asset_class: AssetClass) -> Self {
+        Self {
+            asset_class,
+            ..self
         }
     }
 
@@ -663,7 +751,116 @@ impl ModuleKind {
             ModuleKind::History => "History",
         }
     }
+
+    /// Whether `module`'s data depends on the product family, so the pane
+    /// settings popup offers a `Type` section for it.
+    ///
+    /// Market cap is coin-level and alerts are keyed by exchange + symbol, so
+    /// neither gets the section. History/replay does: which products the replay
+    /// path can serve is per-product, and that is what
+    /// [`ModuleSupport::LiveOnly`] reports.
+    pub const fn needs_product_selection(self) -> bool {
+        matches!(
+            self,
+            ModuleKind::Chart
+                | ModuleKind::OrderBook
+                | ModuleKind::TradeTape
+                | ModuleKind::Ticker
+                | ModuleKind::Watchlist
+                | ModuleKind::Execution
+                | ModuleKind::Positions
+                | ModuleKind::History
+        )
+    }
 }
+
+/// One entry in the pane settings popup's module list.
+///
+/// The list is the single source for both the popup and the agent-facing
+/// `module_types` inventory ([`crate::data::pane_layout::module_types`]), so
+/// adding a module means adding one variant and one entry — never two arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneModule {
+    /// A real module: its `module_type` and menu label come from [`ModuleKind`],
+    /// so the two cannot drift apart.
+    Kind(ModuleKind),
+    /// A module that is deliberately outside [`ModuleKind`] because it has no
+    /// product dependency at all (news feed, sentiment index, clock).
+    Agnostic {
+        /// Value persisted in the pane's `module_type`.
+        id: &'static str,
+        /// Menu text.
+        label: &'static str,
+    },
+}
+
+impl PaneModule {
+    /// Value persisted in the pane's `module_type`.
+    pub const fn id(self) -> &'static str {
+        match self {
+            PaneModule::Kind(kind) => kind.as_str(),
+            PaneModule::Agnostic { id, .. } => id,
+        }
+    }
+
+    /// Menu text.
+    pub const fn label(self) -> &'static str {
+        match self {
+            PaneModule::Kind(kind) => kind.label(),
+            PaneModule::Agnostic { label, .. } => label,
+        }
+    }
+
+    /// The module kind, when the module is one FinTer can classify by product.
+    pub const fn kind(self) -> Option<ModuleKind> {
+        match self {
+            PaneModule::Kind(kind) => Some(kind),
+            PaneModule::Agnostic { .. } => None,
+        }
+    }
+
+    /// Whether a pane's `module_type` names this module.
+    ///
+    /// Saved layouts spell some modules several ways (`tape`, `tradedesk`,
+    /// `market_cap`); the product modules accept every alias
+    /// [`ModuleKind::from_pane_type`] knows, the agnostic ones their own id.
+    pub fn matches(self, module_type: &str) -> bool {
+        match self.kind() {
+            Some(kind) => ModuleKind::from_pane_type(module_type) == Some(kind),
+            None => self.id().eq_ignore_ascii_case(module_type.trim()),
+        }
+    }
+}
+
+/// Every module the pane settings popup offers, in menu order.
+///
+/// `marketcap`, `alerts` and `history` are [`ModuleKind`]s without a product
+/// dependency; `newsfeed`, `feargreed` and `time` are product-agnostic modules
+/// that deliberately have no `ModuleKind` at all.
+pub const PANE_MODULES: &[PaneModule] = &[
+    PaneModule::Kind(ModuleKind::Chart),
+    PaneModule::Kind(ModuleKind::Ticker),
+    PaneModule::Kind(ModuleKind::OrderBook),
+    PaneModule::Kind(ModuleKind::TradeTape),
+    PaneModule::Kind(ModuleKind::Positions),
+    PaneModule::Kind(ModuleKind::Execution),
+    PaneModule::Kind(ModuleKind::Watchlist),
+    PaneModule::Kind(ModuleKind::MarketCap),
+    PaneModule::Kind(ModuleKind::Alerts),
+    PaneModule::Kind(ModuleKind::History),
+    PaneModule::Agnostic {
+        id: "newsfeed",
+        label: "Newsfeed",
+    },
+    PaneModule::Agnostic {
+        id: "feargreed",
+        label: "Fear and Greed Index",
+    },
+    PaneModule::Agnostic {
+        id: "time",
+        label: "Time",
+    },
+];
 
 /// Whether a module can serve a product family on a venue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -840,6 +1037,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Snapshot of `ASSET_CLASSES` from the contract. The product matrix above
+    /// marks no family yet, so the enum is the only thing to pin — but it must
+    /// use the contract's vocabulary.
+    #[test]
+    fn asset_classes_match_the_contract() {
+        let contract = ["crypto", "equity", "commodity", "fx", "index"];
+        let ours: Vec<&str> = AssetClass::ALL.iter().map(|class| class.as_str()).collect();
+        assert_eq!(ours, contract);
+        for name in contract {
+            assert_eq!(
+                AssetClass::from_str(name).map(AssetClass::as_str),
+                Some(name),
+                "{name} must round-trip"
+            );
+        }
+        assert_eq!(AssetClass::from_str("stocks"), None);
+        assert_eq!(AssetClass::from_str(""), None);
+        assert_eq!(AssetClass::default(), AssetClass::Crypto);
+        assert!(AssetClass::Crypto.is_crypto());
+        assert!(!AssetClass::Equity.is_crypto());
     }
 
     #[test]
@@ -1086,6 +1305,92 @@ mod tests {
         for module in ModuleKind::ALL {
             assert_eq!(ModuleKind::from_pane_type(module.as_str()), Some(module));
         }
+    }
+
+    /// The settings popup's module list must stay the single list: every
+    /// [`ModuleKind`] plus the product-agnostic modules, each exactly once.
+    #[test]
+    fn pane_module_list_covers_every_module() {
+        for kind in ModuleKind::ALL {
+            let entry = PANE_MODULES
+                .iter()
+                .find(|entry| entry.kind() == Some(kind))
+                .unwrap_or_else(|| panic!("{} is missing from the module list", kind.as_str()));
+            assert_eq!(entry.id(), kind.as_str());
+            assert_eq!(entry.label(), kind.label());
+            assert!(entry.matches(kind.as_str()));
+        }
+        for (id, label) in [
+            ("newsfeed", "Newsfeed"),
+            ("feargreed", "Fear and Greed Index"),
+            ("time", "Time"),
+        ] {
+            let entry = PANE_MODULES
+                .iter()
+                .find(|entry| entry.id() == id)
+                .unwrap_or_else(|| panic!("{id} is missing from the module list"));
+            assert_eq!(entry.label(), label);
+            assert!(entry.kind().is_none(), "{id} must stay product-agnostic");
+        }
+        assert_eq!(
+            PANE_MODULES.len(),
+            ModuleKind::ALL.len() + 3,
+            "one entry per module kind plus the three product-agnostic modules"
+        );
+        for (index, entry) in PANE_MODULES.iter().enumerate() {
+            assert!(
+                !PANE_MODULES[..index]
+                    .iter()
+                    .any(|seen| seen.id() == entry.id()),
+                "{} is listed twice",
+                entry.id()
+            );
+        }
+    }
+
+    /// Only the modules whose data depends on the product family get a `Type`
+    /// section, and every one of them is a [`ModuleKind`].
+    #[test]
+    fn product_selection_covers_the_market_modules() {
+        let selected: Vec<&str> = ModuleKind::ALL
+            .iter()
+            .filter(|kind| kind.needs_product_selection())
+            .map(|kind| kind.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                "chart",
+                "orderbook",
+                "trades",
+                "ticker",
+                "watchlist",
+                "execution",
+                "positions",
+                "history"
+            ]
+        );
+        for kind in ModuleKind::ALL {
+            if kind.needs_product_selection() {
+                assert!(
+                    PANE_MODULES.contains(&PaneModule::Kind(kind)),
+                    "{} must be listed",
+                    kind.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pane_module_aliases_resolve_to_the_listed_entry() {
+        assert!(PANE_MODULES[0].matches("CHART"));
+        assert!(PANE_MODULES[3].matches("tape"));
+        assert!(PANE_MODULES[5].matches("tradedesk"));
+        assert!(PANE_MODULES[7].matches("market_cap"));
+        assert!(!PANE_MODULES[0].matches("ticker"));
+        assert!(!PANE_MODULES[10].matches("feargreed"));
+        assert!(PANE_MODULES[12].matches("Time"));
+        assert!(!PANE_MODULES[12].matches("newsfeed"));
     }
 
     #[test]

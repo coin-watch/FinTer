@@ -168,7 +168,7 @@ pub fn dashboard_catalog(cx: &App) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "count": dashboards.len(),
-        "module_types": crate::data::pane_layout::MODULE_TYPES,
+        "module_types": crate::data::pane_layout::module_types(),
         "presets": crate::data::pane_layout::PRESETS,
         "max_panes": crate::data::pane_layout::MAX_PANES,
         "dashboards": dashboards,

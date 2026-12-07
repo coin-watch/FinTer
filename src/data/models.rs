@@ -109,9 +109,11 @@ impl ExchangeInfo {
 /// A market product family advertised by the exchange catalog.
 ///
 /// This is the wire shape of one `EXCHANGE_MARKETS` row: `type` is the contract
-/// product name (`spot`/`swap`/`future`) and `history` is its replay flag. The
-/// field stays a free-form string on the wire (`/api/v1/exchanges` is not ours
-/// to rename); type it at the boundary with [`MarketInfo::product`].
+/// product name (`spot`/`swap`/`future`), `history` is its replay flag, and
+/// `assetClass` is the family's asset class when the contract marks one. The
+/// product fields stay free-form strings on the wire (`/api/v1/exchanges` is not
+/// ours to rename); type them at the boundary with [`MarketInfo::product`] and
+/// [`MarketInfo::asset_class`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MarketInfo {
     #[serde(default)]
@@ -123,6 +125,10 @@ pub struct MarketInfo {
     /// Whether the history/replay path covers this product family.
     #[serde(default)]
     pub history: bool,
+    /// `crypto` (the default) / `equity` / `commodity` / `fx` / `index`.
+    /// Absent means crypto, exactly as the contract's `assetClassOf` says.
+    #[serde(rename = "assetClass", default)]
+    pub asset_class: Option<String>,
 }
 
 impl MarketInfo {
@@ -137,6 +143,7 @@ impl MarketInfo {
             label: label.into(),
             market_type: market_type.into(),
             history,
+            asset_class: None,
         }
     }
 
@@ -159,14 +166,27 @@ impl MarketInfo {
         crate::data::products::MarketType::from_str(&self.market_type)
     }
 
+    /// Typed asset class: crypto when the payload says nothing, so a mixed or
+    /// unclassified family never claims a TradFi class.
+    pub fn asset_class(&self) -> crate::data::products::AssetClass {
+        self.asset_class
+            .as_deref()
+            .and_then(crate::data::products::AssetClass::from_str)
+            .unwrap_or_default()
+    }
+
     /// Wire row for a matrix entry from [`crate::data::products`].
     pub fn from_product(entry: crate::data::products::ExchangeProduct) -> Self {
-        Self::new(
+        let mut row = Self::new(
             entry.product.as_str(),
             entry.label,
             entry.product.as_str(),
             entry.history,
-        )
+        );
+        if !entry.asset_class.is_crypto() {
+            row.asset_class = Some(entry.asset_class.as_str().to_string());
+        }
+        row
     }
 }
 
@@ -683,5 +703,56 @@ mod timestamp_tests {
     fn iso_strings_stay_in_milliseconds() {
         let c = parse(r#""2026-04-08T04:43:00.000Z""#);
         assert_eq!(c.timestamp, 1_775_623_380_000);
+    }
+}
+
+#[cfg(test)]
+mod market_tests {
+    use super::MarketInfo;
+    use crate::data::products::AssetClass;
+
+    fn parse(body: &str) -> MarketInfo {
+        serde_json::from_str(body).expect("catalog market should deserialize")
+    }
+
+    #[test]
+    fn absent_asset_class_means_crypto() {
+        let market = parse(r#"{"type":"spot","label":"Spot","history":true}"#);
+        assert_eq!(market.asset_class(), AssetClass::Crypto);
+        assert_eq!(market.asset_class, None);
+    }
+
+    #[test]
+    fn asset_class_is_read_from_the_camel_case_wire_field() {
+        let market =
+            parse(r#"{"type":"swap","label":"Perpetual","history":true,"assetClass":"equity"}"#);
+        assert_eq!(market.asset_class(), AssetClass::Equity);
+    }
+
+    #[test]
+    fn unknown_asset_class_degrades_to_crypto() {
+        let market =
+            parse(r#"{"type":"swap","label":"Perpetual","history":true,"assetClass":"stocks"}"#);
+        assert_eq!(market.asset_class(), AssetClass::Crypto);
+    }
+
+    #[test]
+    fn a_marked_catalog_row_round_trips_into_the_wire_type() {
+        let row = crate::data::products::ExchangeProduct::new(
+            crate::data::products::MarketType::Swap,
+            "Perpetual",
+            true,
+        )
+        .with_asset_class(AssetClass::Commodity);
+        let market = MarketInfo::from_product(row);
+        assert_eq!(market.asset_class.as_deref(), Some("commodity"));
+        assert_eq!(market.asset_class(), AssetClass::Commodity);
+        // Every catalog row today is crypto, so it serializes no assetClass.
+        let crypto = crate::data::products::ExchangeProduct::new(
+            crate::data::products::MarketType::Spot,
+            "Spot",
+            true,
+        );
+        assert_eq!(MarketInfo::from_product(crypto).asset_class, None);
     }
 }
