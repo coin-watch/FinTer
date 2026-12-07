@@ -337,16 +337,6 @@ impl MainView {
         })
     }
 
-    /// Active settings file based on authentication state
-    #[allow(dead_code)]
-    fn active_settings_path(&self) -> Option<std::path::PathBuf> {
-        if self.is_authenticated {
-            Self::cloud_settings_path()
-        } else {
-            Self::guest_settings_path()
-        }
-    }
-
     /// Legacy single-layout file, read once when seeding the dashboard store.
     fn guest_layout_path() -> Option<std::path::PathBuf> {
         dirs::config_dir().map(|mut p| {
@@ -5244,29 +5234,6 @@ impl Default for MainView {
     }
 }
 
-#[allow(dead_code)]
-fn build_dashboard_content(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.colors.muted_foreground)
-                .child("Manage your trading dashboards"),
-        )
-        .child(build_content_card(
-            "Portfolio Value",
-            "$125,430.50",
-            true,
-            cx,
-        ))
-        .child(build_content_card("24h Change", "+2.45%", true, cx))
-        .child(build_content_card("Open Positions", "3", false, cx))
-}
-
 fn build_settings_content(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
@@ -5299,40 +5266,6 @@ fn build_settings_content(cx: &App) -> impl IntoElement {
             "Alert preferences and sounds",
             cx,
         ))
-}
-
-/// Helper to build a content card
-#[allow(dead_code)]
-fn build_content_card(
-    title: &'static str,
-    value: &'static str,
-    is_positive: bool,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let positive_color: gpui::Hsla = gpui::rgb(0x22c55e).into();
-    div()
-        .p(px(12.0))
-        .bg(theme.colors.sidebar_accent)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.colors.muted_foreground)
-                .mb(px(4.0))
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(20.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(if is_positive {
-                    positive_color
-                } else {
-                    theme.colors.sidebar_foreground
-                })
-                .child(value),
-        )
 }
 
 /// Helper to build a settings item

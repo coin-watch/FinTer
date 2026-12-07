@@ -2141,7 +2141,6 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-component-assets",
- "itertools 0.13.0",
  "keyring",
  "log",
  "reqwest",

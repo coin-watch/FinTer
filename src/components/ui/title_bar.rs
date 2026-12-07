@@ -70,13 +70,16 @@ impl FinTerTitleBar {
         self
     }
 
-    #[allow(dead_code)]
     pub fn child_before_title<E: IntoElement>(self, element: E) -> Self {
         let mut this = self;
         this.leading_children.push(element.into_any_element());
         this
     }
 
+    /// Public setter for the window-close hook. Nothing in-tree calls it today
+    /// (the platform window controls own their close handling), but it is the
+    /// only way to install `CloseWindowFn`, which `WindowControls` still reads,
+    /// so it is kept as the supported extension point.
     #[allow(dead_code)]
     pub fn on_close_window(
         mut self,

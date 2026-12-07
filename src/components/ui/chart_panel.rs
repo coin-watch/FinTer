@@ -83,6 +83,10 @@ const ZOOM_FACTOR_OUT: f32 = 1.0 / ZOOM_FACTOR_IN;
 // ChartPanel
 // ---------------------------------------------------------------------------
 
+// The enum is live (the legend settings panel matches on it), but no caller
+// constructs `Volume` or `Indicator` yet: only `Main` is opened today. Keep the
+// shape so the variant warning does not force a pointless enum churn before
+// per-series settings exist.
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LegendSettingsTarget {
@@ -100,8 +104,6 @@ pub type ChartWindowCallback = std::sync::Arc<dyn Fn(&mut Window, &mut App) + Se
 
 struct IndicatorLineSpec {
     instance_id: String,
-    #[allow(dead_code)]
-    kind: IndicatorKind,
     name: String,
     series: Vec<(i64, f64)>,
     color: gpui::Hsla,
@@ -1233,7 +1235,6 @@ impl ChartPanel {
 
                 lines.push(IndicatorLineSpec {
                     instance_id: ind.id.clone(),
-                    kind: ind.kind.clone(),
                     name: spec.name.clone(),
                     series: spec.series.clone(),
                     color,
@@ -1259,7 +1260,8 @@ impl ChartPanel {
         rendered.unwrap_or_else(|_| timestamp.format(format).to_string())
     }
 
-    #[allow(dead_code)]
+    /// Compile-time-only helper kept for the unit tests below.
+    #[cfg(test)]
     fn format_time(timestamp_ms: i64) -> String {
         Self::format_timestamp(timestamp_ms, "UTC", "%H:%M")
     }

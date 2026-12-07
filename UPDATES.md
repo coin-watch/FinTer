@@ -4,6 +4,27 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Embedded font subset and dead-code removal
+
+The binary used to embed all 96 JetBrains Mono Nerd Font faces (223 MB of
+assets). The app only ever selects the `JetBrainsMono Nerd Font` family, at the
+Regular, Medium, SemiBold and Bold weights, so the embedded set is now those
+eight faces — upright and italic — at about 20 MB. The other 88 files (the
+`Mono`/`Propo` metrics variants, the no-ligature `NL` set, and the unused
+ExtraLight/ExtraBold/Thin weights) were removed. `src/assets.rs` now lists each
+embedded face explicitly, so adding one is a deliberate act rather than a side
+effect of a folder glob. The italic faces are kept because the assistant panel
+renders markdown emphasis and link URIs in italic. On-screen type is otherwise
+unchanged, and `assets/JetBrainsMono/OFL.txt` plus its `README.md` stay in place
+for attribution.
+
+The unused `itertools` dependency was dropped. Dead code hidden behind
+`#[allow(dead_code)]` was removed where nothing could reach it: two unreferenced
+dashboard content helpers, an unused settings change callback, the sidebar's
+never-read `label` field and its unused `OVERLAY_TOOLS` table, and the
+watchlist's never-read `WatchlistFilter` state. Two suppressions remain, each
+with a comment explaining why the item is kept.
+
 ## Chart type scale
 
 Chart content now matches the pane title bar at 12 px. The OHLC legend, volume

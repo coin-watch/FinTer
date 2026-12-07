@@ -156,7 +156,7 @@ Do not commit `.env` files, credentials, private keys, local session files, or g
 | Path | Contents |
 | --- | --- |
 | `src/` | Application, chart, UI, networking, authentication, and persistence code. |
-| `assets/` | Application icons, fonts, and UI assets. |
+| `assets/` | Application icons, fonts, and UI assets. Only the font faces listed in `src/assets.rs` are embedded in the binary. |
 | `gpui-component-patched/` | Patched GPUI component dependency used by the application. |
 | `tests/updater/` | Isolated updater verification tests. |
 | `scripts/` | Release and publishing helpers. |

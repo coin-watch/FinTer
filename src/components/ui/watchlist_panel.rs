@@ -34,18 +34,6 @@ pub enum SortColumn {
     Volume24h,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WatchlistFilter {
-    All,
-    Favorites,
-    L1,
-    Defi,
-    Meme,
-    Gainers,
-    Losers,
-}
-
 #[derive(Clone)]
 pub struct WatchlistEntry {
     pub symbol: String,
@@ -110,8 +98,6 @@ pub struct WatchlistPanel {
     search_input: Option<Entity<InputState>>,
     sort_column: SortColumn,
     sort_ascending: bool,
-    #[allow(dead_code)]
-    filter: WatchlistFilter,
     favorites: HashSet<String>,
     last_catalog_refresh: Option<std::time::Instant>,
     tracked: Arc<Mutex<HashSet<String>>>,
@@ -156,7 +142,6 @@ impl WatchlistPanel {
             search_input: None,
             sort_column: SortColumn::Volume24h,
             sort_ascending: false,
-            filter: WatchlistFilter::Favorites,
             favorites,
             tracked,
             last_catalog_refresh: None,

@@ -1386,13 +1386,6 @@ impl SettingsPage {
         self
     }
 
-    #[allow(dead_code)]
-    fn trigger_on_change(&self, cx: &mut App) {
-        if let Some(ref callback) = self.on_change {
-            callback(cx);
-        }
-    }
-
     pub fn settings(&self) -> &Entity<AppSettings> {
         &self.settings
     }
