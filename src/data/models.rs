@@ -127,7 +127,11 @@ pub struct MarketInfo {
     pub history: bool,
     /// `crypto` (the default) / `equity` / `commodity` / `fx` / `index`.
     /// Absent means crypto, exactly as the contract's `assetClassOf` says.
-    #[serde(rename = "assetClass", default)]
+    #[serde(
+        rename = "assetClass",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub asset_class: Option<String>,
 }
 

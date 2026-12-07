@@ -231,6 +231,18 @@ account mode, not a second taxonomy. This is a material improvement over the
    `desk_markets_for(exchange)`'s first usable entry and show a one-line "switched to X"
    affordance — never substitute silently. **Effort M** for 2–4; **L** for the picker.
 
+**Status after the minimal classification change.** The product axis is now selectable
+without adopting the picker above: the existing gear menu gained a `Type` group
+(`renderer.rs`, built from `src/data/product_menu.rs`) for chart, ticker, order book,
+tape, trade desk, positions, watchlist and replay, filtered by `supported_products` /
+`module_support`, using the catalog's labels. That closes "no product control in the
+pane" and partially closes "capability is computed but never rendered" (`(live only)`
+in the item text) and "`DeskMarket` still flattens" (a collapsed entry names every
+product it covers). Still open: the instrument picker itself (items 1–2, including
+adapter ids shown as peer venues and `binancecoinm` being unreachable from the
+compiled list), the "switched to X" notice when `resolve_market_type` corrects a saved
+value, and disabling rather than omitting products a module cannot serve.
+
 ---
 
 ## Top 10 by user impact ÷ effort
