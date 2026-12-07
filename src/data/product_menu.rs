@@ -49,16 +49,19 @@ pub fn product_entries(exchange: &str, module: ModuleKind) -> Vec<ProductEntry> 
     if !module.needs_product_selection() {
         return Vec::new();
     }
-    let usable: Vec<ExchangeProduct> = products::products_for(exchange)
-        .iter()
-        .copied()
-        .filter(|row| row.supports(module).is_usable())
-        .collect();
+    // The capability filter is the taxonomy's, not this module's: one call
+    // decides which products the pane can actually use.
+    let usable: Vec<MarketType> = products::supported_products(exchange, module);
     if usable.is_empty() {
         return Vec::new();
     }
 
-    let spot_usable = usable.iter().any(|row| row.product == MarketType::Spot);
+    let spot_usable = usable.contains(&MarketType::Spot);
+    let rows_for = |product: MarketType| -> Vec<ExchangeProduct> {
+        products::product_for(exchange, product)
+            .into_iter()
+            .collect()
+    };
     let mut entries = Vec::new();
     for market in DeskMarket::desk_markets_for(exchange) {
         let rows: Vec<ExchangeProduct> = if market == DeskMarket::Margin {
@@ -68,16 +71,12 @@ pub fn product_entries(exchange: &str, module: ModuleKind) -> Vec<ProductEntry> 
             if !spot_usable {
                 continue;
             }
-            usable
-                .iter()
-                .copied()
-                .filter(|row| row.product == MarketType::Spot)
-                .collect()
+            rows_for(MarketType::Spot)
         } else {
             usable
                 .iter()
-                .copied()
-                .filter(|row| DeskMarket::from_product(row.product) == market)
+                .filter(|product| DeskMarket::from_product(**product) == market)
+                .flat_map(|product| rows_for(*product))
                 .collect()
         };
         if rows.is_empty() {
