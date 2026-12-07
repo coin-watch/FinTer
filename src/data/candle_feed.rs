@@ -1180,17 +1180,70 @@ mod tests {
             .as_millis() as i64
     }
 
+    /// How long a test waits for the drain loop to apply a message.
+    const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Poll interval while waiting; short enough to stay well inside [`DRAIN_WAIT`].
+    const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+    /// Wait until the drain loop has applied a message, then return the snapshot
+    /// that proves it.
+    ///
+    /// The drain loop runs on its own task, so a test can only observe its work
+    /// through [`CandleFeed::snapshot`]. Polling that observable state replaces
+    /// the fixed `sleep(50ms)` these tests used: 50ms is plenty on an idle
+    /// machine and occasionally too little on a contended CI runner, which is a
+    /// test race, not a feed bug. A timeout panics with the last snapshot so a
+    /// real regression still fails loudly.
+    async fn wait_for_drain(
+        feed: &CandleFeed,
+        what: &str,
+        mut condition: impl FnMut(&[OhlcvCandle]) -> bool,
+    ) -> Vec<OhlcvCandle> {
+        let deadline = std::time::Instant::now() + DRAIN_WAIT;
+        loop {
+            let snapshot = feed.snapshot();
+            if condition(&snapshot) {
+                return snapshot;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out after {DRAIN_WAIT:?} waiting for {what}; last snapshot: {snapshot:?}"
+                );
+            }
+            tokio::time::sleep(DRAIN_POLL).await;
+        }
+    }
+
+    /// Start the test with room to spare inside the current wall-clock bucket.
+    ///
+    /// The forming candle is always the bucket the system clock is in, so a test
+    /// that straddles a minute boundary ends up asserting on a different candle
+    /// than the one it seeded. Waiting out the last seconds of a bucket keeps the
+    /// whole sequence inside one; with polling waits the sequence itself takes
+    /// milliseconds, so a five second margin is ample.
+    async fn wait_for_a_fresh_bucket() {
+        let remaining_in_bucket = 60_000 - now_ms().rem_euclid(60_000);
+        if remaining_in_bucket < 5_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                remaining_in_bucket as u64 + 20,
+            ))
+            .await;
+        }
+    }
+
     #[tokio::test]
     async fn test_drain_loop_live_candle_volume_not_polluted_by_ticker() {
         let (rx_tx, rx) = broadcast::channel(16);
         let (tick_tx, tick_rx) = broadcast::channel(16);
 
+        wait_for_a_fresh_bucket().await;
+
         let feed = CandleFeed::new(rx, Some(tick_rx), Some("1m".to_string()));
 
         // Anchor on the current minute bucket: the previous candle is `t0`,
         // the forming one is `t1`.
-        let t0 = align_timestamp(now_ms(), 60_000, "1m") - 60_000;
-        let t1 = t0 + 60_000;
+        let t1 = align_timestamp(now_ms(), 60_000, "1m");
+        let t0 = t1 - 60_000;
 
         // Historical candle at ts = t0
         rx_tx
@@ -1204,7 +1257,12 @@ mod tests {
             }]))
             .unwrap();
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        wait_for_drain(
+            &feed,
+            "the historical candle at t0 to be merged",
+            |snapshot| snapshot.iter().any(|candle| candle.timestamp == t0),
+        )
+        .await;
 
         // Ticker tick arrives at the start of the next minute (ts = t1)
         let tick = Arc::new(crate::data::tick::UnifiedTick::new(
@@ -1217,9 +1275,16 @@ mod tests {
         ));
         tick_tx.send(tick).unwrap();
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-        let snap = feed.snapshot();
+        let snap = wait_for_drain(
+            &feed,
+            "the ticker price on the forming candle",
+            |snapshot| {
+                snapshot
+                    .last()
+                    .is_some_and(|candle| candle.timestamp == t1 && candle.close == 104.0)
+            },
+        )
+        .await;
         assert_eq!(snap.len(), 2);
         let live_candle = snap.last().unwrap();
         assert_eq!(live_candle.timestamp, t1);
@@ -1239,9 +1304,12 @@ mod tests {
             }]))
             .unwrap();
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-        let snap2 = feed.snapshot();
+        let snap2 = wait_for_drain(&feed, "the kline volume backfill at t1", |snapshot| {
+            snapshot.last().is_some_and(|candle| {
+                candle.timestamp == t1 && (candle.volume - 3.4).abs() < f64::EPSILON
+            })
+        })
+        .await;
         let live_candle2 = snap2.last().unwrap();
         assert_eq!(live_candle2.timestamp, t1);
         // Live close remains from fast ticker
@@ -1257,10 +1325,13 @@ mod tests {
         let (rx_tx, rx) = broadcast::channel(16);
         let (tick_tx, tick_rx) = broadcast::channel(16);
 
+        wait_for_a_fresh_bucket().await;
+
         let feed = CandleFeed::new(rx, Some(tick_rx), Some("1m".to_string()));
 
         // Anchor on the current minute bucket, two candles back.
-        let t0 = align_timestamp(now_ms(), 60_000, "1m") - 120_000;
+        let live_ts = align_timestamp(now_ms(), 60_000, "1m");
+        let t0 = live_ts - 120_000;
         let t1 = t0 + 60_000;
 
         // Initial historical candle at ts = t0
@@ -1275,7 +1346,12 @@ mod tests {
             }]))
             .unwrap();
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        wait_for_drain(
+            &feed,
+            "the historical candle at t0 to be merged",
+            |snapshot| snapshot.iter().any(|candle| candle.timestamp == t0),
+        )
+        .await;
 
         // Ticker tick arrives within current candle duration (ts = t0 + 20s)
         let tick1 = Arc::new(crate::data::tick::UnifiedTick::new(
@@ -1287,9 +1363,17 @@ mod tests {
             t0 + 20_000,
         ));
         tick_tx.send(tick1).unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let snap1 = feed.snapshot();
+        let snap1 = wait_for_drain(
+            &feed,
+            "the ticker price on the forming candle",
+            |snapshot| {
+                snapshot
+                    .last()
+                    .is_some_and(|candle| candle.timestamp == live_ts && candle.close == 105.0)
+            },
+        )
+        .await;
         // t0 is two buckets behind the wall clock, so the clock rollover has
         // already backfilled the current bucket alongside it. The ticker price
         // is applied to the *forming* candle, so t0 keeps its historical close.
@@ -1297,7 +1381,7 @@ mod tests {
         let c0 = snap1.iter().find(|c| c.timestamp == t0).unwrap();
         assert_eq!(c0.close, 102.0);
         let live = snap1.last().unwrap();
-        assert_eq!(live.timestamp, align_timestamp(now_ms(), 60_000, "1m"));
+        assert_eq!(live.timestamp, live_ts);
         assert_eq!(live.close, 105.0);
 
         // Next ticker tick crosses into the next 1m period (ts = t1 + 5s)
@@ -1310,12 +1394,20 @@ mod tests {
             t1 + 5_000,
         ));
         tick_tx.send(tick2).unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let snap2 = feed.snapshot();
+        let snap2 = wait_for_drain(
+            &feed,
+            "the second ticker price on the forming candle",
+            |snapshot| {
+                snapshot
+                    .last()
+                    .is_some_and(|candle| candle.timestamp == live_ts && candle.close == 106.5)
+            },
+        )
+        .await;
         // The ticker price always applies to the *forming* (current) candle.
         let live2 = snap2.last().unwrap();
-        assert_eq!(live2.timestamp, align_timestamp(now_ms(), 60_000, "1m"));
+        assert_eq!(live2.timestamp, live_ts);
         assert_eq!(live2.close, 106.5);
 
         // Delayed exchange kline arrives for the current bucket with a lagging
@@ -1331,11 +1423,23 @@ mod tests {
                 volume: 15.0,
             }]))
             .unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        // `snapshot()` may have rolled over to the current bucket by now; the
-        // current candle must still carry the live ticker close, not the lagging kline.
-        let snap3 = feed.snapshot();
+        // The current candle must carry the live ticker close and the kline's
+        // high/volume, not the lagging kline close. `snapshot()` keeps rolling
+        // the clock forward, so wait on the merged values rather than on a sleep.
+        let snap3 = wait_for_drain(
+            &feed,
+            "the delayed kline to reach the forming candle",
+            |snapshot| {
+                snapshot.iter().any(|candle| {
+                    candle.timestamp == cur
+                        && candle.close == 106.5
+                        && candle.high == 107.0
+                        && (candle.volume - 15.0).abs() < f64::EPSILON
+                })
+            },
+        )
+        .await;
         let c1 = snap3
             .iter()
             .find(|c| c.timestamp == cur)
