@@ -64,8 +64,8 @@ The exchange catalog comes from the backend's `/api/v1/exchanges`, which
 advertises a product matrix per venue: `spot`, `swap` (perpetual) and `future`
 (dated). FinTer mirrors that matrix in `src/data/products.rs` so it can offer the
 right products before the catalog loads and pin them in tests. Two things that
-look like products are not: **margin** is an account mode the trade desk selects
-next to a spot product, and **paper/live** is an execution mode. The same module
+look like products are not: **margin** is an account mode a spot selection can be
+traded under, and **paper/live** is an execution mode. The same module
 also answers which pane modules can serve a product, so a venue that publishes no
 COIN-M replay history reports its COIN-M markets as live-only instead of
 replaying them as USD-M.
@@ -80,6 +80,19 @@ the item text uses the venue's own product labels (`Spot`, `USD-M Futures`,
 and the asset class prefixed when the catalog marks a family as non-crypto. The
 class always comes from the catalog's optional `assetClass`, never from a
 symbol convention.
+
+A pane's `Type` is the product it trades, and every module follows it: the trade
+desk has no product switch of its own, names what it actually trades from the
+catalog (`Binance · USD-M Futures`, `Kraken · Spot`), and only ever lists or
+selects symbols from that product. When the venue does not trade the pane's
+product it says so instead of showing another product's market. Venues are
+displayed with the catalog's name (`Binance USD-M Futures`) rather than their
+adapter id (`BINANCEUSDM`).
+
+Module-type components name modules in text: the empty-pane selector renders the
+single module list (`products::PANE_MODULES`) with each module's label and
+one-line description, so every module — including AI Agent — can be added from an
+empty pane.
 
 ## Quick start
 

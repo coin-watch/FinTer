@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::data::models::SymbolInfo;
 use crate::data::products;
 
 pub fn normalize_symbol(s: &str) -> String {
@@ -73,12 +74,20 @@ impl DeskMarket {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            DeskMarket::Spot => "SPOT",
-            DeskMarket::Margin => "MARGIN",
-            DeskMarket::Futures => "FUTURES",
-        }
+    /// Contract-derived name of the product this selection trades, e.g.
+    /// `USD-M Futures` or `COIN-M Futures`.
+    ///
+    /// The generic `SPOT`/`MARGIN`/`FUTURES` names this used to return are gone
+    /// on purpose: `FUTURES` cannot tell a USD-M perpetual from a COIN-M
+    /// contract, and every product name shown to the user must come from
+    /// [`products::ExchangeProduct::label`] for the resolved product. The
+    /// variant names stay in [`DeskMarket::as_str`] because layouts persist
+    /// them.
+    pub fn product_label(self, exchange: &str, symbol: &str) -> String {
+        let product = self.product(exchange, symbol);
+        products::product_for(exchange, product)
+            .map_or(product.default_label(), |row| row.label)
+            .to_string()
     }
 
     /// Parse a persisted desk selection (a layout's `market_type`).
@@ -121,6 +130,19 @@ impl DeskMarket {
         match product {
             products::MarketType::Spot => DeskMarket::Spot,
             products::MarketType::Swap | products::MarketType::Future => DeskMarket::Futures,
+        }
+    }
+
+    /// Desk selection whose instruments this one trades.
+    ///
+    /// Margin trades the spot product on a margin account, so a margin desk
+    /// lists — and must only ever resolve — spot instruments. Symbol filtering
+    /// compares this class, never the raw variant, so a spot or margin pane
+    /// can never be handed a futures symbol.
+    pub fn symbol_class(self) -> DeskMarket {
+        match self {
+            DeskMarket::Margin => DeskMarket::Spot,
+            other => other,
         }
     }
 
@@ -208,6 +230,80 @@ fn push_unique(markets: &mut Vec<DeskMarket>, market: DeskMarket) {
     if !markets.contains(&market) {
         markets.push(market);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Symbol ⇄ product filtering
+//
+// The desk and the pane settings popup both need "which symbols belong to this
+// product"; both go through these functions so a spot pane can never be handed
+// a futures symbol.
+// ---------------------------------------------------------------------------
+
+/// Desk selection a gateway symbol row belongs to.
+///
+/// The catalog's `symbol_type` decides whenever the venue advertises that
+/// product. The symbol's shape decides otherwise, because the compiled fallback
+/// ([`SymbolInfo::from_symbol`]) types *every* symbol `spot`:
+/// `BTC/USDC:USDC` must not be offered as spot on that default.
+pub fn desk_market_for_symbol(exchange: &str, symbol: &str, symbol_type: &str) -> DeskMarket {
+    if let Some(product) = products::MarketType::parse_gateway(symbol_type)
+        && products::advertises(exchange, product)
+        && !(product == products::MarketType::Spot && products::is_derivative_symbol(symbol))
+    {
+        return DeskMarket::from_product(product);
+    }
+    DeskMarket::from_product(products::infer_product(exchange, symbol, None))
+}
+
+/// Desk selection `symbol` belongs to on `exchange`, from the venue's catalog.
+///
+/// An exact catalog row is preferred; a symbol the catalog does not list (a
+/// saved layout, or a catalog that has not loaded yet) is classified by shape.
+pub fn desk_market_of(exchange: &str, symbol: &str, infos: &[SymbolInfo]) -> DeskMarket {
+    match infos.iter().find(|info| info.symbol == symbol) {
+        Some(info) => desk_market_for_symbol(exchange, &info.symbol, &info.symbol_type),
+        None => desk_market_for_symbol(exchange, symbol, ""),
+    }
+}
+
+/// Symbols of `infos` that belong to `market`, in catalog order.
+///
+/// Empty means the venue has no symbol in that product; callers must show an
+/// honest empty state rather than substituting another product's symbols. A
+/// margin desk lists the spot instruments, because margin is the spot product
+/// traded on a margin account.
+pub fn symbols_for_market(exchange: &str, market: DeskMarket, infos: &[SymbolInfo]) -> Vec<String> {
+    let wanted = market.symbol_class();
+    infos
+        .iter()
+        .filter(|info| {
+            desk_market_for_symbol(exchange, &info.symbol, &info.symbol_type).symbol_class()
+                == wanted
+        })
+        .map(|info| info.symbol.clone())
+        .collect()
+}
+
+/// Symbol the desk should show for `market`.
+///
+/// `current` is kept when it already belongs to the product; otherwise the
+/// product's first catalog symbol is used. `None` means the venue has no symbol
+/// in that product — never a symbol from another product.
+pub fn symbol_for_market(
+    exchange: &str,
+    market: DeskMarket,
+    current: &str,
+    infos: &[SymbolInfo],
+) -> Option<String> {
+    if !current.trim().is_empty()
+        && desk_market_of(exchange, current, infos).symbol_class() == market.symbol_class()
+    {
+        return Some(current.to_string());
+    }
+    symbols_for_market(exchange, market, infos)
+        .into_iter()
+        .next()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1412,6 +1508,137 @@ mod tests {
         assert_eq!(DeskMarket::Futures.ccxt_type("binance"), "swap");
         assert_eq!(DeskMarket::Futures.ccxt_type("binanceusdm"), "swap");
         assert_eq!(DeskMarket::Margin.ccxt_type("bybit"), "spot");
+    }
+
+    /// A Binance catalog with the three advertised families, typed the way
+    /// `/api/v1/symbols?type=…` types them.
+    fn binance_infos() -> Vec<SymbolInfo> {
+        let mut spot = SymbolInfo::from_symbol("BTC/USDT");
+        spot.quote = "USDT".to_string();
+        let mut usdm = SymbolInfo::from_symbol("BTC/USDT:USDT");
+        usdm.symbol_type = "swap".to_string();
+        let mut coinm = SymbolInfo::from_symbol("BTC/USD:BTC");
+        coinm.symbol_type = "future".to_string();
+        vec![spot, usdm, coinm]
+    }
+
+    /// The reported bug: a spot-scoped desk resolved `BTC/USDT:USDT`.
+    #[test]
+    fn spot_desk_never_resolves_a_futures_symbol() {
+        let infos = binance_infos();
+        let spot: Vec<String> = symbols_for_market("binance", DeskMarket::Spot, &infos);
+        assert_eq!(spot, vec!["BTC/USDT".to_string()]);
+        // ...including via the "first symbol of the product" fallback.
+        assert_eq!(
+            symbol_for_market("binance", DeskMarket::Spot, "BTC/USDT:USDT", &infos),
+            Some("BTC/USDT".to_string()),
+            "a saved futures symbol on a spot desk is repaired, not traded"
+        );
+        // A spot symbol already in the product is kept as-is.
+        assert_eq!(
+            symbol_for_market("binance", DeskMarket::Spot, "BTC/USDT", &infos),
+            Some("BTC/USDT".to_string())
+        );
+        // A futures desk keeps its derivative symbol and never falls to spot.
+        assert_eq!(
+            symbol_for_market("binance", DeskMarket::Futures, "BTC/USDT", &infos),
+            Some("BTC/USDT:USDT".to_string())
+        );
+        for symbol in symbols_for_market("binance", DeskMarket::Futures, &infos) {
+            assert!(
+                products::is_derivative_symbol(&symbol),
+                "{symbol} is not a derivative"
+            );
+        }
+    }
+
+    /// Requirement: `binance` + spot offers only spot-compatible symbols, and
+    /// the classification never invents a product the venue lacks.
+    #[test]
+    fn binance_spot_offers_only_spot_compatible_symbols() {
+        let infos = binance_infos();
+        for symbol in symbols_for_market("binance", DeskMarket::Spot, &infos) {
+            assert_eq!(
+                desk_market_for_symbol("binance", &symbol, "spot"),
+                DeskMarket::Spot,
+                "{symbol} must be a spot symbol"
+            );
+            assert!(!products::is_derivative_symbol(&symbol));
+        }
+        // Margin is the spot product on a margin account, so it lists the same
+        // instruments as the spot desk.
+        assert_eq!(
+            symbols_for_market("binance", DeskMarket::Margin, &infos),
+            symbols_for_market("binance", DeskMarket::Spot, &infos)
+        );
+    }
+
+    /// The compiled fallback types every symbol `spot`; a derivative-shaped
+    /// symbol must still not reach a spot desk.
+    #[test]
+    fn fallback_typed_symbols_are_classified_by_shape() {
+        let infos = vec![
+            SymbolInfo::from_symbol("BTC/USDC"),
+            SymbolInfo::from_symbol("BTC/USDC:USDC"),
+        ];
+        assert_eq!(
+            symbols_for_market("hyperliquid", DeskMarket::Spot, &infos),
+            vec!["BTC/USDC".to_string()]
+        );
+        // A dedicated futures adapter has no spot product at all, even though
+        // its fallback rows are all typed `spot`.
+        let usdm = vec![SymbolInfo::from_symbol("BTC/USDT:USDT")];
+        assert_eq!(
+            desk_market_for_symbol("binanceusdm", "BTC/USDT:USDT", "spot"),
+            DeskMarket::Futures
+        );
+        assert!(symbols_for_market("binanceusdm", DeskMarket::Spot, &usdm).is_empty());
+    }
+
+    /// No symbol in the product means no symbol: never another product's.
+    #[test]
+    fn venues_without_the_product_have_no_symbol() {
+        let infos = vec![SymbolInfo::from_symbol("BTC/USD")];
+        assert!(symbols_for_market("kraken", DeskMarket::Futures, &infos).is_empty());
+        assert_eq!(
+            symbol_for_market("kraken", DeskMarket::Futures, "BTC/USD", &infos),
+            None,
+            "a spot-only venue must not lend its spot symbols to a futures desk"
+        );
+    }
+
+    /// Displayed product names come from the catalog contract, so USD-M and
+    /// COIN-M are distinguishable.
+    #[test]
+    fn displayed_product_labels_come_from_the_contract() {
+        assert_eq!(
+            DeskMarket::Futures.product_label("binance", "BTC/USDT:USDT"),
+            "USD-M Futures"
+        );
+        assert_eq!(
+            DeskMarket::Futures.product_label("binance", "BTC/USD:BTC"),
+            "COIN-M Futures"
+        );
+        assert_eq!(
+            DeskMarket::Futures.product_label("binanceusdm", "BTC/USDT"),
+            "USD-M Futures"
+        );
+        assert_eq!(
+            DeskMarket::Futures.product_label("okx", "BTC/USDT:USDT"),
+            "Perpetual"
+        );
+        assert_eq!(
+            DeskMarket::Spot.product_label("binance", "BTC/USDT"),
+            "Spot"
+        );
+        assert_eq!(
+            DeskMarket::Margin.product_label("binance", "BTC/USDT"),
+            "Spot",
+            "margin is the spot product on a margin account"
+        );
+        // A venue outside the catalog still gets a product name, just without
+        // the contract's words.
+        assert_eq!(DeskMarket::Spot.product_label("kucoin", "BTC/USDT"), "Spot");
     }
 
     #[test]

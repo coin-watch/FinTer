@@ -37,8 +37,17 @@ pub struct ExecutionPanel {
     leverage: u32,
     margin: f64,
     is_live_mode: bool,
-    /// Explicit venue account type: spot, margin, or futures.
+    /// The pane's product (`market_type` in the module config): spot, margin or
+    /// futures. The desk has no product switch of its own.
     market_type: DeskMarket,
+    /// Why this venue cannot serve the pane's product, when it cannot.
+    ///
+    /// Cached: the render path must not clone the symbol catalog every frame,
+    /// so it is recomputed when the venue/product changes and once more when the
+    /// venue's catalog finishes loading.
+    product_problem: Option<String>,
+    /// True once the availability check has seen the venue's loaded catalog.
+    catalog_seen: bool,
     /// Real quote-currency balance fetched from the selected exchange.
     live_balance: Option<f64>,
     live_balance_loading: bool,
@@ -122,6 +131,17 @@ impl ExecutionPanel {
                                 this.refresh_live_balance(cx);
                             }
                         }
+                        // Until the venue's symbol catalog arrives, the
+                        // product check can only see the contract. Re-run it
+                        // once the catalog lands, so "no symbol in this
+                        // product" is reported instead of a forever-spinner.
+                        if !this.catalog_seen {
+                            let previous = this.product_problem.clone();
+                            this.refresh_product_problem();
+                            if this.product_problem != previous {
+                                cx.notify();
+                            }
+                        }
                         if changed {
                             cx.notify();
                         }
@@ -142,7 +162,7 @@ impl ExecutionPanel {
         TradeStore::global().lock().unwrap().active_mode = TradingMode::Live;
         let market_type = DeskMarket::default_for_exchange(&ex);
 
-        Self {
+        let mut panel = Self {
             feed,
             title: title_str,
             exchange: ex,
@@ -159,6 +179,8 @@ impl ExecutionPanel {
             // this from their saved module config.
             is_live_mode: true,
             market_type,
+            product_problem: None,
+            catalog_seen: false,
             live_balance: None,
             live_balance_loading: false,
             live_balance_error: None,
@@ -172,7 +194,13 @@ impl ExecutionPanel {
             price_focused: false,
             margin_focused: false,
             size_focused: false,
-        }
+        };
+        // A saved layout can pair a product with a symbol from another product
+        // (older builds did not filter). Repair it before the desk renders, so
+        // a spot desk never opens on `BTC/USDT:USDT`.
+        panel.reconcile_symbol();
+        panel.refresh_product_problem();
+        panel
     }
 
     pub fn set_size(&mut self, width: f32, height: f32) {
@@ -191,8 +219,27 @@ impl ExecutionPanel {
         (self.width - w).abs() < 0.5 && (self.height - h).abs() < 0.5
     }
 
+    /// Point the desk at another venue.
+    ///
+    /// The product is **not** re-derived here: it is the pane's `market_type`
+    /// (see [`ExecutionPanel::set_market_type`]), so the desk cannot start
+    /// showing a market the pane settings never selected. The saved symbol is
+    /// repaired to the pane's product when it does not belong to it.
     pub fn set_exchange(&mut self, exchange: impl Into<String>) {
-        self.exchange = exchange.into();
+        let exchange = exchange.into();
+        if exchange == self.exchange {
+            return;
+        }
+        self.exchange = exchange;
+        self.limit_price = None;
+        self.price_focused = false;
+        self.margin_focused = false;
+        self.size_focused = false;
+        self.live_balance = None;
+        self.live_balance_error = None;
+        self.live_balance_loading = false;
+        self.reconcile_symbol();
+        self.refresh_product_problem();
     }
 
     pub fn set_pane_id(&mut self, pane_id: impl Into<String>) {
@@ -205,7 +252,11 @@ impl ExecutionPanel {
         TradeStore::global().lock().unwrap().active_mode = self.active_mode();
     }
 
-    /// Apply the persisted market type when a pane is restored.
+    /// Apply the pane's persisted product (`market_type` in the module config).
+    ///
+    /// This is the desk's only source of product: module settings write the
+    /// pane's `Type`, the pane resolver reads it, and the desk follows. There is
+    /// no separate product switch here that could contradict it.
     pub fn set_market_type(&mut self, market_type: DeskMarket) {
         self.market_type = market_type;
         if market_type == DeskMarket::Spot {
@@ -216,35 +267,9 @@ impl ExecutionPanel {
         self.live_balance = None;
         self.live_balance_error = None;
         self.live_balance_loading = false;
-    }
-
-    /// Persist the current market type into the pane's module config.
-    fn persist_market_type(&self, cx: &mut Context<Self>) {
-        let Some(pane_id) = self.pane_id.clone() else {
-            return;
-        };
-        let market_type = self.market_type.as_str().to_string();
-        cx.spawn(async move |_this, cx| {
-            let mut config = serde_json::Map::new();
-            config.insert(
-                "market_type".to_string(),
-                serde_json::Value::String(market_type),
-            );
-            let _ = cx.update_global::<crate::components::pages::home::GlobalHomeView, _>(
-                |global, cx| {
-                    let _ = global.view.update(cx, |view, cx| {
-                        view.handle_pane_event(
-                            &crate::components::ui::pane_grid::renderer::PaneGridEvent::UpdateModuleConfig {
-                                pane_id,
-                                config: serde_json::Value::Object(config),
-                            },
-                            cx,
-                        );
-                    });
-                },
-            );
-        })
-        .detach();
+        // A symbol from another product is replaced by one from this product.
+        self.reconcile_symbol();
+        self.refresh_product_problem();
     }
 
     /// Persist the current live/paper mode into the pane's module config.
@@ -357,20 +382,101 @@ impl ExecutionPanel {
         quote.split(':').next().unwrap_or(quote)
     }
 
-    /// When the gateway has typed symbol metadata, return the first symbol that
-    /// matches `market` if the current symbol belongs to a different market.
-    fn symbol_for_market(&self, market: DeskMarket) -> Option<String> {
+    /// Product family the pane's selection resolves to for the current venue
+    /// and symbol.
+    ///
+    /// The desk has no product switch of its own: this is the pane's `Type`
+    /// (`market_type` in the module config) expressed on the catalog axis.
+    fn product(&self) -> crate::data::products::MarketType {
+        self.market_type.product(&self.exchange, &self.symbol)
+    }
+
+    /// `Binance · USD-M Futures`: the venue and the product actually traded.
+    ///
+    /// Both halves come from the product contract — the venue from
+    /// [`products::exchange_label`] and the product from
+    /// [`products::ExchangeProduct::label`] — never from the raw catalog id or a
+    /// generic `FUTURES`.
+    fn venue_label(&self) -> String {
+        crate::data::products::exchange_product_label(&self.exchange, self.product())
+    }
+
+    /// Symbols of this venue that belong to the pane's product.
+    ///
+    /// Empty means the venue has no instrument in that product.
+    fn symbols_for_product(&self) -> Vec<String> {
         let infos = GatewayRegistry::global().symbol_infos(&self.exchange);
-        let current = infos
-            .iter()
-            .find(|info| crate::data::trade_store::symbol_matches(&info.symbol, &self.symbol))?;
-        if DeskMarket::from_symbol_type(&current.symbol_type) == market {
+        crate::data::trade_store::symbols_for_market(&self.exchange, self.market_type, &infos)
+    }
+
+    /// Move to a symbol of the pane's product when the saved one belongs to
+    /// another product.
+    ///
+    /// A layout written before the desk filtered by product can hold
+    /// `binance` + `spot` + `BTC/USDT:USDT`. The desk repairs that in memory
+    /// instead of trading the wrong market; when the venue has no symbol in the
+    /// pane's product the symbol is left alone and
+    /// [`ExecutionPanel::product_unavailable`] explains why nothing is shown.
+    fn reconcile_symbol(&mut self) -> bool {
+        let infos = GatewayRegistry::global().symbol_infos(&self.exchange);
+        match crate::data::trade_store::symbol_for_market(
+            &self.exchange,
+            self.market_type,
+            &self.symbol,
+            &infos,
+        ) {
+            Some(symbol) if symbol != self.symbol => {
+                self.symbol = symbol;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Why the desk cannot show the pane's product, or `None` when it can.
+    ///
+    /// Read from the cached check (see [`ExecutionPanel::refresh_product_problem`])
+    /// so rendering never touches the symbol catalog.
+    pub fn product_unavailable(&self) -> Option<&str> {
+        self.product_problem.as_deref()
+    }
+
+    /// The venue does not advertise the pane's product at all.
+    ///
+    /// Pure contract check: no catalog, no allocation beyond the message.
+    fn contract_problem(&self) -> Option<String> {
+        if crate::data::products::advertised(&self.exchange).is_none()
+            || crate::data::products::advertises(&self.exchange, self.product())
+        {
             return None;
         }
-        infos
-            .iter()
-            .find(|info| DeskMarket::from_symbol_type(&info.symbol_type) == market)
-            .map(|info| info.symbol.clone())
+        Some(format!(
+            "{} does not offer {}. Pick a product this venue trades in the pane's Type \
+             menu (module settings).",
+            crate::data::products::exchange_display_name(&self.exchange),
+            self.market_type.product_label(&self.exchange, &self.symbol),
+        ))
+    }
+
+    /// Recompute [`ExecutionPanel::product_problem`].
+    ///
+    /// A venue that trades the product but has no symbol in it is only
+    /// detectable from the loaded catalog, which is cloned — so this is called
+    /// on venue/product changes and, from the ticker, only until the catalog has
+    /// been seen once.
+    fn refresh_product_problem(&mut self) {
+        self.catalog_seen = GatewayRegistry::global().symbols_loaded(&self.exchange);
+        self.product_problem = self.contract_problem().or_else(|| {
+            if self.catalog_seen && self.symbols_for_product().is_empty() {
+                Some(format!(
+                    "There is no {} symbol to trade here. Pick another Type or venue in the \
+                     pane's module settings.",
+                    self.market_type.product_label(&self.exchange, &self.symbol),
+                ))
+            } else {
+                None
+            }
+        });
     }
 
     fn calculate_liquidation(&self, entry: f64) -> f64 {
@@ -535,6 +641,13 @@ impl ExecutionPanel {
         cx.notify();
     }
 
+    /// Switch venue and keep the pane's product.
+    ///
+    /// The product comes from the pane (`market_type`), never from the venue:
+    /// a `spot` pane that switches to `binance` stays on spot and keeps only a
+    /// spot symbol. When the new venue has no instrument in the pane's product,
+    /// the symbol is left alone and [`ExecutionPanel::product_unavailable`]
+    /// explains the empty state instead of substituting another product.
     pub fn switch_exchange(&mut self, new_exchange: String, cx: &mut Context<Self>) {
         self.exchange = new_exchange.clone();
         self.limit_price = None;
@@ -546,21 +659,12 @@ impl ExecutionPanel {
         // Allow a fresh request even if the previous venue's request is still
         // in flight; its result is discarded by the exchange check below.
         self.live_balance_loading = false;
-        // Derived from the product matrix: never offers a product the
-        // catalog does not advertise, and offers MARGIN only where the
-        // venue exposes a margin account.
-        let available_markets = DeskMarket::desk_markets_for(&new_exchange);
-        if !available_markets.contains(&self.market_type) {
-            self.market_type = available_markets[0];
-        }
         if self.market_type == DeskMarket::Spot {
             self.leverage = 1;
             self.side = Side::Long;
         }
-        let symbols = GatewayRegistry::global().symbols(&new_exchange);
-        if !symbols.is_empty() && !symbols.contains(&self.symbol) {
-            self.symbol = symbols[0].clone();
-        }
+        self.reconcile_symbol();
+        self.refresh_product_problem();
         // Refresh after the symbol update so the request uses the new venue's
         // quote currency and account type.
         if self.is_live_mode {
@@ -839,8 +943,8 @@ impl ExecutionPanel {
         // Enforce live trading prerequisites: configured API key
         if mode == TradingMode::Live && !api_management::has_credential(&self.exchange) {
             toast::validation(format!(
-                "LIVE ORDER BLOCKED: No API key for exchange '{}'. Add API credentials in Settings -> API Keys to enable live execution.",
-                self.exchange.to_uppercase()
+                "LIVE ORDER BLOCKED: No API key for {}. Add API credentials in Settings -> API Keys to enable live execution.",
+                crate::data::products::exchange_display_name(&self.exchange)
             ))
             .error()
             .push(window, cx);
@@ -951,7 +1055,7 @@ impl ExecutionPanel {
                 };
                 toast::order(format!(
                     "{mode_prefix} [{}] {}: {type_str} {side_str} {} {base} @ ${} (Notional: ${:.2})",
-                    self.market_type.label(),
+                    self.market_type.product_label(&self.exchange, &self.symbol),
                     order.status,
                     Self::fmt_size(order.quantity),
                     Self::fmt_price(exec_price),
@@ -966,9 +1070,12 @@ impl ExecutionPanel {
                 } else {
                     "PAPER"
                 };
-                toast::order(format!("[{mode_str} · {}] {err}", self.market_type.label()))
-                    .error()
-                    .push(window, cx);
+                toast::order(format!(
+                    "[{mode_str} · {}] {err}",
+                    self.market_type.product_label(&self.exchange, &self.symbol)
+                ))
+                .error()
+                .push(window, cx);
             }
         }
         cx.notify();
@@ -1199,6 +1306,40 @@ impl Render for ExecutionPanel {
                 );
         }
 
+        // The pane's product is the desk's product. When the venue cannot serve
+        // it, say so instead of showing another product's market.
+        let product_problem = self.product_unavailable().map(str::to_string);
+        if let Some(reason) = product_problem {
+            return v_flex()
+                .size_full()
+                .overflow_hidden()
+                .bg(c.background)
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2()
+                        .max_w(px(360.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.foreground)
+                                .child("Product unavailable"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c.foreground)
+                                .child(self.venue_label()),
+                        )
+                        .child(div().text_xs().text_color(c.muted_foreground).child(reason)),
+                );
+        }
+
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -1322,7 +1463,7 @@ impl Render for ExecutionPanel {
                                                         .success()
                                                         .push(window, cx);
                                                 } else {
-                                                    toast::system(format!("Switched to LIVE Mode (WARNING: No API key for {}. Go to Settings -> API Keys)", this.exchange.to_uppercase()))
+                                                    toast::system(format!("Switched to LIVE Mode (WARNING: No API key for {}. Go to Settings -> API Keys)", crate::data::products::exchange_display_name(&this.exchange)))
                                                         .warning()
                                                         .push(window, cx);
                                                 }
@@ -1367,7 +1508,10 @@ impl Render for ExecutionPanel {
             .child({
                 let is_spot = self.market_type == DeskMarket::Spot;
 
-                // 0. Explicit venue account type (spot / margin / futures)
+                // 0. What is actually traded: the venue and the product the
+                // pane's `Type` selected. Read-only on purpose — the product is
+                // the pane's, so it cannot be changed from the desk, and the
+                // desk cannot display a market the pane settings did not pick.
                 let market_row = h_flex()
                     .w_full()
                     .gap_1()
@@ -1378,63 +1522,14 @@ impl Render for ExecutionPanel {
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(c.muted_foreground)
-                            .child("MARKET"),
+                            .child("VENUE"),
                     )
-                    .children(
-                        DeskMarket::desk_markets_for(&self.exchange)
-                            .into_iter()
-                            .map(|market| {
-                                let active = self.market_type == market;
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("market-{}", market.as_str()).into(),
-                                    ))
-                                    .px_2()
-                                    .py(px(1.5))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if active { c.primary } else { c.border })
-                                    .bg(if active {
-                                        c.primary
-                                    } else {
-                                        c.muted.opacity(0.35)
-                                    })
-                                    .text_color(if active {
-                                        c.primary_foreground
-                                    } else {
-                                        c.muted_foreground
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .hover(move |s| {
-                                        if active {
-                                            s.bg(c.primary_hover)
-                                                .border_color(c.primary_hover)
-                                                .text_color(c.primary_foreground)
-                                        } else {
-                                            s.bg(c.muted.opacity(0.55))
-                                                .border_color(c.border)
-                                                .text_color(c.foreground)
-                                        }
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if this.market_type != market {
-                                                this.set_market_type(market);
-                                                if let Some(symbol) = this.symbol_for_market(market) {
-                                                    this.switch_symbol(symbol, cx);
-                                                }
-                                                this.persist_market_type(cx);
-                                                if this.is_live_mode {
-                                                    this.refresh_live_balance(cx);
-                                                }
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                    .child(market.label())
-                            }),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.foreground)
+                            .child(self.venue_label()),
                     );
 
                 // 1. Order Execution Type Row (Exchange Segmented Control)

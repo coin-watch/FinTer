@@ -538,6 +538,37 @@ pub fn exchange_label(id: &str) -> Option<&'static str> {
     catalog(id).map(|entry| entry.label)
 }
 
+/// The venue's display name, never the raw catalog id.
+///
+/// A venue outside the catalog keeps its own spelling rather than being shown
+/// as a lowercase adapter id: `kucoin` → `Kucoin`, `binance` → `Binance`.
+pub fn exchange_display_name(id: &str) -> String {
+    match exchange_label(id) {
+        Some(label) => label.to_string(),
+        None => {
+            let trimmed = id.trim();
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Display text for one `exchange × product`, e.g. `Binance · USD-M Futures`.
+///
+/// The product half is the catalog's own label ([`ExchangeProduct::label`]),
+/// never a generic `SPOT`/`FUTURES`: a USD-M perpetual and a COIN-M contract
+/// must not read the same. When the venue has no row for the product the
+/// venue-independent [`MarketType::default_label`] is used, and the contract's
+/// name wins as soon as one exists.
+pub fn exchange_product_label(id: &str, product: MarketType) -> String {
+    let venue = exchange_display_name(id);
+    let product = product_for(id, product).map_or(product.default_label(), |row| row.label);
+    format!("{venue} · {product}")
+}
+
 /// Products `id` advertises: the catalog row, else the dedicated-derivative
 /// fallback for adapter ids the catalog reaches through `exchangeAdapterId`.
 ///
@@ -582,6 +613,16 @@ fn is_dated_symbol(symbol: &str) -> bool {
         return false;
     };
     suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_digit())
+}
+
+/// True when the symbol's shape names a derivative: a `:settle` suffix
+/// (`BTC/USDT:USDT`) or a `-YYMMDD` expiry (`BTC/USD-250926`).
+///
+/// The compiled symbol fallback ([`crate::data::models::SymbolInfo::from_symbol`])
+/// types every symbol `spot`, so a row whose shape is a derivative must not be
+/// offered to a spot pane on the strength of that default.
+pub fn is_derivative_symbol(symbol: &str) -> bool {
+    symbol.contains(':') || is_dated_symbol(symbol.trim())
 }
 
 fn settle_is_base(symbol: &str) -> bool {
@@ -752,6 +793,26 @@ impl ModuleKind {
         }
     }
 
+    /// One-line description of what the module shows, for menus and the
+    /// empty-pane module selector.
+    ///
+    /// It lives next to the label so the module list stays single-source: the
+    /// selector renders these, and no other module list may carry its own copy.
+    pub const fn description(self) -> &'static str {
+        match self {
+            ModuleKind::Chart => "Candlestick & technical indicators",
+            ModuleKind::OrderBook => "Level 2 market depth & ladder",
+            ModuleKind::TradeTape => "Real-time executed market tape",
+            ModuleKind::Ticker => "Live price, stats & sparkline",
+            ModuleKind::Watchlist => "Multi-symbol real-time price tracker",
+            ModuleKind::MarketCap => "Crypto capitalization heatmap & table",
+            ModuleKind::Execution => "Size and place paper or live orders",
+            ModuleKind::Positions => "Open positions and unrealized P&L",
+            ModuleKind::Alerts => "Price alerts for an exchange & symbol",
+            ModuleKind::History => "Order-book and trade replay",
+        }
+    }
+
     /// Whether `module`'s data depends on the product family, so the pane
     /// settings popup offers a `Type` section for it.
     ///
@@ -791,6 +852,8 @@ pub enum PaneModule {
         id: &'static str,
         /// Menu text.
         label: &'static str,
+        /// One-line description for the empty-pane selector.
+        description: &'static str,
     },
 }
 
@@ -808,6 +871,15 @@ impl PaneModule {
         match self {
             PaneModule::Kind(kind) => kind.label(),
             PaneModule::Agnostic { label, .. } => label,
+        }
+    }
+
+    /// One-line description shown under the label by the empty-pane module
+    /// selector (and by any other list that wants more than a name).
+    pub const fn description(self) -> &'static str {
+        match self {
+            PaneModule::Kind(kind) => kind.description(),
+            PaneModule::Agnostic { description, .. } => description,
         }
     }
 
@@ -837,6 +909,11 @@ impl PaneModule {
 /// `marketcap`, `alerts` and `history` are [`ModuleKind`]s without a product
 /// dependency; `newsfeed`, `feargreed`, `time` and `agent` are product-agnostic
 /// modules that deliberately have no `ModuleKind` at all.
+///
+/// This is the **only** module list: the pane settings popup, the empty-pane
+/// selector and the agent-facing inventory
+/// ([`crate::data::pane_layout::module_types`]) all render it. Adding a module
+/// means adding one entry here.
 pub const PANE_MODULES: &[PaneModule] = &[
     PaneModule::Kind(ModuleKind::Chart),
     PaneModule::Kind(ModuleKind::Ticker),
@@ -851,18 +928,22 @@ pub const PANE_MODULES: &[PaneModule] = &[
     PaneModule::Agnostic {
         id: "newsfeed",
         label: "Newsfeed",
+        description: "Real-time crypto & market news",
     },
     PaneModule::Agnostic {
         id: "feargreed",
         label: "Fear and Greed Index",
+        description: "Crypto market sentiment index",
     },
     PaneModule::Agnostic {
         id: "time",
         label: "Time",
+        description: "Multi-timezone market clocks",
     },
     PaneModule::Agnostic {
         id: "agent",
         label: "AI Agent",
+        description: "Market analysis, layout & workspace control",
     },
 ];
 
@@ -1351,6 +1432,86 @@ mod tests {
                 entry.id()
             );
         }
+    }
+
+    /// Every module carries the one-line description the empty-pane selector
+    /// renders, so no list has to keep its own copy of the copy.
+    #[test]
+    fn every_module_has_a_description() {
+        for module in PANE_MODULES {
+            let description = module.description();
+            assert!(
+                !description.trim().is_empty(),
+                "{} has no description",
+                module.id()
+            );
+            assert!(
+                !description.contains(concat!(".", "svg")),
+                "{} describes an image instead of itself",
+                module.id()
+            );
+            assert_eq!(description, module.description());
+        }
+        // The product modules take their description from the kind, so the two
+        // can never drift apart.
+        for kind in ModuleKind::ALL {
+            assert_eq!(
+                PaneModule::Kind(kind).description(),
+                kind.description(),
+                "{}",
+                kind.as_str()
+            );
+        }
+    }
+
+    /// The user-facing product name comes from the contract, so two derivative
+    /// families of the same venue never read the same.
+    #[test]
+    fn product_labels_come_from_the_contract() {
+        assert_eq!(
+            exchange_product_label("binance", MarketType::Spot),
+            "Binance · Spot"
+        );
+        assert_eq!(
+            exchange_product_label("binance", MarketType::Swap),
+            "Binance · USD-M Futures"
+        );
+        assert_eq!(
+            exchange_product_label("binance", MarketType::Future),
+            "Binance · COIN-M Futures"
+        );
+        assert_eq!(
+            exchange_product_label("binanceusdm", MarketType::Future),
+            "Binance USD-M Futures · USD-M Dated Futures"
+        );
+        // A dedicated adapter reached through `exchangeAdapterId` keeps its
+        // catalog label rather than its id.
+        assert_eq!(
+            exchange_product_label("krakenfutures", MarketType::Swap),
+            "Kraken Futures · Perpetual"
+        );
+        // A venue outside the catalog is capitalised, never left as a raw id.
+        assert_eq!(
+            exchange_product_label("kucoin", MarketType::Spot),
+            "Kucoin · Spot"
+        );
+        // The venue's own name is used wherever a venue is displayed.
+        assert_eq!(exchange_display_name("binance"), "Binance");
+        assert_eq!(
+            exchange_display_name("BINANCEUSDM"),
+            "Binance USD-M Futures"
+        );
+    }
+
+    /// Derivative symbols are recognisable from their shape, because the
+    /// compiled catalog types every symbol `spot`.
+    #[test]
+    fn derivative_symbols_are_recognised_by_shape() {
+        assert!(is_derivative_symbol("BTC/USDT:USDT"));
+        assert!(is_derivative_symbol("BTC/USD:BTC"));
+        assert!(is_derivative_symbol("BTC/USD-250926"));
+        assert!(!is_derivative_symbol("BTC/USDT"));
+        assert!(!is_derivative_symbol("BTC-USD"));
     }
 
     /// Only the modules whose data depends on the product family get a `Type`

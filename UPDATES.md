@@ -4,6 +4,45 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Module names in text, and a desk that trades the pane's product
+
+Module-type components no longer carry icons. The empty-pane selector, the
+`Module Type` menu and the module list name modules in text only: the selector's
+32px icon tile and the 13px icon in its compact list are gone, and the
+hardcoded twelve-entry array that fed them is deleted. That array was a fourth
+copy of the module list and had already drifted — it had no `agent`, `alerts` or
+`history`, so those modules could not be added from an empty pane. The selector
+now renders `products::PANE_MODULES`, and the one-line descriptions moved next
+to the module list (`ModuleKind::description`, `PaneModule::description`) instead
+of living in a parallel array. Every advertised module, AI Agent included, is
+selectable from an empty pane; sidebar, title-bar and panel-toolbar icons are
+unchanged.
+
+Venues are named by the product contract, not by their adapter id. The pane
+title, the settings `Exchange` list and the trade desk read `Binance` and
+`Binance USD-M Futures` where they used to print `BINANCE` and `BINANCEUSDM`
+(a venue outside the catalog keeps its own spelling, capitalised). The trade
+desk's header names the venue **and** the product it is trading —
+`Binance · USD-M Futures`, `Kraken · Spot` — from
+`products::ExchangeProduct::label`, so a USD-M perpetual and a COIN-M contract
+never read the same. `DeskMarket::label`'s generic `SPOT`/`MARGIN`/`FUTURES`
+strings are gone; the persisted `spot`/`margin`/`futures` names are unchanged.
+
+The desk's product is the **pane's** product: it is the `market_type` the
+settings `Type` section writes, and the desk has no product switch of its own
+any more. The old `MARKET` chip row built its chips from the exchange alone, so
+a `binance` + `spot` pane rendered a `FUTURES` chip and could jump to a futures
+symbol; it is now a read-only `VENUE` line. Symbol choice is filtered by product
+(`trade_store::symbols_for_market` / `symbol_for_market` /
+`desk_market_for_symbol`, the same rule the settings `Symbol` menu uses), so
+switching venue or restoring a pane never resolves `BTC/USDT:USDT` for a spot
+desk, and a saved symbol from another product is repaired rather than traded.
+When the venue does not trade the pane's product, or its loaded catalog has no
+symbol in it, the desk shows an empty state that says so instead of substituting
+another product's market. The compiled symbol fallback types every symbol
+`spot`, so derivative-shaped rows (`BTC/USDC:USDC`, `BTC/USD-250926`) are
+classified by shape.
+
 ## The Agent is a pane module again
 
 The workspace Agent is a normal pane module again, and the floating workspace

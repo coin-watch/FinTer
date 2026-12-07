@@ -313,14 +313,33 @@ pub(super) fn update_pane_config(
     });
 }
 
-fn update_exchange_config(pane_id: String, exchange: String, window: &mut Window, cx: &mut App) {
+/// Apply a venue change from the pane settings popup.
+///
+/// The pane's current product is kept when the new venue trades it, so changing
+/// venue does not silently move the pane to another product; only a venue that
+/// cannot serve it falls back to the venue's own default, and the symbol always
+/// comes from the product the pane ends up on.
+fn update_exchange_config(
+    pane_id: String,
+    exchange: String,
+    current_market: crate::data::trade_store::DeskMarket,
+    current_symbol: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.defer(cx, move |_window, cx| {
         use crate::data::trade_store::DeskMarket;
-        let market_type = DeskMarket::default_for_exchange(&exchange);
+        let market_type = if DeskMarket::desk_markets_for(&exchange).contains(&current_market) {
+            current_market
+        } else {
+            DeskMarket::default_for_exchange(&exchange)
+        };
+        // Never borrow another product's symbol: when this product has none the
+        // pane keeps its symbol and the desk reports the empty state.
         let symbol = symbol_choices_for_market(&exchange, market_type)
             .into_iter()
             .next()
-            .unwrap_or_else(|| "BTC/USDT".to_string());
+            .unwrap_or(current_symbol);
         let mut config = serde_json::Map::new();
         config.insert("exchange".to_string(), serde_json::Value::String(exchange));
         config.insert("symbol".to_string(), serde_json::Value::String(symbol));
@@ -460,18 +479,36 @@ fn menu_module_type_section(mut menu: PopupMenu, pane_id: &str, current_type: &s
 }
 
 /// `Exchange`: the venue the pane feeds from.
-fn menu_exchange_section(mut menu: PopupMenu, pane_id: &str, current_exchange: &str) -> PopupMenu {
+///
+/// Rows are labelled with the catalog's name for the venue (`Binance USD-M
+/// Futures`), never with the raw adapter id (`BINANCEUSDM`), so the venue reads
+/// the same here, in the pane title and in the trade desk.
+fn menu_exchange_section(
+    mut menu: PopupMenu,
+    pane_id: &str,
+    current_exchange: &str,
+    current_market: crate::data::trade_store::DeskMarket,
+    current_symbol: &str,
+) -> PopupMenu {
     menu = menu.separator().label("Exchange");
     for exchange in exchange_choices() {
         let pane_id = pane_id.to_string();
         let selected = current_exchange == exchange;
         let exchange_id = exchange.clone();
-        let label = exchange.to_uppercase();
+        let current_symbol = current_symbol.to_string();
+        let label = crate::data::products::exchange_display_name(&exchange);
         menu = menu.item(
             gpui_component::menu::PopupMenuItem::new(label)
                 .checked(selected)
                 .on_click(move |_event, window, cx| {
-                    update_exchange_config(pane_id.clone(), exchange_id.clone(), window, cx);
+                    update_exchange_config(
+                        pane_id.clone(),
+                        exchange_id.clone(),
+                        current_market,
+                        current_symbol.clone(),
+                        window,
+                        cx,
+                    );
                 }),
         );
     }
@@ -518,6 +555,9 @@ fn menu_product_type_section(
 }
 
 /// `Symbol`: the instrument, already filtered by the caller's market selection.
+///
+/// An empty list is shown as an empty list: the venue has no symbol in the
+/// pane's product, and offering another product's symbols would be a lie.
 fn menu_symbol_section(
     mut menu: PopupMenu,
     pane_id: &str,
@@ -525,6 +565,12 @@ fn menu_symbol_section(
     symbols: Vec<String>,
 ) -> PopupMenu {
     menu = menu.label("Symbol");
+    if symbols.is_empty() {
+        menu = menu.item(
+            gpui_component::menu::PopupMenuItem::new("No symbol in this product").disabled(true),
+        );
+        return menu;
+    }
     for symbol in symbols {
         let pane_id = pane_id.to_string();
         let selected = current_symbol == symbol;
@@ -717,27 +763,19 @@ fn symbol_choices_for_menu(exchange: &str, _current_symbol: &str) -> Vec<String>
     symbol_choices(exchange)
 }
 
+/// Symbols of `exchange` that belong to `market_type`.
+///
+/// Filtering is [`crate::data::trade_store::symbols_for_market`], the same rule
+/// the trade desk applies, so the menu cannot offer a futures symbol to a spot
+/// pane. An empty result is honest — the venue has no instrument in that
+/// product — and is never padded with another product's symbols.
 fn symbol_choices_for_market(
     exchange: &str,
     market_type: crate::data::trade_store::DeskMarket,
 ) -> Vec<String> {
-    use crate::data::trade_store::DeskMarket;
     let exchange = api_exchange_id(exchange);
-    // Dedicated futures venues may not have rich symbol metadata loaded yet.
-    if DeskMarket::is_dedicated_futures_exchange(&exchange) {
-        return symbol_choices(&exchange);
-    }
     let infos = crate::data::gateway_registry::GatewayRegistry::global().symbol_infos(&exchange);
-    let filtered: Vec<String> = infos
-        .iter()
-        .filter(|info| DeskMarket::from_symbol_type(&info.symbol_type) == market_type)
-        .map(|info| info.symbol.clone())
-        .collect();
-    if filtered.is_empty() {
-        symbol_choices(&exchange)
-    } else {
-        filtered
-    }
+    crate::data::trade_store::symbols_for_market(&exchange, market_type, &infos)
 }
 
 /// Title-bar text for a pane module.
@@ -1048,84 +1086,14 @@ impl PaneGridRenderer {
         height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        use crate::data::products::PANE_MODULES;
+
         let theme = cx.theme().clone();
         let colors = &theme.colors;
 
-        let modules: [(&str, &str, &str, &str); 12] = [
-            (
-                "chart",
-                "Chart",
-                "Candlestick & technical indicators",
-                "icons/chart-candlestick.svg",
-            ),
-            (
-                "ticker",
-                "Ticker",
-                "Live price, stats & sparkline",
-                "icons/trending-up.svg",
-            ),
-            (
-                "orderbook",
-                "Order Book",
-                "Level 2 market depth & ladder",
-                "icons/sort-descending.svg",
-            ),
-            (
-                "trades",
-                "Trades / Tape",
-                "Real-time executed market tape",
-                "icons/trending-up.svg",
-            ),
-            (
-                "positions",
-                "Positions",
-                "Open positions and unrealized P&L",
-                "icons/crosshair.svg",
-            ),
-            (
-                "execution",
-                "Trade Desk",
-                "Read-only order ticket preview",
-                "icons/crosshair.svg",
-            ),
-            (
-                "watchlist",
-                "Watchlist",
-                "Multi-symbol real-time price tracker",
-                "icons/star.svg",
-            ),
-            (
-                "marketcap",
-                "Market Cap",
-                "Crypto capitalization heatmap & table",
-                "icons/chart-pie.svg",
-            ),
-            (
-                "newsfeed",
-                "Newsfeed",
-                "Real-time crypto & market news",
-                "icons/message-square.svg",
-            ),
-            (
-                "time",
-                "Clock",
-                "Multi-timezone market clocks",
-                "icons/globe.svg",
-            ),
-            (
-                "feargreed",
-                "Fear & Greed",
-                "Crypto market sentiment index",
-                "icons/chart-pie.svg",
-            ),
-            (
-                "agent",
-                "AI Agent",
-                "Market analysis, layout & workspace control",
-                "icons/cpu.svg",
-            ),
-        ];
-
+        // The rows come from the single module list, so every module the pane
+        // settings offer is selectable from an empty pane.
+        //
         // Only show a grid when all of its rows fit inside the pane. Otherwise
         // use denser columns, or the dropdown for very small panes.
         let spacious_columns = if width >= 540.0 && height >= 340.0 {
@@ -1146,8 +1114,7 @@ impl PaneGridRenderer {
         };
 
         if let Some(columns) = spacious_columns {
-            let rows: Vec<Vec<(&str, &str, &str, &str)>> =
-                modules.chunks(columns).map(|row| row.to_vec()).collect();
+            let rows = PANE_MODULES.chunks(columns);
 
             let mut grid_div = div()
                 .flex_1()
@@ -1166,7 +1133,10 @@ impl PaneGridRenderer {
                     .flex_row()
                     .gap(px(6.0))
                     .w_full();
-                for (mod_id, label, desc, icon_path) in row {
+                for module in row {
+                    let mod_id = module.id();
+                    let label = module.label();
+                    let desc = module.description();
                     let target_pane_id = pane_id.to_string();
                     let mod_id_str = mod_id.to_string();
                     let card = div()
@@ -1206,23 +1176,6 @@ impl PaneGridRenderer {
                                 });
                             }
                         }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w(px(32.0))
-                                .h(px(32.0))
-
-                                .bg(colors.primary.opacity(0.12))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    gpui_component::Icon::default()
-                                        .path(icon_path)
-                                        .size(px(16.0))
-                                        .text_color(colors.primary)
-                                )
-                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1287,8 +1240,7 @@ impl PaneGridRenderer {
                 .child(grid_div)
                 .into_any_element()
         } else if let Some(columns) = compact_columns {
-            let rows: Vec<Vec<(&str, &str, &str, &str)>> =
-                modules.chunks(columns).map(|row| row.to_vec()).collect();
+            let rows = PANE_MODULES.chunks(columns);
 
             let mut list_div = div()
                 .flex_1()
@@ -1307,7 +1259,9 @@ impl PaneGridRenderer {
                     .flex_row()
                     .gap(px(3.0))
                     .w_full();
-                for (mod_id, label, _, icon_path) in row {
+                for module in row {
+                    let mod_id = module.id();
+                    let label = module.label();
                     let target_pane_id = pane_id.to_string();
                     let mod_id_str = mod_id.to_string();
                     let item = div()
@@ -1349,12 +1303,6 @@ impl PaneGridRenderer {
                             }
                         }))
                         .child(
-                            gpui_component::Icon::default()
-                                .path(icon_path)
-                                .size(px(13.0))
-                                .text_color(colors.primary)
-                        )
-                        .child(
                             div()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
@@ -1394,7 +1342,9 @@ impl PaneGridRenderer {
                 .ghost()
                 .dropdown_caret(true)
                 .dropdown_menu_with_anchor(Corner::BottomLeft, move |mut menu, _window, _cx| {
-                    for (mod_id, label, _, _) in modules {
+                    for module in PANE_MODULES {
+                        let mod_id = module.id();
+                        let label = module.label();
                         let target_pane_id = target_pane_id.clone();
                         let mod_id_str = mod_id.to_string();
                         menu = menu.item(
@@ -2070,7 +2020,7 @@ impl PaneGridRenderer {
                                                             menu = menu_timezone_section(menu, &pane_id_cfg, &current_timezone);
                                                         }
                                                         "ticker" | "orderbook" | "trades" | "tape" | "execution" | "tradedesk" => {
-                                                            menu = menu_exchange_section(menu, &pane_id_cfg, &current_exchange);
+                                                            menu = menu_exchange_section(menu, &pane_id_cfg, &current_exchange, current_market_type, &current_symbol);
                                                             if let Some(module) = module {
                                                                 menu = menu_product_type_section(menu, &pane_id_cfg, &current_exchange, module, current_market_type);
                                                             }
@@ -2078,7 +2028,7 @@ impl PaneGridRenderer {
                                                             menu = menu_symbol_section(menu, &pane_id_cfg, &current_symbol, symbols);
                                                         }
                                                         "chart" => {
-                                                            menu = menu_exchange_section(menu, &pane_id_cfg, &current_exchange);
+                                                            menu = menu_exchange_section(menu, &pane_id_cfg, &current_exchange, current_market_type, &current_symbol);
                                                             if let Some(module) = module {
                                                                 menu = menu_product_type_section(menu, &pane_id_cfg, &current_exchange, module, current_market_type);
                                                             }
@@ -2212,7 +2162,7 @@ impl PaneGridRenderer {
                                                 if !crate::data::client::is_api_url_configured() {
                                                     feed.set_error("No API service URL configured. Configure in Settings to stream data.".to_string());
                                                 }
-                                                let title = format!("{} {}", exchange.to_uppercase(), symbol);
+                                                let title = format!("{} {}", crate::data::products::exchange_display_name(&exchange), symbol);
                                                 let tf = timeframe.clone();
 
                                                 let bc = bridge_config_clone.clone();
@@ -2386,7 +2336,7 @@ impl PaneGridRenderer {
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::orderbook_feed::OrderBookFeed::new(bridge.subscribe_orderbook());
-                                                let title = format!("{} {}", exchange.to_uppercase(), symbol);
+                                                let title = format!("{} {}", crate::data::products::exchange_display_name(&exchange), symbol);
                                                 let panel = cx.new(|cx| {
                                                     let mut p = crate::components::ui::orderbook_panel::OrderBookPanel::new(feed, title, cx);
                                                     p.set_size(content_w, content_h);
@@ -2460,7 +2410,7 @@ impl PaneGridRenderer {
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::feed::TickFeed::new(bridge.subscribe_trades());
-                                                let title = format!("{} {} Trades", exchange.to_uppercase(), symbol);
+                                                let title = format!("{} {} Trades", crate::data::products::exchange_display_name(&exchange), symbol);
                                                 let sound_alerts = self.sound_alerts_enabled;
                                                 let panel = cx.new(|cx| {
                                                     let mut p = crate::components::ui::tape_panel::TapePanel::new(feed, title, cx);
@@ -2521,6 +2471,21 @@ impl PaneGridRenderer {
                                         None => true,
                                     };
                                     if needs_recreate {
+                                        // The desk trades the pane's product, so the
+                                        // symbol it opens on must belong to it. A legacy
+                                        // layout can pair `spot` with `BTC/USDT:USDT`; the
+                                        // product wins and the symbol is replaced by one
+                                        // from the same product.
+                                        let symbol = {
+                                            let infos = GatewayRegistry::global().symbol_infos(&exchange);
+                                            crate::data::trade_store::symbol_for_market(
+                                                &exchange,
+                                                market_type,
+                                                &symbol,
+                                                &infos,
+                                            )
+                                            .unwrap_or(symbol)
+                                        };
                                         let mut bridge_config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
                                         bridge_config.set_market_type(market_type);
                                         bridge_config.trades = false;
@@ -2533,7 +2498,7 @@ impl PaneGridRenderer {
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::feed::TickFeed::new(bridge.subscribe());
-                                                let title = format!("{} {} · Trade Desk", exchange.to_uppercase(), symbol);
+                                                let title = format!("{} {} · Trade Desk", crate::data::products::exchange_display_name(&exchange), symbol);
                                                 let panel = cx.new(|cx| {
                                                     let mut p = crate::components::ui::execution_panel::ExecutionPanel::new(feed, title, symbol.clone(), cx);
                                                     p.set_size(content_w, content_h);
@@ -3086,6 +3051,96 @@ mod tests {
             "Asia, Ho Chi Minh"
         );
         assert_eq!(module_title("empty", "UTC"), "Select Module");
+    }
+
+    /// Source of this file, compiled in so the checks below need no filesystem.
+    const RENDERER_SOURCE: &str = include_str!("renderer.rs");
+
+    /// Source of one method or function in this file, up to the next one.
+    fn source_of(item_start: &str) -> &'static str {
+        let start = RENDERER_SOURCE
+            .find(item_start)
+            .unwrap_or_else(|| panic!("{item_start} is missing from the renderer"));
+        let rest = &RENDERER_SOURCE[start + item_start.len()..];
+        // Methods sit four spaces deep inside their `impl`, free functions at
+        // the file root; either way the next declaration ends this one.
+        let end = rest
+            .find("\n    fn ")
+            .or_else(|| rest.find("\nfn "))
+            .unwrap_or(rest.len());
+        &RENDERER_SOURCE[start..start + item_start.len() + end]
+    }
+
+    /// Requirement: an empty pane offers every module, including the three the
+    /// old hardcoded array had dropped (`agent`, `alerts`, `history`).
+    #[test]
+    fn empty_pane_selector_covers_every_module() {
+        use crate::data::products::PANE_MODULES;
+
+        let selector = source_of("fn render_placeholder_selector");
+        assert!(
+            selector.contains("PANE_MODULES"),
+            "the selector must render the single module list"
+        );
+        assert!(
+            selector.matches("PANE_MODULES").count() >= 3,
+            "each layout (grid, list, dropdown) renders the list"
+        );
+        for module in PANE_MODULES {
+            assert!(
+                !selector.contains(&format!("\"{}\"", module.id())),
+                "{} must come from PANE_MODULES, not a local id",
+                module.id()
+            );
+            assert!(!module.label().is_empty());
+            assert!(
+                !module.description().is_empty(),
+                "{} needs the selector's one-line description",
+                module.id()
+            );
+        }
+        for id in ["agent", "alerts", "history"] {
+            assert!(
+                PANE_MODULES.iter().any(|module| module.id() == id),
+                "{id} must be selectable from an empty pane"
+            );
+        }
+        let agent = PANE_MODULES
+            .iter()
+            .find(|module| module.id() == "agent")
+            .expect("agent is listed");
+        assert_eq!(agent.label(), "AI Agent");
+    }
+
+    /// Requirement: module-type components name modules in text, with no icon.
+    ///
+    /// A grep-style check over the compiled source: the empty-pane selector and
+    /// the module-type menu may not reference an icon path or an `Icon`, and the
+    /// module list carries no icon column at all.
+    #[test]
+    fn module_type_components_have_no_icons() {
+        for (name, source) in [
+            (
+                "empty-pane selector",
+                source_of("fn render_placeholder_selector"),
+            ),
+            ("module-type menu", source_of("fn menu_module_type_section")),
+        ] {
+            assert!(
+                !source.contains("icons/"),
+                "{name} still references an icon path"
+            );
+            assert!(!source.contains("Icon::"), "{name} still renders an Icon");
+        }
+        let module_list = include_str!("../../../data/products.rs");
+        assert!(
+            !module_list.contains(concat!(".", "svg")),
+            "the module list must not carry image paths"
+        );
+        assert!(
+            !module_list.to_lowercase().contains("icon"),
+            "modules are described by label and description only"
+        );
     }
 
     #[test]
