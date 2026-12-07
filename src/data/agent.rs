@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::data::models::OhlcvCandle;
 use crate::data::trade_store::{
-    self, MarketType, TradeOrder, TradeOrderType, TradeSide, TradeStore, TradingMode,
+    self, DeskMarket, TradeOrder, TradeOrderType, TradeSide, TradeStore, TradingMode,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -988,7 +988,7 @@ pub struct TradeActionResult {
 impl TradeActionResult {
     fn from_order(action: &str, order: &TradeOrder) -> Self {
         let side = match (order.market_type, order.side) {
-            (MarketType::Spot, TradeSide::Short) => "sell",
+            (DeskMarket::Spot, TradeSide::Short) => "sell",
             (_, TradeSide::Long) => "buy",
             (_, TradeSide::Short) => "sell",
         };
@@ -1078,7 +1078,7 @@ pub fn execute_trade_directive(action: &TradeAction) -> Result<TradeActionResult
                 Some(raw) if raw.eq_ignore_ascii_case("limit") => TradeOrderType::Limit,
                 _ => TradeOrderType::Market,
             };
-            let market_type = MarketType::from_str(market_type.as_deref().unwrap_or("futures"));
+            let market_type = DeskMarket::from_str(market_type.as_deref().unwrap_or("futures"));
             let mode = parse_trading_mode(mode.as_deref());
             let margin = margin.ok_or_else(|| anyhow!("Trade directive requires a margin."))?;
             let leverage = leverage.unwrap_or(1.0).max(1.0).round() as u32;
@@ -1096,7 +1096,7 @@ pub fn execute_trade_directive(action: &TradeAction) -> Result<TradeActionResult
                     })?,
             };
 
-            let result = if market_type == MarketType::Spot && side == TradeSide::Short {
+            let result = if market_type == DeskMarket::Spot && side == TradeSide::Short {
                 // Spot sells dispose of an existing holding; the quote amount is
                 // converted to base quantity at the execution price.
                 let quantity = margin / exec_price;

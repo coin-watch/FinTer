@@ -58,6 +58,18 @@ Studies route to the main chart or to their own resizable sub-pane.
 
 The **Depth of Market** pane renders the live order book, and the **Time & Sales** pane streams executed trades. Both are standalone panes backed by the gateway's `orderbook` and `trades` subscriptions, with reconnect and staleness handling; neither depends on the chart.
 
+### Exchanges and products
+
+The exchange catalog comes from the backend's `/api/v1/exchanges`, which
+advertises a product matrix per venue: `spot`, `swap` (perpetual) and `future`
+(dated). FinTer mirrors that matrix in `src/data/products.rs` so it can offer the
+right products before the catalog loads and pin them in tests. Two things that
+look like products are not: **margin** is an account mode the trade desk selects
+next to a spot product, and **paper/live** is an execution mode. The same module
+also answers which pane modules can serve a product, so a venue that publishes no
+COIN-M replay history reports its COIN-M markets as live-only instead of
+replaying them as USD-M.
+
 ## Quick start
 
 **Requirements:** a stable Rust toolchain with Cargo, plus the platform libraries GPUI needs.

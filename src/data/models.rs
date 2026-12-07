@@ -107,6 +107,11 @@ impl ExchangeInfo {
 }
 
 /// A market product family advertised by the exchange catalog.
+///
+/// This is the wire shape of one `EXCHANGE_MARKETS` row: `type` is the contract
+/// product name (`spot`/`swap`/`future`) and `history` is its replay flag. The
+/// field stays a free-form string on the wire (`/api/v1/exchanges` is not ours
+/// to rename); type it at the boundary with [`MarketInfo::product`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MarketInfo {
     #[serde(default)]
@@ -146,6 +151,22 @@ impl MarketInfo {
             self.label = self.value.to_uppercase();
         }
         self
+    }
+
+    /// Typed product family, or `None` when the payload names something the
+    /// contract does not define (e.g. a legacy `margin` row).
+    pub fn product(&self) -> Option<crate::data::products::MarketType> {
+        crate::data::products::MarketType::from_str(&self.market_type)
+    }
+
+    /// Wire row for a matrix entry from [`crate::data::products`].
+    pub fn from_product(entry: crate::data::products::ExchangeProduct) -> Self {
+        Self::new(
+            entry.product.as_str(),
+            entry.label,
+            entry.product.as_str(),
+            entry.history,
+        )
     }
 }
 

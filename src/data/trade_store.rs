@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::data::products;
+
 pub fn normalize_symbol(s: &str) -> String {
     let s = s.trim();
     let after_colon = s.split(':').last().unwrap_or(s);
@@ -20,63 +22,6 @@ pub fn symbol_matches(a: &str, b: &str) -> bool {
     na == nb
 }
 
-fn is_dated_symbol(symbol: &str) -> bool {
-    let Some((_, suffix)) = symbol.rsplit_once('-') else {
-        return false;
-    };
-    suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_digit())
-}
-
-fn settle_is_base(symbol: &str) -> bool {
-    let Some((base, settle)) = symbol.split_once(':') else {
-        return false;
-    };
-    let base_currency = base.split('/').next().unwrap_or("");
-    let settle_currency = settle.split('-').next().unwrap_or("");
-    !settle_currency.is_empty() && settle_currency == base_currency
-}
-
-/// Product family the gateway infers when the client omits `type`.
-///
-/// Mirrors `inferMarketType` in the realtime-ondemand contracts: dedicated
-/// adapter ids keep their historical fallback, a bare symbol is spot, an
-/// expiry suffix is a dated future, and Binance COIN-M settles in the base
-/// currency.
-pub fn infer_catalog_market_type(exchange: &str, symbol: &str) -> &'static str {
-    let ex = exchange.trim().to_ascii_lowercase();
-    if ex.ends_with("usdm") {
-        return "swap";
-    }
-    if ex.ends_with("coinm") || ex.ends_with("futures") {
-        return "future";
-    }
-    if !symbol.contains(':') {
-        return "spot";
-    }
-    if is_dated_symbol(symbol) {
-        return "future";
-    }
-    if ex == "binance" && settle_is_base(symbol) {
-        return "future";
-    }
-    "swap"
-}
-
-/// Catalog type for an explicit futures selection.
-///
-/// The execution desk's `Futures` means the venue's perpetual/linear product
-/// unless the symbol itself names a dated or COIN-M contract.
-fn futures_catalog_market_type(exchange: &str, symbol: &str) -> &'static str {
-    let ex = exchange.trim().to_ascii_lowercase();
-    if ex.ends_with("coinm") || is_dated_symbol(symbol) {
-        return "future";
-    }
-    if ex == "binance" && settle_is_base(symbol) {
-        return "future";
-    }
-    "swap"
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TradingMode {
     Paper,
@@ -92,102 +37,122 @@ impl TradingMode {
     }
 }
 
-/// How the selected venue is traded.
+/// Desk market selection: a catalog product plus an explicit account mode.
 ///
-/// The desk keeps this explicit instead of inferring it from the exchange id:
-/// unified venues (Bybit, OKX, Binance) can expose more than one account type,
-/// and spot orders must not be treated as leveraged positions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+/// This is **not** the catalog product axis — see
+/// [`crate::data::products::MarketType`]. The desk needs one selector for
+/// "what am I trading", so it flattens a product together with the margin
+/// account capability:
+///
+/// | variant | means |
+/// | --- | --- |
+/// | `Spot` | spot product, cash account |
+/// | `Margin` | spot product, margin account ([`products::AccountMode::Margin`]) |
+/// | `Futures` | derivative product (perpetual or dated) |
+///
+/// Which variants a venue offers comes from the single product matrix
+/// ([`DeskMarket::desk_markets_for`]): a product the catalog does not advertise
+/// is never offered, and `Margin` shows up only for venues that expose a margin
+/// account. The lowercase names are persisted in layout files, so they must not
+/// change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum MarketType {
+pub enum DeskMarket {
+    #[default]
     Spot,
     Margin,
     Futures,
 }
 
-impl Default for MarketType {
-    fn default() -> Self {
-        MarketType::Spot
-    }
-}
-
-impl MarketType {
+impl DeskMarket {
     pub fn as_str(self) -> &'static str {
         match self {
-            MarketType::Spot => "spot",
-            MarketType::Margin => "margin",
-            MarketType::Futures => "futures",
+            DeskMarket::Spot => "spot",
+            DeskMarket::Margin => "margin",
+            DeskMarket::Futures => "futures",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            MarketType::Spot => "SPOT",
-            MarketType::Margin => "MARGIN",
-            MarketType::Futures => "FUTURES",
+            DeskMarket::Spot => "SPOT",
+            DeskMarket::Margin => "MARGIN",
+            DeskMarket::Futures => "FUTURES",
         }
     }
 
+    /// Parse a persisted desk selection (a layout's `market_type`).
     pub fn from_str(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "margin" => MarketType::Margin,
-            "futures" | "future" | "swap" | "perpetual" => MarketType::Futures,
-            _ => MarketType::Spot,
-        }
+        DeskMarket::from_symbol_type(value)
     }
 
-    /// Map a gateway `SymbolInfo.symbol_type` value onto a market type.
+    /// Map a gateway `SymbolInfo.symbol_type` value onto a desk selection.
     pub fn from_symbol_type(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "margin" => MarketType::Margin,
-            "swap" | "future" | "futures" | "perpetual" => MarketType::Futures,
-            _ => MarketType::Spot,
+        if value.trim().eq_ignore_ascii_case("margin") {
+            return DeskMarket::Margin;
+        }
+        match products::MarketType::parse_gateway(value) {
+            Some(product) => DeskMarket::from_product(product),
+            None => DeskMarket::Spot,
         }
     }
 
-    /// Default market type for an exchange id when the pane has no saved value.
-    pub fn default_for_exchange(exchange: &str) -> Self {
-        let ex = exchange.trim().to_ascii_lowercase();
-        if ex.contains("usdm")
-            || ex.contains("coinm")
-            || ex.contains("futures")
-            || ex.contains("perp")
-        {
-            MarketType::Futures
-        } else {
-            MarketType::Spot
+    /// Desk selection for a catalog product: both derivative families share
+    /// `Futures`.
+    pub fn from_product(product: products::MarketType) -> Self {
+        match product {
+            products::MarketType::Spot => DeskMarket::Spot,
+            products::MarketType::Swap | products::MarketType::Future => DeskMarket::Futures,
         }
     }
 
-    /// Market types that make sense for the selected exchange id.
+    /// Account mode this selection trades.
+    pub fn account_mode(self) -> products::AccountMode {
+        match self {
+            DeskMarket::Margin => products::AccountMode::Margin,
+            DeskMarket::Spot | DeskMarket::Futures => products::AccountMode::Cash,
+        }
+    }
+
+    /// Desk selections the venue can serve, in catalog order.
     ///
-    /// Follows the CoinWatch product catalog for the eight advertised venues.
-    /// `Margin` is an execution-account capability rather than a catalog
-    /// product, so it stays alongside the advertised spot market. Dedicated
-    /// futures venues only trade futures.
-    pub fn available_for_exchange(exchange: &str) -> Vec<MarketType> {
-        let ex = exchange.trim().to_ascii_lowercase();
-        match ex.as_str() {
-            "binance" | "bitget" | "bybit" | "okx" => {
-                vec![MarketType::Spot, MarketType::Margin, MarketType::Futures]
+    /// One selection per advertised product, plus `Margin` where the venue
+    /// exposes a margin account. Never empty: an unknown venue still gets the
+    /// spot selection the gateway defaults to, and nothing else.
+    pub fn desk_markets_for(exchange: &str) -> Vec<DeskMarket> {
+        let margin_account =
+            products::account_modes_for(exchange).contains(&products::AccountMode::Margin);
+        let mut markets: Vec<DeskMarket> = Vec::new();
+        for entry in products::products_for(exchange) {
+            match entry.product {
+                products::MarketType::Spot => {
+                    push_unique(&mut markets, DeskMarket::Spot);
+                    if margin_account {
+                        push_unique(&mut markets, DeskMarket::Margin);
+                    }
+                }
+                products::MarketType::Swap | products::MarketType::Future => {
+                    push_unique(&mut markets, DeskMarket::Futures)
+                }
             }
-            "binanceusdm" | "binancecoinm" | "krakenfutures" => vec![MarketType::Futures],
-            "hyperliquid" => vec![MarketType::Spot, MarketType::Futures],
-            "kraken" => vec![MarketType::Spot, MarketType::Margin],
-            _ if ex.contains("usdm")
-                || ex.contains("coinm")
-                || ex.contains("futures")
-                || ex.contains("perp") =>
-            {
-                vec![MarketType::Futures]
-            }
-            _ => vec![MarketType::Spot, MarketType::Margin],
         }
+        if markets.is_empty() {
+            markets.push(DeskMarket::Spot);
+        }
+        markets
     }
 
+    /// Default desk selection when the pane has no saved value.
+    pub fn default_for_exchange(exchange: &str) -> Self {
+        DeskMarket::desk_markets_for(exchange)
+            .first()
+            .copied()
+            .unwrap_or(DeskMarket::Spot)
+    }
+
+    /// True for `*usdm` / `*coinm` / `*futures` adapter ids.
     pub fn is_dedicated_futures_exchange(exchange: &str) -> bool {
-        let ex = exchange.trim().to_ascii_lowercase();
-        ex.contains("usdm") || ex.contains("coinm") || ex.contains("futures") || ex.contains("perp")
+        products::is_dedicated_derivative_adapter(exchange)
     }
 
     /// Catalog product family (`spot`, `swap`, `future`) for live and REST
@@ -197,25 +162,33 @@ impl MarketType {
     /// futures choice keeps USD-M/perpetual requests on `swap` and only uses
     /// `future` when the symbol names a dated or COIN-M contract.
     pub fn catalog_type(self, exchange: &str, symbol: &str) -> &'static str {
+        self.product(exchange, symbol).as_str()
+    }
+
+    /// Catalog product this selection requests for a symbol.
+    pub fn product(self, exchange: &str, symbol: &str) -> products::MarketType {
         match self {
-            MarketType::Spot | MarketType::Margin => "spot",
-            MarketType::Futures => futures_catalog_market_type(exchange, symbol),
+            DeskMarket::Spot | DeskMarket::Margin => products::MarketType::Spot,
+            DeskMarket::Futures => products::desk_derivative_product(exchange, symbol),
         }
     }
 
     /// CCXT `options.defaultType` / `fetch_balance` type for this market.
     pub fn ccxt_type(self, exchange: &str) -> &'static str {
-        let ex = exchange.trim().to_ascii_lowercase();
         match self {
-            MarketType::Spot => "spot",
-            // Bybit exposes margin trading through its spot/unified account;
-            // "margin" is not a valid defaultType there.
-            MarketType::Margin if ex == "bybit" => "spot",
-            MarketType::Margin => "margin",
+            DeskMarket::Spot | DeskMarket::Margin => {
+                self.account_mode().ccxt_default_type(exchange)
+            }
             // Execution stays on USD-M perpetuals. COIN-M (`future`) requires
             // an explicit pane request and is not offered by this enum.
-            MarketType::Futures => "swap",
+            DeskMarket::Futures => products::MarketType::Swap.as_str(),
         }
+    }
+}
+
+fn push_unique(markets: &mut Vec<DeskMarket>, market: DeskMarket) {
+    if !markets.contains(&market) {
+        markets.push(market);
     }
 }
 
@@ -245,7 +218,7 @@ pub struct TradeOrder {
     pub margin: f64,
     pub status: &'static str,
     pub mode: TradingMode,
-    pub market_type: MarketType,
+    pub market_type: DeskMarket,
     pub initial_mark: Option<f64>,
 }
 
@@ -260,7 +233,7 @@ pub struct DeskPosition {
     pub leverage: u32,
     pub timestamp: u64,
     pub mode: TradingMode,
-    pub market_type: MarketType,
+    pub market_type: DeskMarket,
 }
 
 pub struct TradeStore {
@@ -453,7 +426,7 @@ impl TradeStore {
     ) -> Result<TradeOrder, String> {
         self.execute_order_typed(
             mode,
-            MarketType::Futures,
+            DeskMarket::Futures,
             symbol,
             side,
             order_type,
@@ -470,7 +443,7 @@ impl TradeStore {
     pub fn execute_order_typed(
         &mut self,
         mode: TradingMode,
-        market_type: MarketType,
+        market_type: DeskMarket,
         symbol: String,
         side: TradeSide,
         order_type: TradeOrderType,
@@ -478,7 +451,7 @@ impl TradeStore {
         margin: f64,
         leverage: u32,
     ) -> Result<TradeOrder, String> {
-        if market_type == MarketType::Spot {
+        if market_type == DeskMarket::Spot {
             if side == TradeSide::Short {
                 return Err("Spot market does not support short selling.".to_string());
             }
@@ -614,7 +587,7 @@ impl TradeStore {
             margin: 0.0,
             status: if is_market { "FILLED" } else { "OPEN" },
             mode,
-            market_type: MarketType::Spot,
+            market_type: DeskMarket::Spot,
             initial_mark: self.get_mark_price(&symbol),
         };
 
@@ -635,7 +608,7 @@ impl TradeStore {
             let matches = {
                 let p = &self.positions[idx];
                 p.mode == order.mode
-                    && p.market_type == MarketType::Spot
+                    && p.market_type == DeskMarket::Spot
                     && p.side == TradeSide::Long
                     && symbol_matches(&p.symbol, &order.symbol)
             };
@@ -731,7 +704,7 @@ impl TradeStore {
 
             if should_fill {
                 order.status = "FILLED";
-                if order.market_type == MarketType::Spot && order.side == TradeSide::Short {
+                if order.market_type == DeskMarket::Spot && order.side == TradeSide::Short {
                     // Spot sells reduce an existing holding instead of opening
                     // a new short position.
                     filled_spot_sells.push(order.clone());
@@ -788,7 +761,7 @@ impl TradeStore {
             .iter()
             .filter(|p| {
                 p.mode == mode
-                    && p.market_type == MarketType::Spot
+                    && p.market_type == DeskMarket::Spot
                     && p.side == TradeSide::Long
                     && symbol_matches(&p.symbol, symbol)
             })
@@ -803,7 +776,7 @@ impl TradeStore {
             .filter(|o| {
                 o.status == "OPEN"
                     && o.mode == mode
-                    && o.market_type == MarketType::Spot
+                    && o.market_type == DeskMarket::Spot
                     && o.side == TradeSide::Short
                     && symbol_matches(&o.symbol, symbol)
             })
@@ -829,11 +802,11 @@ impl TradeStore {
 
         // A spot holding is fungible per symbol, so closing it invalidates any
         // resting sell orders that were reserving that quantity.
-        if pos.market_type == MarketType::Spot {
+        if pos.market_type == DeskMarket::Spot {
             for order in self.orders.iter_mut() {
                 if order.status == "OPEN"
                     && order.mode == pos.mode
-                    && order.market_type == MarketType::Spot
+                    && order.market_type == DeskMarket::Spot
                     && order.side == TradeSide::Short
                     && symbol_matches(&order.symbol, &pos.symbol)
                 {
@@ -1038,7 +1011,7 @@ mod tests {
         // Spot cannot be shorted.
         let short = store.execute_order_typed(
             TradingMode::Paper,
-            MarketType::Spot,
+            DeskMarket::Spot,
             "BTC/USDT".to_string(),
             TradeSide::Short,
             TradeOrderType::Market,
@@ -1051,7 +1024,7 @@ mod tests {
         // Spot must settle at 1x.
         let leveraged = store.execute_order_typed(
             TradingMode::Paper,
-            MarketType::Spot,
+            DeskMarket::Spot,
             "BTC/USDT".to_string(),
             TradeSide::Long,
             TradeOrderType::Market,
@@ -1065,7 +1038,7 @@ mod tests {
         let order = store
             .execute_order_typed(
                 TradingMode::Paper,
-                MarketType::Spot,
+                DeskMarket::Spot,
                 "BTC/USDT".to_string(),
                 TradeSide::Long,
                 TradeOrderType::Market,
@@ -1074,16 +1047,16 @@ mod tests {
                 1,
             )
             .expect("spot buy should succeed");
-        assert_eq!(order.market_type, MarketType::Spot);
+        assert_eq!(order.market_type, DeskMarket::Spot);
         assert_eq!(order.quantity, 0.02);
         assert_eq!(store.paper_balance, 99_000.0);
-        assert_eq!(store.positions[0].market_type, MarketType::Spot);
+        assert_eq!(store.positions[0].market_type, DeskMarket::Spot);
 
         // +10% move -> +$100 PnL; close returns the full notional + PnL.
         let close = store
             .close_position(&order.id, Some(55_000.0))
             .expect("spot close should succeed");
-        assert_eq!(close.market_type, MarketType::Spot);
+        assert_eq!(close.market_type, DeskMarket::Spot);
         assert_eq!(store.paper_balance, 100_100.0);
     }
 
@@ -1095,7 +1068,7 @@ mod tests {
         let buy = store
             .execute_order_typed(
                 TradingMode::Paper,
-                MarketType::Spot,
+                DeskMarket::Spot,
                 "BTC/USDT".to_string(),
                 TradeSide::Long,
                 TradeOrderType::Market,
@@ -1120,7 +1093,7 @@ mod tests {
             .expect("spot sell should succeed");
         assert_eq!(sell.status, "FILLED");
         assert_eq!(sell.side, TradeSide::Short);
-        assert_eq!(sell.market_type, MarketType::Spot);
+        assert_eq!(sell.market_type, DeskMarket::Spot);
         assert!((store.paper_balance - 99_550.0).abs() < 1e-9);
         assert!((store.spot_holding_quantity(TradingMode::Paper, "BTC/USDT") - 0.01).abs() < 1e-12);
         assert_eq!(store.positions.len(), 1);
@@ -1158,7 +1131,7 @@ mod tests {
         store
             .execute_order_typed(
                 TradingMode::Paper,
-                MarketType::Spot,
+                DeskMarket::Spot,
                 "BTC/USDT".to_string(),
                 TradeSide::Long,
                 TradeOrderType::Market,
@@ -1187,7 +1160,7 @@ mod tests {
         store
             .execute_order_typed(
                 TradingMode::Paper,
-                MarketType::Spot,
+                DeskMarket::Spot,
                 "BTC/USDT".to_string(),
                 TradeSide::Long,
                 TradeOrderType::Market,
@@ -1231,7 +1204,7 @@ mod tests {
         store
             .execute_order_typed(
                 TradingMode::Paper,
-                MarketType::Spot,
+                DeskMarket::Spot,
                 "BTC/USDT".to_string(),
                 TradeSide::Long,
                 TradeOrderType::Market,
@@ -1363,70 +1336,64 @@ mod tests {
 
     #[test]
     fn test_market_types_for_catalog_exchanges() {
+        // Derived from the product matrix, not a second hand-written table.
         for exchange in ["binance", "bitget", "bybit", "okx"] {
             assert_eq!(
-                MarketType::available_for_exchange(exchange),
-                vec![MarketType::Spot, MarketType::Margin, MarketType::Futures],
+                DeskMarket::desk_markets_for(exchange),
+                vec![DeskMarket::Spot, DeskMarket::Margin, DeskMarket::Futures],
                 "exchange={exchange}"
             );
         }
-        for exchange in ["binanceusdm", "krakenfutures"] {
+        for exchange in ["binanceusdm", "krakenfutures", "binancecoinm"] {
             assert_eq!(
-                MarketType::available_for_exchange(exchange),
-                vec![MarketType::Futures],
+                DeskMarket::desk_markets_for(exchange),
+                vec![DeskMarket::Futures],
                 "exchange={exchange}"
             );
         }
         assert_eq!(
-            MarketType::available_for_exchange("hyperliquid"),
-            vec![MarketType::Spot, MarketType::Futures]
+            DeskMarket::desk_markets_for("hyperliquid"),
+            vec![DeskMarket::Spot, DeskMarket::Futures]
         );
         assert_eq!(
-            MarketType::available_for_exchange("kraken"),
-            vec![MarketType::Spot, MarketType::Margin]
+            DeskMarket::desk_markets_for("kraken"),
+            vec![DeskMarket::Spot, DeskMarket::Margin],
+            "kraken is spot-only and keeps its margin account mode"
+        );
+        // A venue outside the catalog gets no invented product or margin mode.
+        assert_eq!(
+            DeskMarket::desk_markets_for("kucoin"),
+            vec![DeskMarket::Spot]
+        );
+        // ...nor does a venue with no product contract at all.
+        assert_eq!(
+            DeskMarket::desk_markets_for("unknownvenue"),
+            vec![DeskMarket::Spot]
         );
     }
 
     #[test]
     fn test_catalog_market_types_follow_the_symbol() {
-        assert_eq!(infer_catalog_market_type("binance", "BTC/USDT"), "spot");
         assert_eq!(
-            infer_catalog_market_type("binance", "BTC/USDT:USDT"),
+            DeskMarket::Futures.catalog_type("binance", "BTC/USDT"),
             "swap"
         );
         assert_eq!(
-            infer_catalog_market_type("binance", "BTC/USD:BTC"),
+            DeskMarket::Futures.catalog_type("binance", "BTC/USD:BTC"),
             "future"
         );
         assert_eq!(
-            infer_catalog_market_type("binance", "BTC/USDT:USDT-261225"),
-            "future"
-        );
-        assert_eq!(
-            infer_catalog_market_type("krakenfutures", "BTC/USD:USD"),
-            "future"
-        );
-
-        assert_eq!(
-            MarketType::Futures.catalog_type("binance", "BTC/USDT"),
-            "swap"
-        );
-        assert_eq!(
-            MarketType::Futures.catalog_type("binance", "BTC/USD:BTC"),
-            "future"
-        );
-        assert_eq!(
-            MarketType::Spot.catalog_type("binance", "BTC/USDT:USDT"),
+            DeskMarket::Spot.catalog_type("binance", "BTC/USDT:USDT"),
             "spot"
         );
-        assert_eq!(MarketType::Margin.catalog_type("bybit", "BTC/USDT"), "spot");
+        assert_eq!(DeskMarket::Margin.catalog_type("bybit", "BTC/USDT"), "spot");
     }
 
     #[test]
     fn test_binance_futures_ccxt_type_is_usdm_swap() {
-        assert_eq!(MarketType::Futures.ccxt_type("binance"), "swap");
-        assert_eq!(MarketType::Futures.ccxt_type("binanceusdm"), "swap");
-        assert_eq!(MarketType::Margin.ccxt_type("bybit"), "spot");
+        assert_eq!(DeskMarket::Futures.ccxt_type("binance"), "swap");
+        assert_eq!(DeskMarket::Futures.ccxt_type("binanceusdm"), "swap");
+        assert_eq!(DeskMarket::Margin.ccxt_type("bybit"), "spot");
     }
 
     #[test]

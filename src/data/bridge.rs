@@ -265,7 +265,7 @@ impl BridgeConfig {
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.
-    pub fn set_market_type(&mut self, market_type: crate::data::trade_store::MarketType) {
+    pub fn set_market_type(&mut self, market_type: crate::data::trade_store::DeskMarket) {
         self.market_type = Some(
             market_type
                 .catalog_type(&self.exchange, &self.symbol)
@@ -276,7 +276,8 @@ impl BridgeConfig {
     /// Attach the catalog product family the gateway infers from the pair.
     pub fn set_inferred_market_type(&mut self) {
         self.market_type = Some(
-            crate::data::trade_store::infer_catalog_market_type(&self.exchange, &self.symbol)
+            crate::data::products::infer_product(&self.exchange, &self.symbol, None)
+                .as_str()
                 .to_string(),
         );
     }

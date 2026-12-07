@@ -19,7 +19,7 @@ use crate::data::api_management;
 use crate::data::feed::TickFeed;
 use crate::data::gateway_registry::GatewayRegistry;
 pub use crate::data::trade_store::{
-    DeskPosition, MarketType, TradeOrder as PaperOrder, TradeOrderType as OrderType,
+    DeskPosition, DeskMarket, TradeOrder as PaperOrder, TradeOrderType as OrderType,
     TradeSide as Side, TradeStore, TradingMode,
 };
 
@@ -38,7 +38,7 @@ pub struct ExecutionPanel {
     margin: f64,
     is_live_mode: bool,
     /// Explicit venue account type: spot, margin, or futures.
-    market_type: MarketType,
+    market_type: DeskMarket,
     /// Real quote-currency balance fetched from the selected exchange.
     live_balance: Option<f64>,
     live_balance_loading: bool,
@@ -140,7 +140,7 @@ impl ExecutionPanel {
             .and_then(|ts| ts.get_mark_price(&sym_str));
 
         TradeStore::global().lock().unwrap().active_mode = TradingMode::Live;
-        let market_type = MarketType::default_for_exchange(&ex);
+        let market_type = DeskMarket::default_for_exchange(&ex);
 
         Self {
             feed,
@@ -206,9 +206,9 @@ impl ExecutionPanel {
     }
 
     /// Apply the persisted market type when a pane is restored.
-    pub fn set_market_type(&mut self, market_type: MarketType) {
+    pub fn set_market_type(&mut self, market_type: DeskMarket) {
         self.market_type = market_type;
-        if market_type == MarketType::Spot {
+        if market_type == DeskMarket::Spot {
             self.leverage = 1;
             self.side = Side::Long;
         }
@@ -359,17 +359,17 @@ impl ExecutionPanel {
 
     /// When the gateway has typed symbol metadata, return the first symbol that
     /// matches `market` if the current symbol belongs to a different market.
-    fn symbol_for_market(&self, market: MarketType) -> Option<String> {
+    fn symbol_for_market(&self, market: DeskMarket) -> Option<String> {
         let infos = GatewayRegistry::global().symbol_infos(&self.exchange);
         let current = infos
             .iter()
             .find(|info| crate::data::trade_store::symbol_matches(&info.symbol, &self.symbol))?;
-        if MarketType::from_symbol_type(&current.symbol_type) == market {
+        if DeskMarket::from_symbol_type(&current.symbol_type) == market {
             return None;
         }
         infos
             .iter()
-            .find(|info| MarketType::from_symbol_type(&info.symbol_type) == market)
+            .find(|info| DeskMarket::from_symbol_type(&info.symbol_type) == market)
             .map(|info| info.symbol.clone())
     }
 
@@ -395,7 +395,7 @@ impl ExecutionPanel {
     /// Buys are capped by the quote cash balance. Spot sells are capped by the
     /// base-asset holding, priced in the quote currency.
     fn max_order_amount(&self, mode: TradingMode) -> f64 {
-        if self.market_type == MarketType::Spot && self.side == Side::Short {
+        if self.market_type == DeskMarket::Spot && self.side == Side::Short {
             let price = match self.order_type {
                 OrderType::Limit => self.limit_price.or_else(|| self.price()),
                 OrderType::Market => self.price(),
@@ -418,7 +418,7 @@ impl ExecutionPanel {
     /// letting spot sells use the full holding value even when it is small.
     fn amount_cap(&self, mode: TradingMode) -> f64 {
         let max = self.max_order_amount(mode);
-        if self.market_type == MarketType::Spot && self.side == Side::Short {
+        if self.market_type == DeskMarket::Spot && self.side == Side::Short {
             max
         } else {
             max.max(10.0)
@@ -503,7 +503,7 @@ impl ExecutionPanel {
     pub fn adjust_margin(&mut self, delta: f64, cx: &mut Context<Self>) {
         let mode = self.active_mode();
         let cap = self.amount_cap(mode);
-        let floor = if self.market_type == MarketType::Spot && self.side == Side::Short {
+        let floor = if self.market_type == DeskMarket::Spot && self.side == Side::Short {
             0.0
         } else {
             10.0
@@ -524,7 +524,7 @@ impl ExecutionPanel {
         } else {
             (raw * 10.0).round() / 10.0
         };
-        let floor = if self.market_type == MarketType::Spot && self.side == Side::Short {
+        let floor = if self.market_type == DeskMarket::Spot && self.side == Side::Short {
             0.0
         } else {
             10.0
@@ -546,11 +546,14 @@ impl ExecutionPanel {
         // Allow a fresh request even if the previous venue's request is still
         // in flight; its result is discarded by the exchange check below.
         self.live_balance_loading = false;
-        let available_markets = MarketType::available_for_exchange(&new_exchange);
+        // Derived from the product matrix: never offers a product the
+        // catalog does not advertise, and offers MARGIN only where the
+        // venue exposes a margin account.
+        let available_markets = DeskMarket::desk_markets_for(&new_exchange);
         if !available_markets.contains(&self.market_type) {
             self.market_type = available_markets[0];
         }
-        if self.market_type == MarketType::Spot {
+        if self.market_type == DeskMarket::Spot {
             self.leverage = 1;
             self.side = Side::Long;
         }
@@ -604,7 +607,7 @@ impl ExecutionPanel {
         self.margin_focused = false;
         self.size_focused = false;
         // A spot sell side is only valid while the new symbol has a holding.
-        if self.market_type == MarketType::Spot && self.side == Side::Short {
+        if self.market_type == DeskMarket::Spot && self.side == Side::Short {
             let has_holding = TradeStore::global()
                 .lock()
                 .map(|store| store.available_spot_quantity(self.active_mode(), &self.symbol) > 0.0)
@@ -894,7 +897,7 @@ impl ExecutionPanel {
             return;
         }
 
-        let result = if self.market_type == MarketType::Spot && self.side == Side::Short {
+        let result = if self.market_type == DeskMarket::Spot && self.side == Side::Short {
             // Spot sells dispose of an existing holding; they are never naked
             // shorts. The quote amount is converted to base quantity at the
             // execution price (spot always settles at 1x).
@@ -921,7 +924,7 @@ impl ExecutionPanel {
 
         match result {
             Ok(order) => {
-                let side_str = if self.market_type == MarketType::Spot && self.side == Side::Short {
+                let side_str = if self.market_type == DeskMarket::Spot && self.side == Side::Short {
                     "SELL"
                 } else {
                     match self.side {
@@ -1112,7 +1115,7 @@ impl Render for ExecutionPanel {
         // Spot holdings drive whether the SELL button is actionable. This is the
         // ledger holding for the active mode, minus quantity reserved by open
         // spot sell orders.
-        let (spot_holding_qty, spot_available_qty) = if self.market_type == MarketType::Spot {
+        let (spot_holding_qty, spot_available_qty) = if self.market_type == DeskMarket::Spot {
             let store = TradeStore::global().lock().unwrap();
             (
                 store.spot_holding_quantity(mode, &self.symbol),
@@ -1124,7 +1127,7 @@ impl Render for ExecutionPanel {
         let can_sell_spot = spot_available_qty > 0.0;
         // A short side only makes sense while a spot holding remains; reset it
         // after the last unit is sold or when switching to a symbol with none.
-        if self.market_type == MarketType::Spot && self.side == Side::Short && !can_sell_spot {
+        if self.market_type == DeskMarket::Spot && self.side == Side::Short && !can_sell_spot {
             self.side = Side::Long;
         }
 
@@ -1362,7 +1365,7 @@ impl Render for ExecutionPanel {
             )
             // ── Main Body Station ────────────────────────────────────────────
             .child({
-                let is_spot = self.market_type == MarketType::Spot;
+                let is_spot = self.market_type == DeskMarket::Spot;
 
                 // 0. Explicit venue account type (spot / margin / futures)
                 let market_row = h_flex()
@@ -1378,7 +1381,7 @@ impl Render for ExecutionPanel {
                             .child("MARKET"),
                     )
                     .children(
-                        MarketType::available_for_exchange(&self.exchange)
+                        DeskMarket::desk_markets_for(&self.exchange)
                             .into_iter()
                             .map(|market| {
                                 let active = self.market_type == market;
@@ -2228,7 +2231,7 @@ impl Render for ExecutionPanel {
                                     this.side = Side::Short;
                                     // Never default a spot sell above the
                                     // quantity actually held.
-                                    if this.market_type == MarketType::Spot {
+                                    if this.market_type == DeskMarket::Spot {
                                         let cap = this.max_order_amount(this.active_mode());
                                         if cap > 0.0 && this.margin > cap {
                                             this.margin = cap;

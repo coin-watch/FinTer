@@ -35,7 +35,7 @@ impl TickerPanel {
     pub fn new(
         exchange: &str,
         symbol: &str,
-        market_type: crate::data::trade_store::MarketType,
+        market_type: crate::data::trade_store::DeskMarket,
         cx: &mut Context<Self>,
     ) -> Self {
         // Coalesce external updates; weak access ends the task on panel close.

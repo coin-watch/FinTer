@@ -1,0 +1,1117 @@
+//! One authoritative product taxonomy for `exchange × product`.
+//!
+//! FinTer used to answer "which exchange provides which product" in three
+//! disagreeing places: the CoinWatch contract, a hand-written
+//! `available_for_exchange` list, and a `DEFAULT_MARKETS_*` table in the
+//! gateway registry. This module is the single answer.
+//!
+//! Four orthogonal axes are modelled separately, because they were being
+//! conflated into one `spot | margin | futures` enum plus ad-hoc string
+//! inference:
+//!
+//! | axis | type | values |
+//! | --- | --- | --- |
+//! | product / instrument | [`MarketType`] | `spot`, `swap` (perpetual), `future` (dated) |
+//! | account / margin mode | [`AccountMode`] | `cash`, `margin` — a venue account capability, not a catalog product |
+//! | execution mode | [`TradingMode`](crate::data::trade_store::TradingMode) | `paper`, `live` |
+//! | venue adapter | [`exchange_adapter_id`] | the ccxt class serving a product (`binance` + `swap` → `binanceusdm`) |
+//!
+//! The product axis, the per-venue matrix and the adapter resolution mirror
+//! `packages/contracts/src/exchanges.ts` in the realtime-ondemand workspace
+//! (`MARKET_TYPES`, `EXCHANGE_MARKETS`, `exchangeAdapterId`, `inferMarketType`).
+//! The contract is the source of truth. It deliberately carries **no options
+//! and no margin product** — "there is no feed or storage contract for them
+//! yet" — so neither does this module: [`MarketType`] has exactly three
+//! variants and margin lives on the account axis.
+//!
+//! [`EXCHANGE_CATALOG`] is a *fallback*: the runtime source is
+//! `/api/v1/exchanges` through
+//! [`GatewayRegistry`](crate::data::gateway_registry::GatewayRegistry). Keep
+//! the two in step — `src/data/products.rs`'s tests pin the fallback to the
+//! contract matrix.
+
+use std::fmt;
+
+// ---------------------------------------------------------------------------
+// Axis 1 — product / instrument
+// ---------------------------------------------------------------------------
+
+/// Product/instrument family. Mirrors `MARKET_TYPES` in the CoinWatch contract.
+///
+/// `swap` is a perpetual and `future` is a dated contract; neither implies the
+/// other. Options and margin are intentionally absent: the contract has no
+/// feed or storage contract for them, so they cannot be a product here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MarketType {
+    /// Cash market: the base asset is bought and delivered.
+    Spot,
+    /// Perpetual derivative (no expiry in the symbol).
+    Swap,
+    /// Dated derivative (an expiry in the symbol, e.g. `-250926`).
+    Future,
+}
+
+impl MarketType {
+    /// Every product family the contract defines, in contract order.
+    pub const ALL: [MarketType; 3] = [MarketType::Spot, MarketType::Swap, MarketType::Future];
+
+    /// Serde name used by the contract and by the `/api/v1` `type` parameter.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MarketType::Spot => "spot",
+            MarketType::Swap => "swap",
+            MarketType::Future => "future",
+        }
+    }
+
+    /// Parse a contract serde name (`spot`, `swap`, `future`).
+    ///
+    /// Strict about the vocabulary — `futures`, `perpetual` and `margin` are
+    /// not contract product names. Use [`MarketType::parse_gateway`] for the
+    /// looser vocabulary ccxt and saved layouts use.
+    ///
+    /// The name follows the contract's own `isMarketType`/serde names, and the
+    /// `Option` return is deliberate: an unknown name must be rejected rather
+    /// than defaulted to spot.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("spot") {
+            Some(MarketType::Spot)
+        } else if value.eq_ignore_ascii_case("swap") {
+            Some(MarketType::Swap)
+        } else if value.eq_ignore_ascii_case("future") {
+            Some(MarketType::Future)
+        } else {
+            None
+        }
+    }
+
+    /// Parse the looser `type` vocabulary used by ccxt, the gateway symbol
+    /// catalog and saved layouts.
+    pub fn parse_gateway(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("spot") || value.eq_ignore_ascii_case("cash") {
+            Some(MarketType::Spot)
+        } else if value.eq_ignore_ascii_case("swap")
+            || value.eq_ignore_ascii_case("perpetual")
+            || value.eq_ignore_ascii_case("perp")
+        {
+            Some(MarketType::Swap)
+        } else if value.eq_ignore_ascii_case("future") || value.eq_ignore_ascii_case("futures") {
+            Some(MarketType::Future)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the product is a derivative (margin/leverage/positions apply).
+    pub const fn is_derivative(self) -> bool {
+        !matches!(self, MarketType::Spot)
+    }
+
+    /// Venue-independent label, used when the catalog supplies none.
+    pub const fn default_label(self) -> &'static str {
+        match self {
+            MarketType::Spot => "Spot",
+            MarketType::Swap => "Perpetual",
+            MarketType::Future => "Futures",
+        }
+    }
+}
+
+impl fmt::Display for MarketType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis 2 — account / margin mode
+// ---------------------------------------------------------------------------
+
+/// How a venue account is traded.
+///
+/// Margin is an **account** capability, not a catalog product: `EXCHANGE_MARKETS`
+/// advertises no margin product for any venue. The desk keeps the mode because
+/// order placement and balance lookups need it (ccxt `defaultType` / `type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountMode {
+    /// Cash account; no borrowing.
+    Cash,
+    /// Margin account; borrowing against collateral.
+    Margin,
+}
+
+impl AccountMode {
+    pub const ALL: [AccountMode; 2] = [AccountMode::Cash, AccountMode::Margin];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AccountMode::Cash => "cash",
+            AccountMode::Margin => "margin",
+        }
+    }
+
+    /// Parse an account-mode name (`cash`, `margin`); `spot` is accepted as a
+    /// synonym for cash because that is how venues spell it.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("cash") || value.eq_ignore_ascii_case("spot") {
+            Some(AccountMode::Cash)
+        } else if value.eq_ignore_ascii_case("margin") {
+            Some(AccountMode::Margin)
+        } else {
+            None
+        }
+    }
+
+    /// Upper-case desk label (`CASH` / `MARGIN`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            AccountMode::Cash => "CASH",
+            AccountMode::Margin => "MARGIN",
+        }
+    }
+
+    pub const fn is_margin(self) -> bool {
+        matches!(self, AccountMode::Margin)
+    }
+
+    /// ccxt `options.defaultType` (and balance `type` param) for a spot product
+    /// in this account mode.
+    pub fn ccxt_default_type(self, exchange: &str) -> &'static str {
+        match self {
+            // Bybit exposes margin trading through its unified spot account;
+            // "margin" is not a valid default type there.
+            AccountMode::Margin if exchange.trim().eq_ignore_ascii_case("bybit") => "spot",
+            AccountMode::Margin => "margin",
+            AccountMode::Cash => "spot",
+        }
+    }
+}
+
+/// Venues whose ccxt adapter exposes a margin account the desk can settle
+/// against.
+///
+/// This is an account capability, not a catalog product: `EXCHANGE_MARKETS`
+/// advertises no margin product anywhere. The list keeps the desk's `MARGIN`
+/// selector reachable exactly where order placement and balance lookups already
+/// supported it; it never adds a product.
+const MARGIN_ACCOUNT_VENUES: &[&str] = &["binance", "bitget", "bybit", "kraken", "okx"];
+
+const CASH_ONLY: &[AccountMode] = &[AccountMode::Cash];
+const CASH_AND_MARGIN: &[AccountMode] = &[AccountMode::Cash, AccountMode::Margin];
+
+/// Account modes the desk can offer for `exchange`.
+///
+/// Unknown venues get [`CASH_ONLY`]: FinTer must not invent a margin account
+/// for a venue it has no contract for.
+pub fn account_modes_for(exchange: &str) -> &'static [AccountMode] {
+    let id = exchange.trim();
+    if MARGIN_ACCOUNT_VENUES
+        .iter()
+        .any(|venue| venue.eq_ignore_ascii_case(id))
+    {
+        CASH_AND_MARGIN
+    } else {
+        CASH_ONLY
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axis 4 — venue adapter resolution
+// ---------------------------------------------------------------------------
+
+/// True when `id` ends with `suffix`, ASCII case-insensitively, without
+/// allocating. Used on render paths.
+fn ends_with_ignore_ascii_case(id: &str, suffix: &str) -> bool {
+    let id = id.trim().as_bytes();
+    let suffix = suffix.as_bytes();
+    id.len() >= suffix.len() && id[id.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// The ccxt adapter class for a catalog id + product.
+///
+/// Mirrors `exchangeAdapterId`: Binance multiplexes its product families
+/// through separate adapters; every dedicated adapter (e.g. `binanceusdm`,
+/// `krakenfutures`) stays itself. Balance and credential lookups keep using the
+/// pane's venue id, because credentials are configured per catalog id.
+pub fn exchange_adapter_id(id: &str, product: MarketType) -> String {
+    if id.trim().eq_ignore_ascii_case("binance") {
+        match product {
+            MarketType::Swap => return "binanceusdm".to_string(),
+            MarketType::Future => return "binancecoinm".to_string(),
+            MarketType::Spot => {}
+        }
+    }
+    id.to_string()
+}
+
+/// The derivative product a dedicated adapter id implies, if any.
+///
+/// Mirrors `dedicatedMarketType`. Dedicated derivative adapters are derivative
+/// venues regardless of the requested type.
+pub fn dedicated_product(id: &str) -> Option<MarketType> {
+    if ends_with_ignore_ascii_case(id, "usdm") {
+        Some(MarketType::Swap)
+    } else if ends_with_ignore_ascii_case(id, "coinm") || ends_with_ignore_ascii_case(id, "futures")
+    {
+        Some(MarketType::Future)
+    } else {
+        None
+    }
+}
+
+/// True for `*usdm` / `*coinm` / `*futures` adapter ids.
+pub fn is_dedicated_derivative_adapter(id: &str) -> bool {
+    dedicated_product(id).is_some()
+}
+
+/// A requested product wins when the venue advertises it; otherwise a dedicated
+/// derivative adapter keeps its historical fallback. Mirrors
+/// `resolveMarketType`.
+pub fn resolve_product(id: &str, requested: MarketType) -> MarketType {
+    if advertises(id, requested) {
+        requested
+    } else {
+        dedicated_product(id).unwrap_or(requested)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The product matrix (mirrors EXCHANGE_MARKETS)
+// ---------------------------------------------------------------------------
+
+/// One tradable product family a catalog id exposes.
+///
+/// Mirrors `ExchangeMarket` in the contract: `type` → [`ExchangeProduct::product`],
+/// `label`, `history`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeProduct {
+    pub product: MarketType,
+    /// Venue-specific label from the contract (`Spot`, `Perpetual`,
+    /// `USD-M Futures`, `COIN-M Futures`, …).
+    pub label: &'static str,
+    /// Whether the CHD replay/backfill path covers this product family.
+    pub history: bool,
+}
+
+impl ExchangeProduct {
+    pub const fn new(product: MarketType, label: &'static str, history: bool) -> Self {
+        Self {
+            product,
+            label,
+            history,
+        }
+    }
+
+    /// Whether `module` can serve this product family, using this row's
+    /// `history` flag.
+    pub fn supports(self, module: ModuleKind) -> ModuleSupport {
+        support_for(&self, module)
+    }
+}
+
+/// One venue in the product matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeCatalog {
+    /// Catalog/ccxt id, e.g. `binance`.
+    pub id: &'static str,
+    /// Display label from the contract's `EXCHANGE_LABELS`.
+    pub label: &'static str,
+    /// Advertised product families, in contract order.
+    pub products: &'static [ExchangeProduct],
+}
+
+/// Authoritative fallback product matrix for the eight advertised catalog ids.
+///
+/// Mirrors `EXCHANGE_MARKETS` in
+/// `realtime-ondemand/packages/contracts/src/exchanges.ts` exactly — same ids,
+/// same order, same products, same labels, same `history` flags. The tests in
+/// this module pin it to that fixture. `history: false` means live-only
+/// (Binance COIN-M today: ccxt.pro streams it, CHD publishes no COIN-M venue, so
+/// replay must report `unsupported` rather than replay it as USD-M).
+pub const EXCHANGE_CATALOG: &[ExchangeCatalog] = &[
+    ExchangeCatalog {
+        id: "binance",
+        label: "Binance",
+        products: &[
+            ExchangeProduct::new(MarketType::Spot, "Spot", true),
+            ExchangeProduct::new(MarketType::Swap, "USD-M Futures", true),
+            ExchangeProduct::new(MarketType::Future, "COIN-M Futures", false),
+        ],
+    },
+    ExchangeCatalog {
+        id: "binanceusdm",
+        label: "Binance USD-M Futures",
+        products: &[
+            ExchangeProduct::new(MarketType::Swap, "USD-M Futures", true),
+            ExchangeProduct::new(MarketType::Future, "USD-M Dated Futures", true),
+        ],
+    },
+    ExchangeCatalog {
+        id: "bitget",
+        label: "Bitget",
+        products: &[
+            ExchangeProduct::new(MarketType::Spot, "Spot", true),
+            ExchangeProduct::new(MarketType::Swap, "Perpetual", true),
+        ],
+    },
+    ExchangeCatalog {
+        id: "bybit",
+        label: "Bybit",
+        products: &[
+            ExchangeProduct::new(MarketType::Spot, "Spot", true),
+            ExchangeProduct::new(MarketType::Swap, "Perpetual", true),
+            ExchangeProduct::new(MarketType::Future, "Futures", true),
+        ],
+    },
+    ExchangeCatalog {
+        id: "hyperliquid",
+        label: "Hyperliquid",
+        products: &[
+            ExchangeProduct::new(MarketType::Spot, "Spot", true),
+            ExchangeProduct::new(MarketType::Swap, "Perpetual", true),
+        ],
+    },
+    ExchangeCatalog {
+        id: "kraken",
+        label: "Kraken",
+        products: &[ExchangeProduct::new(MarketType::Spot, "Spot", true)],
+    },
+    ExchangeCatalog {
+        id: "krakenfutures",
+        label: "Kraken Futures",
+        products: &[
+            ExchangeProduct::new(MarketType::Swap, "Perpetual", true),
+            ExchangeProduct::new(MarketType::Future, "Futures", true),
+        ],
+    },
+    ExchangeCatalog {
+        id: "okx",
+        label: "OKX",
+        products: &[
+            ExchangeProduct::new(MarketType::Spot, "Spot", true),
+            ExchangeProduct::new(MarketType::Swap, "Perpetual", true),
+            ExchangeProduct::new(MarketType::Future, "Futures", true),
+        ],
+    },
+];
+
+/// Derivatives reached through [`exchange_adapter_id`] rather than as catalog
+/// ids of their own.
+///
+/// A build may still enable such an adapter directly (`--features
+/// exchange-kucoinfutures`, or `binancecoinm`), so these rows keep the fallback
+/// honest instead of reporting a spot market the venue does not have.
+const DEDICATED_COINM: &[ExchangeProduct] = &[ExchangeProduct::new(
+    MarketType::Future,
+    "COIN-M Futures",
+    false,
+)];
+const DEDICATED_USDM: &[ExchangeProduct] = &[
+    ExchangeProduct::new(MarketType::Swap, "USD-M Futures", true),
+    ExchangeProduct::new(MarketType::Future, "USD-M Dated Futures", true),
+];
+const DEDICATED_FUTURES: &[ExchangeProduct] = &[
+    ExchangeProduct::new(MarketType::Swap, "Perpetual", true),
+    ExchangeProduct::new(MarketType::Future, "Futures", true),
+];
+
+fn dedicated_products(id: &str) -> Option<&'static [ExchangeProduct]> {
+    if ends_with_ignore_ascii_case(id, "usdm") {
+        Some(DEDICATED_USDM)
+    } else if ends_with_ignore_ascii_case(id, "coinm") {
+        Some(DEDICATED_COINM)
+    } else if ends_with_ignore_ascii_case(id, "futures") {
+        Some(DEDICATED_FUTURES)
+    } else {
+        None
+    }
+}
+
+/// The matrix row for `id`, or `None` when the venue is not advertised.
+pub fn catalog(id: &str) -> Option<&'static ExchangeCatalog> {
+    let id = id.trim();
+    EXCHANGE_CATALOG
+        .iter()
+        .find(|entry| entry.id.eq_ignore_ascii_case(id))
+}
+
+/// Catalog ids in the matrix, in contract order.
+pub fn catalog_ids() -> impl Iterator<Item = &'static str> {
+    EXCHANGE_CATALOG.iter().map(|entry| entry.id)
+}
+
+/// Display label for a catalog id.
+pub fn exchange_label(id: &str) -> Option<&'static str> {
+    catalog(id).map(|entry| entry.label)
+}
+
+/// Products `id` advertises: the catalog row, else the dedicated-derivative
+/// fallback for adapter ids the catalog reaches through `exchangeAdapterId`.
+///
+/// `None` means FinTer has no product contract for the venue. Callers must
+/// degrade to an honest empty state (or their own documented display default)
+/// instead of inventing a product.
+pub fn advertised(id: &str) -> Option<&'static [ExchangeProduct]> {
+    catalog(id)
+        .map(|entry| entry.products)
+        .or_else(|| dedicated_products(id))
+}
+
+/// Products `id` advertises, or an empty slice for an unknown venue.
+pub fn products_for(id: &str) -> &'static [ExchangeProduct] {
+    advertised(id).unwrap_or(&[])
+}
+
+/// The advertised row for one product family.
+pub fn product_for(id: &str, product: MarketType) -> Option<ExchangeProduct> {
+    products_for(id)
+        .iter()
+        .copied()
+        .find(|entry| entry.product == product)
+}
+
+/// Whether `id` advertises `product`.
+pub fn advertises(id: &str, product: MarketType) -> bool {
+    product_for(id, product).is_some()
+}
+
+/// Whether the CHD replay/backfill path covers `product` on `id`.
+pub fn supports_history(id: &str, product: MarketType) -> bool {
+    product_for(id, product).is_some_and(|entry| entry.history)
+}
+
+// ---------------------------------------------------------------------------
+// Symbol-shape inference (mirrors inferMarketType)
+// ---------------------------------------------------------------------------
+
+fn is_dated_symbol(symbol: &str) -> bool {
+    let Some((_, suffix)) = symbol.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_digit())
+}
+
+fn settle_is_base(symbol: &str) -> bool {
+    let Some((base, settle)) = symbol.split_once(':') else {
+        return false;
+    };
+    let base_currency = base.split('/').next().unwrap_or("");
+    let settle_currency = settle.split('-').next().unwrap_or("");
+    !settle_currency.is_empty() && settle_currency == base_currency
+}
+
+/// Product family for a symbol when the client did not supply one.
+///
+/// Mirrors `inferMarketType`, in contract order:
+/// - an explicit type the venue advertises wins;
+/// - dedicated adapter ids keep their historical fallback;
+/// - no settle colon → spot;
+/// - `-YYMMDD` expiry → future;
+/// - Binance settle == base (`BTC/USD:BTC`) → COIN-M future;
+/// - any other settle colon → swap.
+pub fn infer_product(id: &str, symbol: &str, requested: Option<MarketType>) -> MarketType {
+    if let Some(requested) = requested
+        && advertises(id, requested)
+    {
+        return requested;
+    }
+    if let Some(dedicated) = dedicated_product(id) {
+        return dedicated;
+    }
+    if !symbol.contains(':') {
+        return MarketType::Spot;
+    }
+    if is_dated_symbol(symbol) {
+        return MarketType::Future;
+    }
+    if id.trim().eq_ignore_ascii_case("binance") && settle_is_base(symbol) {
+        return MarketType::Future;
+    }
+    MarketType::Swap
+}
+
+/// Product for an explicit derivative desk selection.
+///
+/// The desk's `FUTURES` selection stays on the venue's perpetual/linear product
+/// unless the symbol itself names a dated or COIN-M contract. Deliberately
+/// narrower than [`infer_product`]: the gateway infers `future` for a
+/// `*futures` adapter id, while execution stays on USD-M perpetuals, and this
+/// preserves the request types FinTer already produced.
+pub fn desk_derivative_product(id: &str, symbol: &str) -> MarketType {
+    if ends_with_ignore_ascii_case(id, "coinm")
+        || is_dated_symbol(symbol)
+        || id.trim().eq_ignore_ascii_case("binance") && settle_is_base(symbol)
+    {
+        MarketType::Future
+    } else {
+        MarketType::Swap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module capability matrix
+// ---------------------------------------------------------------------------
+
+/// A dashboard pane module whose data needs a product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModuleKind {
+    /// OHLCV candles (`/api/v1/ohlcv`, kline stream).
+    Chart,
+    /// Depth snapshots and deltas (`/api/v1/orderbook`, `orderbook` channel).
+    OrderBook,
+    /// Trade prints (`trades` channel).
+    TradeTape,
+    /// `/api/v1/ticker`.
+    Ticker,
+    /// Symbol catalog (`/api/v1/symbols?exchange=`), filtered by `type`.
+    Watchlist,
+    /// Coin-level market cap; product-agnostic.
+    MarketCap,
+    /// Order placement, paper and live.
+    Execution,
+    /// Open positions and PnL.
+    Positions,
+    /// `/api/alerts` price alerts; keyed by exchange + symbol, product-agnostic.
+    Alerts,
+    /// Order-book/trade replay and backfill (CHD venues only).
+    History,
+}
+
+impl ModuleKind {
+    pub const ALL: [ModuleKind; 10] = [
+        ModuleKind::Chart,
+        ModuleKind::OrderBook,
+        ModuleKind::TradeTape,
+        ModuleKind::Ticker,
+        ModuleKind::Watchlist,
+        ModuleKind::MarketCap,
+        ModuleKind::Execution,
+        ModuleKind::Positions,
+        ModuleKind::Alerts,
+        ModuleKind::History,
+    ];
+
+    /// Map a pane `module_type` string onto a module kind.
+    pub fn from_pane_type(module_type: &str) -> Option<Self> {
+        let module_type = module_type.trim();
+        if module_type.eq_ignore_ascii_case("chart") {
+            Some(ModuleKind::Chart)
+        } else if module_type.eq_ignore_ascii_case("orderbook")
+            || module_type.eq_ignore_ascii_case("order_book")
+        {
+            Some(ModuleKind::OrderBook)
+        } else if module_type.eq_ignore_ascii_case("trades")
+            || module_type.eq_ignore_ascii_case("tape")
+        {
+            Some(ModuleKind::TradeTape)
+        } else if module_type.eq_ignore_ascii_case("ticker") {
+            Some(ModuleKind::Ticker)
+        } else if module_type.eq_ignore_ascii_case("watchlist") {
+            Some(ModuleKind::Watchlist)
+        } else if module_type.eq_ignore_ascii_case("marketcap")
+            || module_type.eq_ignore_ascii_case("market_cap")
+        {
+            Some(ModuleKind::MarketCap)
+        } else if module_type.eq_ignore_ascii_case("execution")
+            || module_type.eq_ignore_ascii_case("tradedesk")
+        {
+            Some(ModuleKind::Execution)
+        } else if module_type.eq_ignore_ascii_case("positions") {
+            Some(ModuleKind::Positions)
+        } else if module_type.eq_ignore_ascii_case("alerts") {
+            Some(ModuleKind::Alerts)
+        } else if module_type.eq_ignore_ascii_case("history")
+            || module_type.eq_ignore_ascii_case("replay")
+        {
+            Some(ModuleKind::History)
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ModuleKind::Chart => "chart",
+            ModuleKind::OrderBook => "orderbook",
+            ModuleKind::TradeTape => "trades",
+            ModuleKind::Ticker => "ticker",
+            ModuleKind::Watchlist => "watchlist",
+            ModuleKind::MarketCap => "marketcap",
+            ModuleKind::Execution => "execution",
+            ModuleKind::Positions => "positions",
+            ModuleKind::Alerts => "alerts",
+            ModuleKind::History => "history",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ModuleKind::Chart => "Chart",
+            ModuleKind::OrderBook => "Order Book",
+            ModuleKind::TradeTape => "Trades",
+            ModuleKind::Ticker => "Ticker",
+            ModuleKind::Watchlist => "Watchlist",
+            ModuleKind::MarketCap => "Market Cap",
+            ModuleKind::Execution => "Trade Desk",
+            ModuleKind::Positions => "Positions",
+            ModuleKind::Alerts => "Alerts",
+            ModuleKind::History => "History",
+        }
+    }
+}
+
+/// Whether a module can serve a product family on a venue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleSupport {
+    /// Live streaming and replay/backfill both work.
+    Supported,
+    /// Live only: the venue streams the product but the catalog reports
+    /// `history: false`, so replay/backfill must report `unsupported` instead of
+    /// substituting another product.
+    LiveOnly,
+    /// The product is not advertised for the venue, or the module has no
+    /// meaning for it (spot has no positions).
+    Unsupported,
+}
+
+impl ModuleSupport {
+    /// Whether the module can show anything at all.
+    pub const fn is_usable(self) -> bool {
+        !matches!(self, ModuleSupport::Unsupported)
+    }
+
+    /// Whether replay/backfill is covered.
+    pub const fn has_history(self) -> bool {
+        matches!(self, ModuleSupport::Supported)
+    }
+
+    /// Whether live streaming works.
+    pub const fn is_live(self) -> bool {
+        self.is_usable()
+    }
+}
+
+/// Capability of `module` for one advertised product row.
+///
+/// The only real constraints in the code today:
+/// - spot has no positions — the desk holds a base-asset balance instead
+///   (`execution_panel` gates every spot short/leverage affordance on it);
+/// - replay/backfill exists only where the catalog reports `history`
+///   (Binance COIN-M is live-only);
+/// - options and margin accounts are outside the contract, so no module
+///   advertises them.
+pub fn support_for(advertised: &ExchangeProduct, module: ModuleKind) -> ModuleSupport {
+    match module {
+        ModuleKind::Positions if advertised.product == MarketType::Spot => {
+            ModuleSupport::Unsupported
+        }
+        ModuleKind::History if !advertised.history => ModuleSupport::LiveOnly,
+        _ => ModuleSupport::Supported,
+    }
+}
+
+/// Capability of `module` for `product` on `exchange`.
+pub fn module_support(exchange: &str, product: MarketType, module: ModuleKind) -> ModuleSupport {
+    match product_for(exchange, product) {
+        Some(advertised) => support_for(&advertised, module),
+        None => ModuleSupport::Unsupported,
+    }
+}
+
+/// Products `module` can serve on `exchange`, in catalog order.
+///
+/// Empty when the venue advertises nothing the module can use; the caller keeps
+/// its honest empty state rather than inventing a product.
+pub fn supported_products(exchange: &str, module: ModuleKind) -> Vec<MarketType> {
+    products_for(exchange)
+        .iter()
+        .filter(|entry| entry.supports(module).is_usable())
+        .map(|entry| entry.product)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pinned to the contract
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Snapshot of `EXCHANGE_MARKETS` and `EXCHANGE_LABELS` from
+    /// `/home/chaun/cw/realtime-ondemand/packages/contracts/src/exchanges.ts`.
+    ///
+    /// Copied by hand on purpose: the point of the test is that FinTer's own
+    /// table cannot drift. Update this fixture only when the contract changes,
+    /// never to make [`EXCHANGE_CATALOG`] pass.
+    /// `(id, label, [(product, product label, history)])`
+    type ContractRow = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str, bool)],
+    );
+
+    const CONTRACT_MARKETS: &[ContractRow] = &[
+        (
+            "binance",
+            "Binance",
+            &[
+                ("spot", "Spot", true),
+                ("swap", "USD-M Futures", true),
+                ("future", "COIN-M Futures", false),
+            ],
+        ),
+        (
+            "binanceusdm",
+            "Binance USD-M Futures",
+            &[
+                ("swap", "USD-M Futures", true),
+                ("future", "USD-M Dated Futures", true),
+            ],
+        ),
+        (
+            "bitget",
+            "Bitget",
+            &[("spot", "Spot", true), ("swap", "Perpetual", true)],
+        ),
+        (
+            "bybit",
+            "Bybit",
+            &[
+                ("spot", "Spot", true),
+                ("swap", "Perpetual", true),
+                ("future", "Futures", true),
+            ],
+        ),
+        (
+            "hyperliquid",
+            "Hyperliquid",
+            &[("spot", "Spot", true), ("swap", "Perpetual", true)],
+        ),
+        ("kraken", "Kraken", &[("spot", "Spot", true)]),
+        (
+            "krakenfutures",
+            "Kraken Futures",
+            &[("swap", "Perpetual", true), ("future", "Futures", true)],
+        ),
+        (
+            "okx",
+            "OKX",
+            &[
+                ("spot", "Spot", true),
+                ("swap", "Perpetual", true),
+                ("future", "Futures", true),
+            ],
+        ),
+    ];
+
+    #[test]
+    fn table_matches_the_contract_matrix() {
+        assert_eq!(
+            EXCHANGE_CATALOG.len(),
+            CONTRACT_MARKETS.len(),
+            "catalog id count must match EXCHANGE_MARKETS"
+        );
+        for (entry, (id, label, products)) in EXCHANGE_CATALOG.iter().zip(CONTRACT_MARKETS) {
+            assert_eq!(&entry.id, id, "catalog order must match the contract");
+            assert_eq!(&entry.label, label, "{id}: EXCHANGE_LABELS label");
+            assert_eq!(
+                entry.products.len(),
+                products.len(),
+                "{id}: product count must match the contract"
+            );
+            for (product, (market_type, product_label, history)) in
+                entry.products.iter().zip(*products)
+            {
+                assert_eq!(
+                    product.product.as_str(),
+                    *market_type,
+                    "{id}: product type must match the contract"
+                );
+                assert_eq!(&product.label, product_label, "{id}/{market_type}: label");
+                assert_eq!(
+                    product.history, *history,
+                    "{id}/{market_type}: history flag"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_venues_advertise_no_product() {
+        assert!(catalog("kucoin").is_none());
+        assert!(products_for("kucoin").is_empty());
+        assert!(advertised("kucoin").is_none());
+        for module in ModuleKind::ALL {
+            assert_eq!(
+                module_support("kucoin", MarketType::Spot, module),
+                ModuleSupport::Unsupported,
+                "an unknown venue must not claim {} support",
+                module.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn margin_and_options_are_not_products() {
+        assert!(MarketType::from_str("margin").is_none());
+        assert!(MarketType::from_str("option").is_none());
+        assert!(MarketType::from_str("futures").is_none(), "strict parse");
+        assert_eq!(MarketType::from_str("future"), Some(MarketType::Future));
+        assert_eq!(MarketType::parse_gateway("perp"), Some(MarketType::Swap));
+        for entry in EXCHANGE_CATALOG {
+            for product in entry.products {
+                let label = product.label.to_ascii_lowercase();
+                assert!(
+                    !label.contains("margin") && !label.contains("option"),
+                    "{} advertises an out-of-contract product: {}",
+                    entry.id,
+                    product.label
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_ids_match_the_contract() {
+        // exchangeAdapterId: binance multiplexes, dedicated ids stay themselves.
+        assert_eq!(
+            exchange_adapter_id("binance", MarketType::Spot),
+            "binance",
+            "binance spot keeps the venue id"
+        );
+        assert_eq!(
+            exchange_adapter_id("binance", MarketType::Swap),
+            "binanceusdm"
+        );
+        assert_eq!(
+            exchange_adapter_id("binance", MarketType::Future),
+            "binancecoinm"
+        );
+        for (id, _, products) in CONTRACT_MARKETS {
+            for (market_type, _, _) in *products {
+                let product = MarketType::from_str(market_type).expect("contract name");
+                let adapter = exchange_adapter_id(id, product);
+                if *id == "binance" && product != MarketType::Spot {
+                    continue; // covered above
+                }
+                assert_eq!(
+                    adapter.as_str(),
+                    *id,
+                    "{id}/{market_type} must keep its own id"
+                );
+            }
+        }
+        assert_eq!(dedicated_product("binanceusdm"), Some(MarketType::Swap));
+        assert_eq!(dedicated_product("binancecoinm"), Some(MarketType::Future));
+        assert_eq!(dedicated_product("krakenfutures"), Some(MarketType::Future));
+        assert_eq!(dedicated_product("binance"), None);
+        assert_eq!(dedicated_product("bybit"), None);
+    }
+
+    #[test]
+    fn inference_matches_the_contract_rules() {
+        let cases: &[(&str, &str, Option<MarketType>, MarketType)] = &[
+            ("binance", "BTC/USDT", None, MarketType::Spot),
+            ("binance", "BTC/USDT:USDT", None, MarketType::Swap),
+            ("binance", "BTC/USD:BTC", None, MarketType::Future),
+            ("binance", "BTC/USD:BTC-250926", None, MarketType::Future),
+            ("binanceusdm", "BTC/USDT:USDT", None, MarketType::Swap),
+            ("binancecoinm", "BTC/USD:BTC", None, MarketType::Future),
+            ("krakenfutures", "BTC/USD:USD", None, MarketType::Future),
+            (
+                "krakenfutures",
+                "BTC/USD:USD",
+                Some(MarketType::Spot),
+                MarketType::Future,
+            ),
+            (
+                "krakenfutures",
+                "BTC/USD:USD",
+                Some(MarketType::Swap),
+                MarketType::Swap,
+            ),
+            ("kraken", "BTC/USD", None, MarketType::Spot),
+            (
+                "kraken",
+                "BTC/USD:USD",
+                Some(MarketType::Swap),
+                MarketType::Swap,
+            ),
+            ("okx", "BTC/USDT:USDT", None, MarketType::Swap),
+            ("bybit", "BTC/USDT:USDT", None, MarketType::Swap),
+            ("unknownvenue", "BTC/USDT", None, MarketType::Spot),
+            ("unknownvenue", "BTC/USDT:USDT", None, MarketType::Swap),
+        ];
+        for (id, symbol, requested, expected) in cases {
+            assert_eq!(
+                infer_product(id, symbol, *requested),
+                *expected,
+                "{id} {symbol} requested={requested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn desk_derivative_requests_keep_their_catalog_type() {
+        // Behaviour preserved from the pre-taxonomy `futures_catalog_market_type`:
+        // the desk stays on perpetuals unless the symbol names the product.
+        assert_eq!(
+            desk_derivative_product("binance", "BTC/USDT:USDT"),
+            MarketType::Swap
+        );
+        assert_eq!(
+            desk_derivative_product("binance", "BTC/USD:BTC"),
+            MarketType::Future
+        );
+        assert_eq!(
+            desk_derivative_product("binance", "BTC/USD:BTC-250926"),
+            MarketType::Future
+        );
+        assert_eq!(
+            desk_derivative_product("binancecoinm", "BTC/USD:BTC"),
+            MarketType::Future
+        );
+        assert_eq!(
+            desk_derivative_product("binanceusdm", "BTC/USDT:USDT"),
+            MarketType::Swap
+        );
+        assert_eq!(
+            desk_derivative_product("krakenfutures", "BTC/USD:USD"),
+            MarketType::Swap,
+            "krakenfutures keeps the perpetual request type it had before"
+        );
+    }
+
+    #[test]
+    fn dedicated_adapters_keep_their_family() {
+        assert_eq!(
+            products_for("binancecoinm"),
+            &[ExchangeProduct::new(
+                MarketType::Future,
+                "COIN-M Futures",
+                false
+            )]
+        );
+        assert!(advertises("binancecoinm", MarketType::Future));
+        assert!(!advertises("binancecoinm", MarketType::Spot));
+        // Catalog ids win over the adapter heuristic.
+        assert_eq!(products_for("binanceusdm").len(), 2);
+        assert_eq!(products_for("krakenfutures").len(), 2);
+    }
+
+    #[test]
+    fn spot_is_the_only_advertised_kraken_product() {
+        assert_eq!(
+            products_for("kraken"),
+            &[ExchangeProduct::new(MarketType::Spot, "Spot", true)]
+        );
+        assert_eq!(
+            supported_products("kraken", ModuleKind::Positions),
+            Vec::<MarketType>::new(),
+            "spot has no positions"
+        );
+    }
+
+    #[test]
+    fn capability_matrix_gates_replay_and_positions() {
+        // Binance COIN-M is live-only: replay must degrade honestly.
+        assert_eq!(
+            module_support("binance", MarketType::Future, ModuleKind::History),
+            ModuleSupport::LiveOnly
+        );
+        assert_eq!(
+            module_support("binance", MarketType::Future, ModuleKind::Chart),
+            ModuleSupport::Supported
+        );
+        assert_eq!(
+            module_support("binance", MarketType::Swap, ModuleKind::History),
+            ModuleSupport::Supported
+        );
+        // Spot has no positions; derivatives do.
+        assert_eq!(
+            module_support("binance", MarketType::Spot, ModuleKind::Positions),
+            ModuleSupport::Unsupported
+        );
+        assert_eq!(
+            module_support("bybit", MarketType::Future, ModuleKind::Positions),
+            ModuleSupport::Supported
+        );
+        // Products the venue does not advertise are unsupported everywhere.
+        for module in ModuleKind::ALL {
+            assert_eq!(
+                module_support("bitget", MarketType::Future, module),
+                ModuleSupport::Unsupported,
+                "bitget advertises no future product"
+            );
+        }
+        assert_eq!(
+            supported_products("binance", ModuleKind::Chart),
+            vec![MarketType::Spot, MarketType::Swap, MarketType::Future]
+        );
+    }
+
+    #[test]
+    fn margin_is_a_venue_account_mode() {
+        assert_eq!(
+            account_modes_for("Binance"),
+            &[AccountMode::Cash, AccountMode::Margin]
+        );
+        assert_eq!(account_modes_for("kucoin"), &[AccountMode::Cash]);
+        assert_eq!(account_modes_for("unknownvenue"), &[AccountMode::Cash]);
+        // Bybit exposes margin through its unified spot account.
+        assert_eq!(AccountMode::Margin.ccxt_default_type("bybit"), "spot");
+        assert_eq!(AccountMode::Margin.ccxt_default_type("binance"), "margin");
+        assert_eq!(AccountMode::Cash.ccxt_default_type("binance"), "spot");
+    }
+
+    #[test]
+    fn pane_module_types_map_onto_module_kinds() {
+        assert_eq!(ModuleKind::from_pane_type("Chart"), Some(ModuleKind::Chart));
+        assert_eq!(
+            ModuleKind::from_pane_type("tape"),
+            Some(ModuleKind::TradeTape)
+        );
+        assert_eq!(
+            ModuleKind::from_pane_type("tradedesk"),
+            Some(ModuleKind::Execution)
+        );
+        assert_eq!(ModuleKind::from_pane_type("newsfeed"), None);
+        assert_eq!(ModuleKind::from_pane_type(""), None);
+        for module in ModuleKind::ALL {
+            assert_eq!(ModuleKind::from_pane_type(module.as_str()), Some(module));
+        }
+    }
+
+    #[test]
+    fn resolve_product_prefers_an_advertised_request() {
+        assert_eq!(
+            resolve_product("binance", MarketType::Future),
+            MarketType::Future
+        );
+        assert_eq!(
+            resolve_product("kraken", MarketType::Future),
+            MarketType::Future,
+            "a spot-only venue keeps the request; callers must gate on advertisment"
+        );
+        assert_eq!(
+            resolve_product("binancecoinm", MarketType::Spot),
+            MarketType::Future,
+            "dedicated adapters keep their historical fallback"
+        );
+    }
+
+    #[test]
+    fn module_support_helpers_are_consistent() {
+        assert!(ModuleSupport::Supported.is_live());
+        assert!(ModuleSupport::Supported.has_history());
+        assert!(ModuleSupport::LiveOnly.is_live());
+        assert!(!ModuleSupport::LiveOnly.has_history());
+        assert!(!ModuleSupport::Unsupported.is_usable());
+    }
+}

@@ -4,6 +4,64 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## One product taxonomy for exchanges
+
+FinTer answered "which exchange provides which product" in three disagreeing
+places: the CoinWatch contract, `MarketType::available_for_exchange`, and the
+gateway registry's `DEFAULT_MARKETS_*` tables. `src/data/products.rs` is now the
+single answer, and it separates four axes that used to be one enum:
+
+| Axis | Type | Values |
+| --- | --- | --- |
+| Product / instrument | `products::MarketType` | `spot`, `swap` (perpetual), `future` (dated) |
+| Account / margin mode | `products::AccountMode` | `cash`, `margin` |
+| Execution mode | `trade_store::TradingMode` | paper, live |
+| Venue adapter | `products::exchange_adapter_id` | ccxt class per product (`binance` + `swap` → `binanceusdm`) |
+
+The product table mirrors `EXCHANGE_MARKETS` in
+`realtime-ondemand/packages/contracts/src/exchanges.ts` exactly — eight ids, the
+same products, labels and `history` flags — and `src/data/products.rs`'s tests
+pin it to that contract fixture, including `exchangeAdapterId` parity for the
+Binance family. `/api/v1/exchanges` stays the runtime source; the compiled table
+is only the fallback, and it now converts into `MarketInfo` in one place.
+
+The desk's market selector (`trade_store::DeskMarket`, formerly
+`trade_store::MarketType`) is derived from that table: one selection per
+advertised product plus `MARGIN` where the venue exposes a margin account. Its
+persisted lowercase names are unchanged. A capability matrix
+(`products::ModuleKind` / `ModuleSupport`) answers which pane modules can serve a
+product — chart, order book, trade tape, ticker, watchlist, market cap,
+execution, positions, alerts, history/replay — so panels query it instead of
+guessing. Spot has no positions, and products the catalog marks `history: false`
+report `LiveOnly`, so replay degrades honestly instead of replaying COIN-M as
+USD-M.
+
+**Removed inventions:**
+
+- `MARGIN` as a catalog product everywhere. Margin remains an explicit account
+  mode for order placement and balance lookups (`src/data/exchange_balance.rs`,
+  `src/data/agent.rs`), offered only for the venues that expose a margin account
+  (binance, bitget, bybit, kraken, okx) — the same set as before.
+- `MARGIN` for venues outside the catalog. Third-party/extra builds (e.g.
+  `kucoin`) previously got `[Spot, Margin]` from a catch-all arm; they now get
+  `[Spot]`, the gateway's own default product, and nothing invented.
+- `FUTURES` for venues the contract does not advertise as derivatives (bitget,
+  kraken gained a phantom futures entry before). A venue's desk selections now
+  come only from its advertised products.
+- The duplicated per-venue tables: `MarketType::available_for_exchange`, the
+  `DEFAULT_MARKETS_*` block and `display_label` in `src/data/gateway_registry.rs`,
+  and the ad-hoc one-product inference in `ApiClient::list_markets`. Product
+  inference (`inferMarketType`) now has one implementation, used by both the pane
+  resolver and the bridge.
+
+Market-data requests keep the same `type` value they produced before for every
+product the catalog advertises; `DeskMarket::product` reproduces the old
+`catalog_type` mapping (including keeping the desk's `FUTURES` selection on
+`swap` unless the symbol names a dated or COIN-M contract). Two fallbacks that
+the catalog never reaches changed shape: `binancecoinm` now reports its COIN-M
+future (instead of a phantom spot market), and a venue with no product contract
+reports `spot` with `history: false`.
+
 ## Embedded font subset and dead-code removal
 
 The binary used to embed all 96 JetBrains Mono Nerd Font faces (223 MB of

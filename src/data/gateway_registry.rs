@@ -31,120 +31,21 @@ const DEFAULT_EXCHANGES: &[&str] = &[
     "okx",
 ];
 
-fn display_label(id: &str) -> &'static str {
-    match id {
-        "binance" => "Binance",
-        "binanceusdm" => "Binance USD-M Futures",
-        "bitget" => "Bitget",
-        "bybit" => "Bybit",
-        "hyperliquid" => "Hyperliquid",
-        "kraken" => "Kraken",
-        "krakenfutures" => "Kraken Futures",
-        "okx" => "OKX",
-        _ => "Exchange",
-    }
-}
-
-/// One product family in the compiled fallback catalog.
-#[derive(Clone, Copy)]
-struct DefaultMarket {
-    market_type: &'static str,
-    label: &'static str,
-    history: bool,
-}
-
-const DEFAULT_SPOT_MARKET: DefaultMarket = DefaultMarket {
-    market_type: "spot",
-    label: "Spot",
-    history: true,
-};
-
-const DEFAULT_PERPETUAL_MARKET: DefaultMarket = DefaultMarket {
-    market_type: "swap",
-    label: "Perpetual",
-    history: true,
-};
-
-const DEFAULT_FUTURES_MARKET: DefaultMarket = DefaultMarket {
-    market_type: "future",
-    label: "Futures",
-    history: true,
-};
-
-const DEFAULT_SPOT_ONLY: &[DefaultMarket] = &[DEFAULT_SPOT_MARKET];
-
-const DEFAULT_MARKETS_BINANCE: &[DefaultMarket] = &[
-    DEFAULT_SPOT_MARKET,
-    DefaultMarket {
-        market_type: "swap",
-        label: "USD-M Futures",
-        history: true,
-    },
-    DefaultMarket {
-        market_type: "future",
-        label: "COIN-M Futures",
-        history: false,
-    },
-];
-
-const DEFAULT_MARKETS_BINANCEUSDM: &[DefaultMarket] = &[
-    DefaultMarket {
-        market_type: "swap",
-        label: "USD-M Futures",
-        history: true,
-    },
-    DefaultMarket {
-        market_type: "future",
-        label: "USD-M Dated Futures",
-        history: true,
-    },
-];
-
-const DEFAULT_MARKETS_BITGET: &[DefaultMarket] = &[DEFAULT_SPOT_MARKET, DEFAULT_PERPETUAL_MARKET];
-
-const DEFAULT_MARKETS_BYBIT: &[DefaultMarket] = &[
-    DEFAULT_SPOT_MARKET,
-    DEFAULT_PERPETUAL_MARKET,
-    DEFAULT_FUTURES_MARKET,
-];
-
-const DEFAULT_MARKETS_HYPERLIQUID: &[DefaultMarket] =
-    &[DEFAULT_SPOT_MARKET, DEFAULT_PERPETUAL_MARKET];
-
-const DEFAULT_MARKETS_KRAKENFUTURES: &[DefaultMarket] =
-    &[DEFAULT_PERPETUAL_MARKET, DEFAULT_FUTURES_MARKET];
-
-const DEFAULT_MARKETS_OKX: &[DefaultMarket] = &[
-    DEFAULT_SPOT_MARKET,
-    DEFAULT_PERPETUAL_MARKET,
-    DEFAULT_FUTURES_MARKET,
-];
-
-/// Product matrix used when the catalog has not supplied markets.
-fn default_markets(exchange: &str) -> &'static [DefaultMarket] {
-    match exchange.trim().to_ascii_lowercase().as_str() {
-        "binance" => DEFAULT_MARKETS_BINANCE,
-        "binanceusdm" => DEFAULT_MARKETS_BINANCEUSDM,
-        "bitget" => DEFAULT_MARKETS_BITGET,
-        "bybit" => DEFAULT_MARKETS_BYBIT,
-        "hyperliquid" => DEFAULT_MARKETS_HYPERLIQUID,
-        "krakenfutures" => DEFAULT_MARKETS_KRAKENFUTURES,
-        "okx" => DEFAULT_MARKETS_OKX,
-        _ => DEFAULT_SPOT_ONLY,
-    }
-}
-
+/// Product families this build shows for `exchange` before the catalog loads.
+///
+/// The matrix itself lives in [`crate::data::products`]; this is only the
+/// `MarketInfo` wire shape of it.
 fn fallback_market_infos(exchange: &str) -> Vec<MarketInfo> {
-    default_markets(exchange)
+    let advertised = crate::data::products::products_for(exchange);
+    if advertised.is_empty() {
+        // No product contract for this venue: show the gateway's default spot
+        // market, with `history: false` because nothing is guaranteed.
+        return vec![MarketInfo::new("spot", "Spot", "spot", false)];
+    }
+    advertised
         .iter()
-        .map(|market| {
-            MarketInfo::new(
-                market.market_type,
-                market.label,
-                market.market_type,
-                market.history,
-            )
-        })
+        .copied()
+        .map(MarketInfo::from_product)
         .collect()
 }
 
@@ -333,7 +234,10 @@ impl GatewayRegistry {
         if inner.exchange_infos.is_empty() {
             compiled_default_exchanges()
                 .iter()
-                .map(|&id| ExchangeInfo::new(id, id, display_label(id)))
+                .map(|&id| {
+                    let label = crate::data::products::exchange_label(id).unwrap_or("Exchange");
+                    ExchangeInfo::new(id, id, label)
+                })
                 .collect()
         } else {
             inner.exchange_infos.clone()

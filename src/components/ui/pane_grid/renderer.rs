@@ -211,32 +211,51 @@ fn config_bool(
         .unwrap_or(default)
 }
 
+/// Desk market for a pane: the saved selection when the venue advertises it,
+/// otherwise the first selection the pane's module can serve.
+///
+/// Both the product matrix and the module capability matrix come from
+/// [`crate::data::products`]; no panel keeps its own per-venue list.
 fn resolve_market_type(
     config: Option<&serde_json::Map<String, serde_json::Value>>,
     exchange: &str,
     symbol: &str,
-) -> crate::data::trade_store::MarketType {
-    use crate::data::trade_store::MarketType;
+    module_type: &str,
+) -> crate::data::trade_store::DeskMarket {
+    use crate::data::trade_store::DeskMarket;
     let saved = config_str(config, "market_type", "");
     let requested = if saved.is_empty() {
         infer_market_type(exchange, symbol)
     } else {
-        MarketType::from_str(&saved)
+        DeskMarket::from_str(&saved)
     };
-    let available = MarketType::available_for_exchange(exchange);
+    let available = DeskMarket::desk_markets_for(exchange);
     if available.contains(&requested) {
-        requested
-    } else {
-        available[0]
+        return requested;
     }
+    let module = crate::data::products::ModuleKind::from_pane_type(module_type);
+    available
+        .iter()
+        .copied()
+        .find(|market| {
+            module.is_some_and(|module| {
+                crate::data::products::module_support(
+                    exchange,
+                    market.product(exchange, symbol),
+                    module,
+                )
+                .is_usable()
+            })
+        })
+        .unwrap_or(available[0])
 }
 
-fn infer_market_type(exchange: &str, symbol: &str) -> crate::data::trade_store::MarketType {
-    use crate::data::trade_store::{MarketType, symbol_matches};
+fn infer_market_type(exchange: &str, symbol: &str) -> crate::data::trade_store::DeskMarket {
+    use crate::data::trade_store::{DeskMarket, symbol_matches};
     // Dedicated futures venues are unambiguous, even before the gateway has
     // loaded their symbol metadata.
-    if MarketType::is_dedicated_futures_exchange(exchange) {
-        return MarketType::Futures;
+    if DeskMarket::is_dedicated_futures_exchange(exchange) {
+        return DeskMarket::Futures;
     }
     let exchange = api_exchange_id(exchange);
     let infos = crate::data::gateway_registry::GatewayRegistry::global().symbol_infos(&exchange);
@@ -244,14 +263,13 @@ fn infer_market_type(exchange: &str, symbol: &str) -> crate::data::trade_store::
         .iter()
         .find(|info| symbol_matches(&info.symbol, symbol))
     {
-        return MarketType::from_symbol_type(&info.symbol_type);
+        return DeskMarket::from_symbol_type(&info.symbol_type);
     }
     // Before the symbol catalog loads, follow the same symbol-shape inference
     // the gateway uses instead of assuming the venue's default product.
-    match crate::data::trade_store::infer_catalog_market_type(&exchange, symbol) {
-        "swap" | "future" => MarketType::Futures,
-        _ => MarketType::Spot,
-    }
+    DeskMarket::from_product(crate::data::products::infer_product(
+        &exchange, symbol, None,
+    ))
 }
 
 pub(super) fn update_pane_config(
@@ -280,8 +298,8 @@ pub(super) fn update_pane_config(
 
 fn update_exchange_config(pane_id: String, exchange: String, window: &mut Window, cx: &mut App) {
     window.defer(cx, move |_window, cx| {
-        use crate::data::trade_store::MarketType;
-        let market_type = MarketType::default_for_exchange(&exchange);
+        use crate::data::trade_store::DeskMarket;
+        let market_type = DeskMarket::default_for_exchange(&exchange);
         let symbol = symbol_choices_for_market(&exchange, market_type)
             .into_iter()
             .next()
@@ -436,18 +454,18 @@ fn symbol_choices_for_menu(exchange: &str, _current_symbol: &str) -> Vec<String>
 
 fn symbol_choices_for_market(
     exchange: &str,
-    market_type: crate::data::trade_store::MarketType,
+    market_type: crate::data::trade_store::DeskMarket,
 ) -> Vec<String> {
-    use crate::data::trade_store::MarketType;
+    use crate::data::trade_store::DeskMarket;
     let exchange = api_exchange_id(exchange);
     // Dedicated futures venues may not have rich symbol metadata loaded yet.
-    if MarketType::is_dedicated_futures_exchange(&exchange) {
+    if DeskMarket::is_dedicated_futures_exchange(&exchange) {
         return symbol_choices(&exchange);
     }
     let infos = crate::data::gateway_registry::GatewayRegistry::global().symbol_infos(&exchange);
     let filtered: Vec<String> = infos
         .iter()
-        .filter(|info| MarketType::from_symbol_type(&info.symbol_type) == market_type)
+        .filter(|info| DeskMarket::from_symbol_type(&info.symbol_type) == market_type)
         .map(|info| info.symbol.clone())
         .collect();
     if filtered.is_empty() {
@@ -1141,8 +1159,12 @@ impl PaneGridRenderer {
                 let chart_type = config_str(config_map, "type", "candle_solid");
                 let current_exchange = config_str(config_map, "exchange", "binance");
                 let current_symbol = config_str(config_map, "symbol", "BTC/USDT");
-                let current_market_type =
-                    resolve_market_type(config_map, &current_exchange, &current_symbol);
+                let current_market_type = resolve_market_type(
+                    config_map,
+                    &current_exchange,
+                    &current_symbol,
+                    module_type,
+                );
                 let current_timezone = config_str(config_map, "timezone", &self.timezone);
 
                 let is_active = self.active_pane_id.as_ref() == Some(&pane_id);
@@ -1921,7 +1943,7 @@ impl PaneGridRenderer {
                                     let timeframe = config_str(config, "interval", &config_str(config, "timeframe", "1m"));
                                     let chart_type = config_str(config, "type", "candle_solid");
                                     let market_type =
-                                        resolve_market_type(config, &exchange, &symbol);
+                                        resolve_market_type(config, &exchange, &symbol, module_type);
 
                                     let mut chart_map = self.chart_views.borrow_mut();
 
@@ -2081,7 +2103,7 @@ impl PaneGridRenderer {
                                     let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let market_type =
-                                        resolve_market_type(config, &exchange, &symbol);
+                                        resolve_market_type(config, &exchange, &symbol, module_type);
 
                                     let mut ticker_map = self.ticker_views.borrow_mut();
                                     let needs_recreate = match ticker_map.get(&pane_id) {
@@ -2118,7 +2140,7 @@ impl PaneGridRenderer {
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let limit = config_usize(config, "limit", 20);
                                     let market_type =
-                                        resolve_market_type(config, &exchange, &symbol);
+                                        resolve_market_type(config, &exchange, &symbol, module_type);
 
                                     let mut orderbook_map = self.orderbook_views.borrow_mut();
                                     let needs_recreate = match orderbook_map.get(&pane_id) {
@@ -2171,7 +2193,7 @@ impl PaneGridRenderer {
                                     let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let market_type =
-                                        resolve_market_type(config, &exchange, &symbol);
+                                        resolve_market_type(config, &exchange, &symbol, module_type);
                                     let mut tape_map = self.tape_views.borrow_mut();
                                     let needs_recreate = match tape_map.get(&pane_id) {
                                         Some(existing) => existing.exchange != exchange || existing.symbol != symbol,
@@ -2244,7 +2266,7 @@ impl PaneGridRenderer {
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let live_mode = config_bool(config, "live_mode", true);
                                     let market_type =
-                                        resolve_market_type(config, &exchange, &symbol);
+                                        resolve_market_type(config, &exchange, &symbol, module_type);
                                     let mut execution_map = self.execution_views.borrow_mut();
                                     let needs_recreate = match execution_map.get(&pane_id) {
                                         Some(existing) => existing.exchange != exchange || existing.symbol != symbol,

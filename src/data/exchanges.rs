@@ -185,24 +185,25 @@ impl ApiClient {
         rt.block_on(self.list_exchanges_async())
     }
 
-    /// List market types for an exchange (e.g. spot, future, swap).
-    /// Prefers the product families advertised by the loaded gateway catalog;
-    /// falls back to the legacy one-product inference while offline.
+    /// List product families for an exchange (e.g. spot, swap, future).
+    ///
+    /// Prefers the families advertised by the loaded gateway catalog; falls back
+    /// to the compiled product matrix in [`crate::data::products`].
     pub fn list_markets(&self, exchange_id: &str) -> Result<Vec<MarketInfo>> {
         let id = exchange_id.trim().to_ascii_lowercase();
         if let Some(markets) = GatewayRegistry::global().catalog_markets(&id) {
             return Ok(markets);
         }
-        let (value, label, market_type) = if id.ends_with("usdm") {
-            ("swap", "USD-M Futures", "swap")
-        } else if id.ends_with("coinm") {
-            ("future", "COIN-M Futures", "future")
-        } else if id.ends_with("futures") {
-            ("future", "Futures", "future")
-        } else {
-            ("spot", "Spot", "spot")
-        };
-        Ok(vec![MarketInfo::new(value, label, market_type, false)])
+        let markets: Vec<MarketInfo> = crate::data::products::products_for(&id)
+            .iter()
+            .copied()
+            .map(MarketInfo::from_product)
+            .collect();
+        if markets.is_empty() {
+            // Unknown venue: the gateway's default spot market, unverified.
+            return Ok(vec![MarketInfo::new("spot", "Spot", "spot", false)]);
+        }
+        Ok(markets)
     }
 
     /// List trading symbols for an exchange asynchronously, applying login session Bearer auth when available.

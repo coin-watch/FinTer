@@ -6,7 +6,7 @@
 //! first configured API credential for that venue.
 
 use crate::data::api_management;
-use crate::data::trade_store::MarketType;
+use crate::data::trade_store::DeskMarket;
 use ccxt::{Config, Params, TypedExchangeExt};
 
 /// Venues compiled into this build through the app's `exchange-*` features.
@@ -61,7 +61,7 @@ pub fn is_exchange_available(exchange: &str) -> bool {
 pub async fn fetch_available_balance(
     exchange: &str,
     quote: &str,
-    market_type: MarketType,
+    market_type: DeskMarket,
 ) -> Result<f64, String> {
     let exchange_id = exchange.trim().to_lowercase();
     if exchange_id.is_empty() {
@@ -91,7 +91,7 @@ pub async fn fetch_available_balance(
     }
     // Dedicated futures venues already configure their own account type. For
     // unified venues, make the selected market explicit.
-    if !MarketType::is_dedicated_futures_exchange(&exchange_id) {
+    if !DeskMarket::is_dedicated_futures_exchange(&exchange_id) {
         config = config.option_str("defaultType", market_type.ccxt_type(&exchange_id));
     }
 
@@ -102,7 +102,7 @@ pub async fn fetch_available_balance(
         )
     })?;
 
-    let balance_params = if MarketType::is_dedicated_futures_exchange(&exchange_id) {
+    let balance_params = if DeskMarket::is_dedicated_futures_exchange(&exchange_id) {
         Params::none()
     } else {
         Params::new().with_str("type", market_type.ccxt_type(&exchange_id))
