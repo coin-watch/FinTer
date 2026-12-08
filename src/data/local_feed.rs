@@ -341,6 +341,19 @@ pub(crate) fn trade_key(tick: &UnifiedTick) -> String {
     }
 }
 
+/// Rebuild the de-duplication set from the batch that was just processed.
+///
+/// The set has to stay bounded — a session runs for days — but it must never stop
+/// suppressing: the next poll re-reads an overlapping, slightly newer window, so the
+/// keys of the batch just seen are exactly the ones that still need suppressing.
+/// Emptying the set instead would let every fill in that window print a second time,
+/// and the tape is a data-integrity surface where one fill is one row. Bounded by the
+/// venue page (`trade_limit`, at most 1000), far below [`MAX_TRACKED_TRADES`].
+pub(crate) fn reset_seen_to_batch(seen: &mut HashSet<String>, batch: &[String]) {
+    seen.clear();
+    seen.extend(batch.iter().cloned());
+}
+
 async fn trades_loop(ctx: PollContext, cancel: CancellationToken) {
     let venue = ctx.venue();
     let limit = ctx.config.trade_limit.clamp(1, 1_000);
@@ -365,15 +378,19 @@ async fn trades_loop(ctx: PollContext, cancel: CancellationToken) {
                 attempts = 0;
                 since = None;
                 let mut fresh: Vec<Arc<UnifiedTick>> = Vec::with_capacity(trades.len());
+                let mut batch_keys: Vec<String> = Vec::with_capacity(trades.len());
                 for tick in trades {
-                    if seen.insert(trade_key(&tick)) {
+                    let key = trade_key(&tick);
+                    if seen.insert(key.clone()) {
                         fresh.push(Arc::new(tick));
                     }
+                    batch_keys.push(key);
                 }
                 if seen.len() > MAX_TRACKED_TRADES {
-                    // Bounded memory: the next poll re-reads the recent window, and
-                    // anything older is already off the tape's visible range.
-                    seen.clear();
+                    // Bounded memory without re-emitting: this batch's keys are the
+                    // ones the next poll can still overlap with, so keeping just them
+                    // suppresses the re-read while dropping everything older.
+                    reset_seen_to_batch(&mut seen, &batch_keys);
                 }
                 if !fresh.is_empty() {
                     // One store lock for the batch: per-trade locking serialised the
@@ -562,6 +579,43 @@ mod tests {
         );
         // An empty id is not an identity.
         assert!(trade_key(&tick(Some("  "), 1, 2.0, 3.0)).starts_with("row:"));
+    }
+
+    /// Emit pass used by the test: how many keys of `batch` are fresh?
+    fn emit(seen: &mut HashSet<String>, batch: &[String]) -> usize {
+        batch
+            .iter()
+            .filter(|key| seen.insert((*key).clone()))
+            .count()
+    }
+
+    #[test]
+    fn rebuilding_the_seen_set_keeps_each_fill_on_the_tape_once() {
+        // A session that has already de-duplicated far more fills than the cap.
+        let mut seen: HashSet<String> = HashSet::new();
+        for index in 0..MAX_TRACKED_TRADES + 10 {
+            seen.insert(format!("id:old-{index}"));
+        }
+        assert!(seen.len() > MAX_TRACKED_TRADES);
+
+        // The newest window arrives and every key in it is fresh.
+        let batch: Vec<String> = (0..50).map(|index| format!("id:new-{index}")).collect();
+        assert_eq!(
+            emit(&mut seen, &batch),
+            batch.len(),
+            "a new window must print in full"
+        );
+
+        reset_seen_to_batch(&mut seen, &batch);
+        assert_eq!(seen.len(), batch.len(), "the set shrinks to the batch");
+        assert!(seen.len() <= MAX_TRACKED_TRADES, "the set stays bounded");
+
+        // The next poll re-reads an overlapping window: nothing prints twice.
+        assert_eq!(
+            emit(&mut seen, &batch),
+            0,
+            "a re-read fill must not reach the tape again"
+        );
     }
 
     #[test]
