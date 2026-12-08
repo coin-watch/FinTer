@@ -91,10 +91,15 @@ const MAX_OFFSCREEN_ALERT_BADGES: usize = 3;
 
 /// Tracks the vertical extents already claimed by Y-axis tags.
 ///
-/// The right rail is a single column shared by the crosshair, the live price
-/// and countdown, position/order/liquidation pills, and alert pills. Tags are
-/// reserved in priority order, so the first tag to claim an interval wins and
-/// lower-priority tags (and price labels) are skipped instead of painted over.
+/// The right rail is a single column shared by the live price and countdown,
+/// position/order/liquidation pills, alert pills, and the axis price labels.
+/// Tags are reserved in priority order, so the first tag to claim an interval
+/// wins and lower-priority tags (and price labels) are skipped instead of
+/// painted over.
+///
+/// The crosshair price tag is the one exception: it is an *overlay*
+/// ([`Self::reserve_overlay`]) that paints on top of the rail and never
+/// suppresses a tag beneath it.
 ///
 /// Every reservation includes a 1px guard above and below the tag, which keeps
 /// neighbouring pills from touching.
@@ -128,6 +133,17 @@ impl YAxisTagLayout {
             return false;
         }
         self.reserved.push(Self::interval(centre_y, height));
+        true
+    }
+
+    /// Claim an **overlay** tag interval.
+    ///
+    /// An overlay tag paints *on top of* the rail: it deliberately covers
+    /// whatever sits at `centre_y`, so it must never cause a lower tag to be
+    /// skipped. Nothing is recorded and the call always succeeds; the signature
+    /// mirrors [`Self::reserve`] so the two paths stay interchangeable at the
+    /// call site.
+    fn reserve_overlay(&mut self, _centre_y: f32, _height: f32) -> bool {
         true
     }
 
@@ -1325,13 +1341,19 @@ where
         // ------------------------------------------------------------------ //
         // 10.5 Reserve Y-axis tag slots (paint pre-pass)
         // ------------------------------------------------------------------ //
-        // The right rail is a single column shared by the crosshair, live price
-        // + countdown, liquidation/position/order pills, and alerts. Reserve
-        // their vertical extents in priority order so lower-priority pills and
-        // price labels are skipped instead of overpainted.
+        // The right rail is a single column shared by the live price +
+        // countdown, liquidation/position/order pills, alerts, and the axis
+        // price labels. Reserve their vertical extents in priority order so
+        // they never overlap each other and lower-priority pills and price
+        // labels are skipped instead of overpainted.
+        //
+        // The crosshair price tag is an overlay: it paints last, on top of the
+        // rail, and never removes a label. A label under the cursor stays
+        // drawn and is simply covered by the tag, so moving the crosshair away
+        // does not change which labels exist.
         let mut y_tag_layout = YAxisTagLayout::new();
 
-        // 1. Crosshair price tag (highest priority).
+        // 1. Crosshair price tag (overlay: claims no slot).
         let crosshair_tag_y = self
             .state
             .as_ref()
@@ -1345,7 +1367,8 @@ where
             });
         let mut crosshair_tag_accepted = false;
         if let Some(y) = crosshair_tag_y {
-            crosshair_tag_accepted = y_tag_layout.reserve(y, AXIS_PILL_H);
+            // Always true: an overlay never yields to a rail tag.
+            crosshair_tag_accepted = y_tag_layout.reserve_overlay(y, AXIS_PILL_H);
         }
 
         // 2. Last-price pill, then its countdown pill stacked directly below.
@@ -3394,5 +3417,38 @@ mod tests {
         assert!(!layout.reserve(207.0, 14.0));
         assert!(layout.overlaps(200.0, 14.0));
         assert!(layout.overlaps(214.0, 14.0));
+    }
+
+    #[test]
+    fn y_axis_tag_overlay_records_nothing() {
+        let mut layout = YAxisTagLayout::new();
+        assert!(layout.reserve_overlay(100.0, 14.0));
+        // The overlay claimed no interval, so a price label at the very same
+        // row is still painted...
+        assert!(!layout.overlaps(100.0, 14.0));
+        // ...and an ordinary tag can still take the slot afterwards.
+        assert!(layout.reserve(100.0, 14.0));
+        assert!(layout.overlaps(100.0, 14.0));
+    }
+
+    #[test]
+    fn y_axis_tag_overlays_never_block_each_other() {
+        let mut layout = YAxisTagLayout::new();
+        assert!(layout.reserve_overlay(100.0, 14.0));
+        assert!(layout.reserve_overlay(100.0, 14.0));
+        assert!(layout.reserve_overlay(101.0, 14.0));
+        assert!(layout.reserved.is_empty(), "{:?}", layout.reserved);
+    }
+
+    #[test]
+    fn y_axis_tag_crosshair_overlay_leaves_the_rail_intact() {
+        // The cursor parks on the live price row: both tags must survive.
+        let mut layout = YAxisTagLayout::new();
+        assert!(layout.reserve_overlay(100.0, 14.0)); // crosshair
+        assert!(layout.reserve(100.0, 14.0)); // live price, not skipped
+        // Ordinary tags still avoid each other exactly as before.
+        assert!(!layout.reserve(100.0, 14.0));
+        assert!(!layout.reserve(106.0, 14.0));
+        assert!(layout.reserve(120.0, 14.0));
     }
 }

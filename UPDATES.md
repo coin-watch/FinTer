@@ -4,6 +4,23 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## The crosshair tag covers rail labels instead of deleting them
+
+With the crosshair active, price labels and badges on the right Y-axis rail
+disappeared wherever the cursor's tag landed: the rail reserved vertical slots in
+priority order and the crosshair claimed its band first, so any label or pill
+that collided with it was skipped instead of drawn — leaving a hole exactly where
+the pointer was. The crosshair is now an overlay
+(`YAxisTagLayout::reserve_overlay`): it claims no slot, so the label under the
+cursor is still painted and the tag simply covers it, the way a shadow would.
+Moving the crosshair away no longer changes which labels exist.
+
+Mutual avoidance among the other rail tags is unchanged: the live price and its
+countdown, liquidation/position/order pills, alerts and axis price labels still
+skip colliding neighbours. The tag itself is unchanged in size, colour and
+position, and it still paints dead last so it wins whenever it covers the
+live-price badge.
+
 ## The Market Cap header band is centred, not top-pinned
 
 The Market Cap pane's global header (`MCap`, `24h Vol`, `BTC Dom` and the

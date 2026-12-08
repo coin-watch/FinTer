@@ -81,11 +81,19 @@ are drawn.
   also writes the shared `chart_bounds` cell so `ChartPanel` can hit-test the
   axis rails.
 - **Adaptive Y-axis tags.** The right rail reserves tag slots in priority order
-  (crosshair, live price + countdown, liquidation/position/order, then
-  active-before-paused alerts) through `YAxisTagLayout`, so overlapping pills
-  and price labels are skipped instead of overpainted. Off-screen alert badges
-  cap at three per edge with a `+N` summary, and the axis width is measured from
-  price labels only so the countdown never widens it.
+  (live price + countdown, liquidation/position/order, then active-before-paused
+  alerts) through `YAxisTagLayout`, so overlapping pills and price labels are
+  skipped instead of overpainted. Off-screen alert badges cap at three per edge
+  with a `+N` summary, and the axis width is measured from price labels only so
+  the countdown never widens it.
+- **The crosshair rail tag is an overlay.** `YAxisTagLayout::reserve_overlay`
+  was added for it: unlike `reserve`, it records no interval and always
+  succeeds, because an overlay tag paints on top of the rail and must never
+  cause a lower tag to be skipped. The crosshair price badge (already painted
+  dead last) is therefore always emitted when a crosshair exists, and it
+  occludes—rather than deletes—the price label or pill under the cursor. Moving
+  the crosshair no longer changes which labels exist. Mutual avoidance among the
+  remaining, non-overlay tags is unchanged.
 - **12 px chart text.** `TIP_FONT` is 12 px to match the pane title bar, with
   `CHAR_WIDTH_EST` / `CHAR_WIDTH_BOLD_EST` scaled to 7.2 / 7.8, `Y_AXIS_MIN_W`
   raised to 60 px, and `AXIS_PILL_H` to 16 px. X-axis label spacing grows to
