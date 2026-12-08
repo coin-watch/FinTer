@@ -4,6 +4,21 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## The Market Cap header band is centred, not top-pinned
+
+The Market Cap pane's global header (`MCap`, `24h Vol`, `BTC Dom` and the
+`TREEMAP`/`TABLE` switcher) now sits on the vertical centre of its band instead
+of hugging the top edge, where it left all of the band's slack below the text.
+The band was a column wrapper with a fixed 32px (26px compact) height, 4px
+vertical padding and no vertical justification, so its one row started at the
+top padding edge. The wrapper is gone: the row itself is the band — fixed
+height, `items_center()`, no vertical padding — so centring holds by
+construction at both height modes. Everything else about the header is
+unchanged: metrics left, switcher right, the narrow (280px) and `BTC Dom`
+(470px) thresholds, the compact band trigger (below 300px wide or 120px tall),
+colours, type sizes, the bottom border, the table, the heatmap and the empty
+state.
+
 ## One catalog id is one venue: Binance is spot-only, COIN-M is its own venue, and the desk speaks BID/ASK
 
 The product contract now treats a catalog id as a venue. Binance's families were

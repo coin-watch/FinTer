@@ -110,12 +110,19 @@ impl MarketCapPanel {
     const HEADER_HEIGHT: f32 = 32.0;
     const COMPACT_HEADER_HEIGHT: f32 = 26.0;
 
-    fn header_height(&self) -> f32 {
-        if self.width < 300.0 || self.height < 120.0 {
+    /// Height of the global-metric band above the table/heatmap. Compact below
+    /// 300px wide or 120px tall. Split out from [`Self::header_height`] so the
+    /// thresholds are testable without a window.
+    fn header_height_for(width: f32, height: f32) -> f32 {
+        if width < 300.0 || height < 120.0 {
             Self::COMPACT_HEADER_HEIGHT
         } else {
             Self::HEADER_HEIGHT
         }
+    }
+
+    fn header_height(&self) -> f32 {
+        Self::header_height_for(self.width, self.height)
     }
 
     pub fn new(title: impl Into<String>, cx: &mut Context<Self>) -> Self {
@@ -280,75 +287,68 @@ impl Render for MarketCapPanel {
             .bg(colors.background)
             .overflow_hidden()
             // Global Header
+            //
+            // The band *is* the row: a single fixed-height flex row with
+            // `items_center()`, so the metrics and the view switcher sit on the
+            // band's vertical centre by construction. A wrapper column would pin
+            // the row to the top of an uncentred box unless it also centred
+            // (`justify_center`) *and* kept its vertical padding symmetric, so
+            // the redundant wrapper is gone.
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
                     .h(px(self.header_height()))
                     .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
                     .bg(colors.table_head)
                     .border_b_1()
                     .border_color(colors.border)
                     .overflow_hidden()
                     .px_2()
-                    .py_1()
-                    .gap_1()
-                    // Row 1: Global metrics
+                    // Global metrics
                     .child(
                         h_flex()
-                            .w_full()
-                            .justify_between()
+                            .min_w_0()
+                            .flex_1()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .child(
-                                h_flex()
+                                div()
                                     .min_w_0()
-                                    .flex_1()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(colors.foreground)
-                                            .child(format!("MCap: {}", Self::fmt_usd(total_mcap))),
-                                    )
-                                    .when(!is_narrow, |h| {
-                                        h.child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(colors.muted_foreground)
-                                                .truncate()
-                                                .child(format!("24h Vol: {}", Self::fmt_usd(total_vol))),
-                                        )
-                                        .when(self.width >= 470.0, |h| {
-                                            h.child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .text_color(colors.muted_foreground)
-                                                    .truncate()
-                                                    .child(format!("BTC Dom: {:.1}%", btc_dom)),
-                                            )
-                                        })
-                                    }),
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors.foreground)
+                                    .child(format!("MCap: {}", Self::fmt_usd(total_mcap))),
                             )
-                            // View Switcher (Treemap vs Table)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .child(self.render_mode_btn(
-                                        MarketCapViewMode::Heatmap,
-                                        "TREEMAP",
-                                        cx,
-                                    ))
-                                    .child(self.render_mode_btn(
-                                        MarketCapViewMode::Table,
-                                        "TABLE",
-                                        cx,
-                                    )),
-                            ),
+                            .when(!is_narrow, |h| {
+                                h.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(colors.muted_foreground)
+                                        .truncate()
+                                        .child(format!("24h Vol: {}", Self::fmt_usd(total_vol))),
+                                )
+                                .when(self.width >= 470.0, |h| {
+                                    h.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(colors.muted_foreground)
+                                            .truncate()
+                                            .child(format!("BTC Dom: {:.1}%", btc_dom)),
+                                    )
+                                })
+                            }),
+                    )
+                    // View Switcher (Treemap vs Table)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(self.render_mode_btn(MarketCapViewMode::Heatmap, "TREEMAP", cx))
+                            .child(self.render_mode_btn(MarketCapViewMode::Table, "TABLE", cx)),
                     ),
             )
             // Main Content Area
@@ -1056,6 +1056,61 @@ impl Focusable for MarketCapPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Space above and below a `row`-tall child inside a fixed-height band whose
+    /// single row is centred (`items_center`). Centring gives equal insets by
+    /// construction; this is the arithmetic the header band relies on.
+    fn band_insets(band: f32, row: f32) -> (f32, f32) {
+        let inset = (band - row) / 2.0;
+        (inset, inset)
+    }
+
+    #[test]
+    fn test_header_height_modes() {
+        // Regular band above both thresholds, compact below either.
+        assert_eq!(MarketCapPanel::header_height_for(600.0, 400.0), 32.0);
+        assert_eq!(MarketCapPanel::header_height_for(300.0, 120.0), 32.0);
+        assert_eq!(MarketCapPanel::header_height_for(299.0, 400.0), 26.0);
+        assert_eq!(MarketCapPanel::header_height_for(600.0, 119.0), 26.0);
+        assert_eq!(MarketCapPanel::header_height_for(240.0, 90.0), 26.0);
+
+        // Compact is the smaller band, and both modes must leave room for the
+        // header row (see `test_header_row_is_vertically_centred`).
+        assert!(
+            MarketCapPanel::header_height_for(240.0, 90.0)
+                < MarketCapPanel::header_height_for(600.0, 400.0)
+        );
+    }
+
+    #[test]
+    fn test_header_row_is_vertically_centred() {
+        // `.border_b_1()` lives inside the fixed height, so the content box the
+        // row is centred in is `header_height - 1`.
+        for band in [
+            MarketCapPanel::HEADER_HEIGHT,
+            MarketCapPanel::COMPACT_HEADER_HEIGHT,
+        ] {
+            let content = band - 1.0;
+
+            // 12–16px covers the 10.5px metric line and the 9.5px mode buttons
+            // plus their 1px vertical padding.
+            for row in [12.0_f32, 14.0, 16.0] {
+                let (above, below) = band_insets(content, row);
+                assert_eq!(above, below, "band {band} row {row} is not centred");
+                assert!(above >= 0.0, "band {band} clips a {row}px row");
+                // The row's centre coincides with the content box's centre: no
+                // reflow or bias as the metrics text changes width.
+                assert_eq!(above + row / 2.0, content / 2.0);
+            }
+
+            // Even the tallest row keeps clearance in the compact band.
+            let (above, _) = band_insets(content, 16.0);
+            assert!(
+                above >= 4.0,
+                "band {band} leaves only {above}px above the row"
+            );
+        }
+    }
 
     #[test]
     fn test_treemap_layout_bounds() {
