@@ -2207,6 +2207,14 @@ pub async fn fetch_ohlcv_history(
 mod tests {
     use super::*;
 
+    /// Gateway-path config for the tests below.
+    ///
+    /// `source` is pinned to [`MarketSource::Gateway`] on purpose: the tests check
+    /// gateway URL building, response parsing and request coalescing, and with the
+    /// shipped `Auto` default the route would depend on whether the machine running
+    /// the tests has a backend configured — on a bare CI runner it resolves to local
+    /// ccxt polling and the test would go to the network instead of the local test
+    /// server.
     fn base_cfg() -> BridgeConfig {
         BridgeConfig {
             rest_base_url: "https://coinwat.ch".to_string(),
@@ -2225,7 +2233,7 @@ mod tests {
             trade_limit: 100,
             trade_since_current_bar: false,
             orderbook_depth: 20,
-            source: MarketSource::Auto,
+            source: MarketSource::Gateway,
         }
     }
 
