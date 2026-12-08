@@ -101,6 +101,18 @@ are drawn.
   the larger text. The chart must stay legible rather than shrink below the
   surrounding chrome.
 
+This crate is not a workspace member, so `cargo test --workspace` never
+compiles the unit tests in this file (`YAxisTagLayout`, price range, …). Run
+them from the fork itself, against the patched `gpui`:
+
+```bash
+cargo test --manifest-path gpui-component-patched/Cargo.toml --lib \
+  --config 'patch.crates-io.gpui.path="gpui-patched"'
+```
+
+Pin `libc` to 0.2.175 first if the fork's own lockfile resolves a newer one
+(`xattr` no longer compiles against `libc >= 0.2.176` on Linux).
+
 ## `src/chart/charts/axes.rs`, `src/chart/elements/chart_view.rs` — v2 text scale
 
 `AXIS_FONT_SIZE` and `TIME_FONT_SIZE` are both 12 px. The OHLC readout box,
