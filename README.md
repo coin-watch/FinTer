@@ -145,7 +145,7 @@ FinTer runs in **Guest Mode** without a backend: it persists your layouts and se
 
 | Value | Behaviour |
 | --- | --- |
-| `auto` (default) | Use the gateway when an API origin is configured, otherwise read from the venue through ccxt. A guest install with no backend therefore renders live market data instead of an empty state. |
+| `auto` (default) | Use the gateway when the pane has one to talk to (a configured API origin), otherwise read from the venue through ccxt. A guest install with no backend therefore renders live market data instead of an empty state. |
 | `local` | Always read market data from the venue through ccxt, even when a backend is configured. |
 | `gateway` | Always use the CoinWatch gateway (`/ws` + `/api/v1/ohlcv`, `/api/v1/ticker`, `/api/v1/symbols`), the historical behaviour. This is the only source for news and market-cap data. |
 

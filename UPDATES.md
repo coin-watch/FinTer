@@ -15,9 +15,11 @@ Market data now comes straight from the venue through ccxt
 fallback (`src/data/bridge.rs` is still the single seam every pane subscribes
 through).
 
-`FINTER_MARKET_SOURCE` picks the source: `auto` (default) uses the gateway when an
-API origin is configured and ccxt otherwise, `local` always uses ccxt, `gateway`
-always uses CoinWatch. New variables `FINTER_LOCAL_TICKER_MS`,
+`FINTER_MARKET_SOURCE` picks the source: `auto` (default) uses the gateway when the
+pane has an API origin to talk to and ccxt otherwise, `local` always uses ccxt,
+`gateway` always uses CoinWatch. `auto` reads the pane's own gateway URL rather
+than process state, so an explicit endpoint always routes to that endpoint and no
+test or tool can change the decision from the outside. New variables `FINTER_LOCAL_TICKER_MS`,
 `FINTER_LOCAL_ORDERBOOK_MS`, `FINTER_LOCAL_TRADES_MS` and `FINTER_LOCAL_KLINE_MS`
 override the local poll intervals (defaults 4 s / 2 s / 2 s / 4 s).
 

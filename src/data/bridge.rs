@@ -295,14 +295,17 @@ impl BridgeConfig {
 
     /// Where this bridge's market data comes from.
     ///
-    /// Resolved per request rather than stored so a pane created before the user
-    /// configured a backend still picks the gateway up on the next poll. Every
-    /// dispatch point in this module and in
-    /// [`crate::data::gateway_registry`] goes through the same
-    /// [`MarketSource::resolve`] rule.
+    /// Decided from *this config's* gateway URL, never from ambient process state:
+    /// [`BridgeConfig::default_dev`] fills `rest_base_url` from
+    /// [`crate::data::client::service_base_url`], so a production pane routes exactly
+    /// where the app's backend setting says, while a config that names its own
+    /// gateway (`FINTER_REST_URL`, a saved layout, or a test fixture) routes there
+    /// instead of silently polling the venue.
+    ///
+    /// Resolved per request rather than stored, so a pane created before the user
+    /// configured a backend picks the gateway up on the next poll.
     pub fn market_route(&self) -> MarketRoute {
-        self.source
-            .resolve(crate::data::client::is_api_url_configured())
+        self.source.resolve(!self.rest_base_url.trim().is_empty())
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.
@@ -2210,11 +2213,9 @@ mod tests {
     /// Gateway-path config for the tests below.
     ///
     /// `source` is pinned to [`MarketSource::Gateway`] on purpose: the tests check
-    /// gateway URL building, response parsing and request coalescing, and with the
-    /// shipped `Auto` default the route would depend on whether the machine running
-    /// the tests has a backend configured — on a bare CI runner it resolves to local
-    /// ccxt polling and the test would go to the network instead of the local test
-    /// server.
+    /// gateway URL building, response parsing and request coalescing. `Auto` would
+    /// already route to this config's gateway (it has a `rest_base_url`), but pinning
+    /// keeps that independent of the default, so no test can ever reach a venue.
     fn base_cfg() -> BridgeConfig {
         BridgeConfig {
             rest_base_url: "https://coinwat.ch".to_string(),
@@ -2267,17 +2268,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_source_resolves_through_the_backend_predicate() {
+    fn auto_source_follows_the_config_gateway_url() {
+        // A pane whose config carries a gateway URL reads that gateway. Nothing about
+        // the machine running the test can change this answer.
         let mut cfg = BridgeConfig::default_dev("binance", "BTC/USDT");
         cfg.source = MarketSource::Auto;
-        let backend = crate::data::client::is_api_url_configured();
-        assert_eq!(cfg.market_route(), MarketSource::Auto.resolve(backend));
-        // The decision the whole module hinges on: no backend, local data.
-        assert_eq!(
-            MarketSource::Auto.resolve(false),
-            MarketRoute::Local,
-            "a build with no backend must read market data from ccxt"
-        );
+        cfg.rest_base_url = "https://coinwat.ch".to_string();
+        assert_eq!(cfg.market_route(), MarketRoute::Gateway);
+
+        // A pane with no gateway URL reads the venue directly. This is the guest
+        // case: `default_dev` fills `rest_base_url` from the backend setting, so an
+        // install with no endpoint lands here without any extra flag.
+        cfg.rest_base_url = String::new();
+        assert_eq!(cfg.market_route(), MarketRoute::Local);
+        cfg.rest_base_url = "   ".to_string();
+        assert_eq!(cfg.market_route(), MarketRoute::Local);
     }
 
     #[test]

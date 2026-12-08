@@ -143,6 +143,17 @@ fn compiled_exchange_infos(infos: Vec<ExchangeInfo>) -> Vec<ExchangeInfo> {
         .collect()
 }
 
+/// True when this build must not start a background network fetch.
+///
+/// The registry is populated from the CoinWatch catalog or, in local market mode,
+/// from ccxt `load_markets`. Both are network calls, and unit tests pin the
+/// built-in fallback lists instead — a spawned fetch would otherwise keep talking
+/// to a venue after the assertions ran (and on a bare CI runner it would take the
+/// local `load_markets` path).
+const fn network_fetch_disabled() -> bool {
+    cfg!(test)
+}
+
 /// REST base shared with `ApiClient` and `BridgeConfig`.
 /// Its build-channel default is staging on beta and production on release.
 fn gateway_base() -> String {
@@ -371,6 +382,9 @@ impl GatewayRegistry {
 
     /// Kick off a background fetch for the exchange list, using an explicit session token if provided.
     pub fn prefetch_exchanges_with_token(&self, token: Option<&str>) {
+        if network_fetch_disabled() {
+            return;
+        }
         let inner = Arc::clone(&self.inner);
         {
             let mut guard = inner.lock().unwrap();
@@ -395,6 +409,9 @@ impl GatewayRegistry {
 
     /// Kick off a background fetch for `exchange` symbols with optional token.
     pub fn prefetch_symbols_with_token(&self, exchange: &str, token: Option<&str>) {
+        if network_fetch_disabled() {
+            return;
+        }
         let lower = exchange.trim().to_lowercase();
         {
             let mut inner = self.inner.lock().unwrap();

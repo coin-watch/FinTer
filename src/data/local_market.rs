@@ -106,10 +106,12 @@ const REQUEST_TIMEOUT_MS: i64 = 10_000;
 
 /// Which market-data source a build should use.
 ///
-/// Parsed from [`SOURCE_ENV`]. `Auto` keeps the gateway when the build actually
-/// has one configured and falls back to ccxt when it does not — the guest case —
-/// so a fresh install with no backend still renders candles instead of an error
-/// card.
+/// Parsed from [`SOURCE_ENV`]. `Auto` keeps the gateway when there is one to talk
+/// to and falls back to ccxt when there is not — the guest case — so a fresh
+/// install with no backend still renders candles instead of an error card. What
+/// "has a gateway" means is decided by the caller: a market pane asks
+/// [`crate::data::bridge::BridgeConfig::market_route`], which reads its own config,
+/// while catalog and UI code use [`route`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MarketSource {
     /// Use the gateway when a backend URL is configured, ccxt otherwise.
@@ -160,9 +162,10 @@ impl MarketSource {
 
     /// Decide the source for one request.
     ///
-    /// `backend_configured` is whether a CoinWatch REST origin exists
-    /// ([`crate::data::client::is_api_url_configured`]). Taking it as a parameter
-    /// keeps the decision a pure function: the tests do not have to fake
+    /// `gateway_configured` is whether this request has a CoinWatch REST origin to
+    /// talk to — the pane's own `rest_base_url`, or
+    /// [`crate::data::client::is_api_url_configured`] where there is no pane. Taking
+    /// it as a parameter keeps the decision a pure function: no test has to fake
     /// environment variables or settings files to pin the rule down.
     pub fn resolve(self, backend_configured: bool) -> MarketRoute {
         match self {
@@ -196,6 +199,12 @@ pub fn configured_source() -> MarketSource {
 }
 
 /// Where market data for this process comes from right now.
+///
+/// The process-level view of [`MarketSource::resolve`], for callers that have no
+/// pane config: the symbol catalog, and the empty-state predicates. A market pane
+/// decides from its own [`crate::data::bridge::BridgeConfig`], which carries the
+/// gateway URL it should talk to — see `BridgeConfig::market_route` — so a config
+/// that names its own gateway never falls back to venue polling.
 pub fn route() -> MarketRoute {
     configured_source().resolve(crate::data::client::is_api_url_configured())
 }
