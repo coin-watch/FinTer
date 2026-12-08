@@ -193,7 +193,9 @@ impl Render for TickerPanel {
         }
 
         if self.is_loading {
-            let has_api = crate::data::client::is_api_url_configured();
+            // Local ccxt polling answers the ticker with no backend, so this is only
+            // a configuration hint when no market-data source exists at all.
+            let has_api = crate::data::local_market::market_data_available();
             return div()
                 .size_full()
                 .flex()

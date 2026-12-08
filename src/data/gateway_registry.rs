@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::data::client::{service_base_url, tokio_runtime};
 use crate::data::exchanges::{parse_exchanges_body, parse_symbols_body};
@@ -469,6 +469,31 @@ impl GatewayRegistry {
 // ---------------------------------------------------------------------------
 
 async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) {
+    if crate::data::local_market::is_local() {
+        // Local mode has no catalog endpoint: the exchange list is whatever this
+        // build compiled, which is the same matrix the offline fallback uses. No
+        // network, so this cannot fail and cannot leave `fetch_failed` set (the
+        // guest banner keys off that flag).
+        let infos: Vec<ExchangeInfo> = compiled_default_exchanges()
+            .iter()
+            .map(|&id| {
+                let label = crate::data::products::exchange_label(id).unwrap_or("Exchange");
+                ExchangeInfo::new(id, id, label)
+            })
+            .collect();
+        let mut guard = inner.lock().unwrap();
+        guard.exchanges = infos.iter().map(|info| info.id.clone()).collect();
+        guard.exchange_infos = infos;
+        guard.exchanges_loaded = true;
+        guard.fetch_failed = false;
+        guard.exchanges_fetch_in_flight = false;
+        info!(
+            "GatewayRegistry: {} compiled exchanges (local market source)",
+            guard.exchanges.len()
+        );
+        return;
+    }
+
     let base = gateway_base();
     if base.trim().is_empty() {
         let mut guard = inner.lock().unwrap();
@@ -543,6 +568,10 @@ async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) 
 }
 
 async fn fetch_symbols(inner: Arc<Mutex<RegistryInner>>, exchange: &str, token: Option<&str>) {
+    if crate::data::local_market::is_local() {
+        fetch_local_symbols(inner, exchange).await;
+        return;
+    }
     let base = gateway_base();
     let lower_exchange = exchange.trim().to_lowercase();
     if base.trim().is_empty() {
@@ -626,6 +655,55 @@ async fn fetch_symbols(inner: Arc<Mutex<RegistryInner>>, exchange: &str, token: 
             guard.symbol_fetches_in_flight.remove(&lower_exchange);
         }
     }
+}
+
+/// Symbol catalog for `exchange` from ccxt `load_markets` (local market source).
+///
+/// The public API shape is unchanged: `symbols`, `symbol_infos`, `is_loaded` and
+/// `symbols_loaded` all read the same registry state, so no consumer needs to know
+/// where the list came from.
+///
+/// A venue that cannot be reached falls back to the built-in list **and stores
+/// it**. Storing it matters: `symbols()` re-triggers a prefetch whenever a venue
+/// has no list yet, and that call happens on render paths — leaving the slot empty
+/// after a failure would fire a network request on every frame.
+async fn fetch_local_symbols(inner: Arc<Mutex<RegistryInner>>, exchange: &str) {
+    let lower_exchange = exchange.trim().to_lowercase();
+    let mut infos = crate::data::local_market::catalog_symbols(&lower_exchange).await;
+    if infos.is_empty() {
+        warn!(
+            "GatewayRegistry: {exchange} returned no ccxt markets — keeping the built-in symbol list"
+        );
+        infos = default_symbols(&lower_exchange)
+            .iter()
+            .map(|&symbol| {
+                let mut info = SymbolInfo::from_symbol(symbol);
+                // The built-in lists only carry symbol text; name the product from
+                // the same inference the rest of the app uses so a COIN-M venue is
+                // not advertised as spot.
+                info.symbol_type =
+                    crate::data::products::infer_product(&lower_exchange, symbol, None)
+                        .as_str()
+                        .to_string();
+                info
+            })
+            .collect();
+    }
+
+    let symbols: Vec<String> = infos.iter().map(|info| info.symbol.clone()).collect();
+    info!(
+        "GatewayRegistry: {} symbols loaded for {exchange} from ccxt",
+        symbols.len()
+    );
+    let mut guard = inner.lock().unwrap();
+    guard.symbols.insert(exchange.to_string(), symbols.clone());
+    guard.symbols.insert(lower_exchange.clone(), symbols);
+    guard
+        .symbol_infos
+        .insert(exchange.to_string(), infos.clone());
+    guard.symbol_infos.insert(lower_exchange.clone(), infos);
+    guard.symbol_fetches_in_flight.remove(exchange);
+    guard.symbol_fetches_in_flight.remove(&lower_exchange);
 }
 
 // ---------------------------------------------------------------------------

@@ -1268,7 +1268,10 @@ impl ChartPanel {
 
     fn render_empty(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        let is_configured = crate::data::client::is_api_url_configured();
+        // Local ccxt polling serves candles with no backend configured, so an empty
+        // chart is "loading" whenever *any* market-data source is available; the
+        // warning card is reserved for a build that has none.
+        let is_configured = crate::data::local_market::market_data_available();
         div()
             .size_full()
             .flex()

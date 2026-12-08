@@ -139,6 +139,18 @@ cargo clippy -- -D warnings
 
 FinTer runs in **Guest Mode** without a backend: it persists your layouts and settings locally and shows clear empty states when market data is unavailable. Once you sign in, the native client defaults to the hosted CoinWatch staging backend (`https://staging.coinwat.ch`) for account, profile, and settings data. Layouts are always local files.
 
+**Market data does not need a backend.** Chart candles, tickers, the trade tape, order-book depth and the symbol catalog are read straight from the venue through the ccxt adapter compiled into this build, with no account and no API key. This is REST polling (the ccxt crates here have no WebSocket `watch_*` surface), so freshness is bounded by the poll intervals in `src/data/local_feed.rs`: ticker 4 s, order book 2 s, trades 2 s, forming candle 4 s. Polling is unauthenticated and **not metered** — no CoinWatch credits are spent on market data in local mode. News and market-cap panes still require the backend.
+
+`FINTER_MARKET_SOURCE` selects the source:
+
+| Value | Behaviour |
+| --- | --- |
+| `auto` (default) | Use the gateway when an API origin is configured, otherwise read from the venue through ccxt. A guest install with no backend therefore renders live market data instead of an empty state. |
+| `local` | Always read market data from the venue through ccxt, even when a backend is configured. |
+| `gateway` | Always use the CoinWatch gateway (`/ws` + `/api/v1/ohlcv`, `/api/v1/ticker`, `/api/v1/symbols`), the historical behaviour. This is the only source for news and market-cap data. |
+
+Unknown values fall back to `auto`, so a typo cannot disable market data.
+
 Point it at a different backend in **Settings → Network & Server**, or set the environment variable before launch:
 
 ```sh
@@ -152,6 +164,11 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_API_URL` | Backend API origin for account features and defaults. |
 | `FINTER_REST_URL` | REST market gateway; defaults to the API origin. |
 | `FINTER_WS_URL` | Optional WebSocket override; defaults to `wss://<api-origin>/ws`. |
+| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default), `local` (ccxt REST polling straight from the venue) or `gateway` (CoinWatch). See above. |
+| `FINTER_LOCAL_TICKER_MS` | Local ticker poll interval in ms (default 4000, clamped to 250–300000). |
+| `FINTER_LOCAL_ORDERBOOK_MS` | Local order-book poll interval in ms (default 2000). |
+| `FINTER_LOCAL_TRADES_MS` | Local trade-tape poll interval in ms (default 2000). |
+| `FINTER_LOCAL_KLINE_MS` | Local forming-candle poll interval in ms (default 4000). |
 | `FINTER_OAUTH_URL` | Browser origin used for Google/Discord sign-in. Defaults to the API origin and refuses loopback/non-HTTPS origins; set this explicitly for local web sign-in. |
 | `FINTER_NEWS_API_URL` | News article API. |
 | `FINTER_NEWS_WS_URL` | News WebSocket stream. |

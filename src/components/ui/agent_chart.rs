@@ -45,7 +45,9 @@ impl AgentChart {
             return;
         }
 
-        if !crate::data::client::is_api_url_configured() {
+        // The agent's chart reads candles through the market bridge, so it works
+        // wherever market data works — including local ccxt polling with no backend.
+        if !crate::data::local_market::market_data_available() {
             self.loading = false;
             self.error = Some(
                 "No API service URL configured. Configure it in Settings to load charts."

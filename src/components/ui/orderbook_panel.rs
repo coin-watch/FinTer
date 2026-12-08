@@ -482,7 +482,10 @@ impl OrderBookPanel {
     /// Render empty-state placeholder.
     fn render_empty(cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        let has_api = crate::data::client::is_api_url_configured();
+        // Depth arrives from whichever source the bridge resolved, including local
+        // ccxt polling with no backend — only a build with no source at all shows
+        // the configuration hint.
+        let has_api = crate::data::local_market::market_data_available();
         div()
             .size_full()
             .flex()

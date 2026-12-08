@@ -1,21 +1,28 @@
-/// CoinWatch realtime gateway client.
-///
-/// Connects to CoinWatch's `/ws` facade and negotiates the same v2 protocol the
-/// web dashboard uses (`hello` / `sub` / `snapshot` / `delta` / `hb`). Both the
-/// native client and the browser share one endpoint; there is no legacy
-/// `?legacy=1` path.
-///
-/// Channels:
-/// - `ticker`    → [`UnifiedTick`] stream (real-time price updates)
-/// - `trades`    → [`UnifiedTick`] stream (may arrive as batches)
-/// - `orderbook` → [`OrderBook`] snapshot stream
-/// - `ohlcv`     → [`OhlcvCandle`] stream
-///
-/// OHLCV history is still fetched once via REST on the first connection so the
-/// chart has more context than the gateway's snapshot; live candle updates then
-/// merge on top. Ticker, book, and trade snapshots come from the gateway.
-///
-/// Dropping the handle cancels the supervision loop and closes the connection.
+//! Market-data bridge: the single seam every market pane reads through.
+//!
+//! Two sources feed the same four broadcast channels, chosen per request by
+//! [`crate::data::local_market::MarketSource`]:
+//!
+//! - **Gateway** (the historical path): CoinWatch's `/ws` facade, negotiating the
+//!   same v2 protocol the web dashboard uses (`hello` / `sub` / `snapshot` /
+//!   `delta` / `hb`). Both the native client and the browser share one endpoint;
+//!   there is no legacy `?legacy=1` path.
+//! - **Local**: unauthenticated ccxt REST polling straight from the venue, run by
+//!   [`crate::data::local_feed`]. This is what makes Guest Mode work with no
+//!   backend.
+//!
+//! Either way the channels and their semantics are identical:
+//! - `ticker`    → [`UnifiedTick`] stream (real-time price updates)
+//! - `trades`    → [`UnifiedTick`] stream (may arrive as batches)
+//! - `orderbook` → [`OrderBook`] snapshot stream
+//! - `ohlcv`     → [`OhlcvCandle`] stream
+//!
+//! OHLCV history is fetched once (REST on the gateway, paged `fetch_ohlcv`
+//! locally) so the chart has more context than a snapshot; live candle updates
+//! then merge on top. Consumers never learn which source answered, so dropping the
+//! gateway must not change what a pane renders.
+//!
+//! Dropping the handle cancels the supervision loop (WebSocket or polling).
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::data::client::{service_base_url, tokio_runtime};
+use crate::data::local_market::{self, MarketRoute, MarketSource};
 use crate::data::models::OhlcvCandle;
 use crate::data::orderbook::{OrderBook, PriceLevel};
 use crate::data::tick::{TradeSide, UnifiedTick};
@@ -69,10 +77,20 @@ enum TickerCacheState {
 
 static TICKER_REQUEST_CACHE: OnceLock<Mutex<HashMap<String, TickerCacheState>>> = OnceLock::new();
 
+/// One ticker snapshot for a pane, in the gateway's response shape.
+///
+/// Dispatches on the resolved source: locally the snapshot is built from a ccxt
+/// `fetch_ticker` and **nothing is metered** — local market data never touches the
+/// CoinWatch credit ledger, because there is no CoinWatch request. The gateway
+/// branch below keeps its metered behaviour, including `CreditStore::record` on a
+/// `402`.
 pub async fn fetch_ticker_snapshot(
     config: &BridgeConfig,
     module: &str,
 ) -> Option<serde_json::Value> {
+    if config.market_route() == MarketRoute::Local {
+        return fetch_local_ticker_snapshot(config, module).await;
+    }
     if config.rest_base_url.trim().is_empty() {
         return None;
     }
@@ -203,7 +221,11 @@ pub async fn fetch_ticker_snapshot(
 // Configuration
 // ---------------------------------------------------------------------------
 
-/// Runtime configuration for the coinwat.ch gateway client.
+/// Runtime configuration for one market pane's bridge.
+///
+/// The same config drives either source: [`BridgeConfig::source`] decides whether
+/// the gateway or local ccxt polling answers, and everything else (exchange,
+/// symbol, product, timeframe, channel flags) means the same thing to both.
 #[derive(Clone, Debug)]
 pub struct BridgeConfig {
     /// Base URL of the REST gateway (e.g. `"https://coinwat.ch"`).
@@ -236,6 +258,12 @@ pub struct BridgeConfig {
     pub trade_since_current_bar: bool,
     /// Order-book depth requested at subscribe time.
     pub orderbook_depth: u32,
+    /// Market-data source for this bridge.
+    ///
+    /// Defaults to [`MarketSource::Auto`], which keeps the gateway where one is
+    /// configured and falls back to local ccxt polling where none is — the guest
+    /// case. `FINTER_MARKET_SOURCE=local|gateway` forces one or the other.
+    pub source: MarketSource,
 }
 
 impl BridgeConfig {
@@ -257,11 +285,24 @@ impl BridgeConfig {
             trade_limit: 100,
             trade_since_current_bar: false,
             orderbook_depth: 20,
+            source: MarketSource::Auto,
         }
     }
 
     pub fn production(exchange: &str, symbol: &str) -> Self {
         Self::default_dev(exchange, symbol)
+    }
+
+    /// Where this bridge's market data comes from.
+    ///
+    /// Resolved per request rather than stored so a pane created before the user
+    /// configured a backend still picks the gateway up on the next poll. Every
+    /// dispatch point in this module and in
+    /// [`crate::data::gateway_registry`] goes through the same
+    /// [`MarketSource::resolve`] rule.
+    pub fn market_route(&self) -> MarketRoute {
+        self.source
+            .resolve(crate::data::client::is_api_url_configured())
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.
@@ -384,14 +425,17 @@ pub struct Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.cancel_token.cancel();
-        info!("gateway: supervision loop cancelled");
+        info!("market bridge: supervision loop cancelled");
     }
 }
 
 impl Bridge {
-    /// Connect to the gateway WebSocket and start streaming.
+    /// Start the market-data supervision loop for `config`.
     ///
-    /// The supervision loop will reconnect automatically on any disconnect.
+    /// The route is decided once, here, from the config's [`MarketSource`]: the
+    /// gateway path reconnects automatically on any disconnect, and the local path
+    /// polls until the handle is dropped. Either way the returned handle owns the
+    /// same four broadcast channels.
     pub fn start(config: BridgeConfig) -> anyhow::Result<Self> {
         let (tick_sender, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (trade_sender, _) = broadcast::channel(BROADCAST_CAPACITY);
@@ -414,19 +458,42 @@ impl Bridge {
         let tick_cache = Arc::clone(&last_tick);
         let ob_cache = Arc::clone(&last_orderbook);
 
+        let route = config.market_route();
         let supervisor = tokio_runtime().spawn(async move {
-            supervision_loop(
-                config,
-                tick_tx,
-                trade_tx,
-                ob_tx,
-                ohlcv_tx,
-                token,
-                history_cache,
-                tick_cache,
-                ob_cache,
-            )
-            .await;
+            match route {
+                MarketRoute::Local => {
+                    // Same channels, same caches, same flags — only the transport
+                    // differs, so every consumer stays source-agnostic.
+                    crate::data::local_feed::supervise(
+                        crate::data::local_feed::PollContext {
+                            config,
+                            tick_tx,
+                            trade_tx,
+                            ob_tx,
+                            ohlcv_tx,
+                            history: history_cache,
+                            last_tick: tick_cache,
+                            last_book: ob_cache,
+                        },
+                        token,
+                    )
+                    .await;
+                }
+                MarketRoute::Gateway => {
+                    supervision_loop(
+                        config,
+                        tick_tx,
+                        trade_tx,
+                        ob_tx,
+                        ohlcv_tx,
+                        token,
+                        history_cache,
+                        tick_cache,
+                        ob_cache,
+                    )
+                    .await;
+                }
+            }
         });
 
         Ok(Self {
@@ -1851,10 +1918,66 @@ async fn refresh_session_token(config: &BridgeConfig) -> Option<String> {
     Some(access_token)
 }
 
+/// Local branch of [`fetch_ticker_snapshot`].
+///
+/// Field names mirror the gateway's `/api/v1/ticker` body (`last`,
+/// `changePercent`, `quoteVolume`, `open`, `high`, `low`, `timestamp`) so a caller
+/// that already parses the gateway response needs no second code path. Nothing here
+/// touches [`crate::data::credits::CreditStore`]: a venue request FinTer makes
+/// itself is not a metered CoinWatch request.
+async fn fetch_local_ticker_snapshot(
+    config: &BridgeConfig,
+    module: &str,
+) -> Option<serde_json::Value> {
+    let venue = local_market::Venue::new(
+        &config.exchange,
+        &config.symbol,
+        crate::data::local_feed::product_for(config),
+    );
+    match local_market::ticker(venue).await {
+        Ok(tick) => {
+            debug!(
+                "local market: ticker snapshot for {module} ({} {})",
+                config.exchange, config.symbol
+            );
+            Some(serde_json::json!({
+                "exchange": tick.exchange,
+                "symbol": tick.symbol,
+                "last": tick.price,
+                "price": tick.price,
+                "open": tick.open_24h,
+                "high": tick.high_24h,
+                "low": tick.low_24h,
+                "changePercent": tick.change_24h_percent,
+                "quoteVolume": tick.quote_volume_24h,
+                "timestamp": tick.timestamp_ms,
+                "source": "local",
+            }))
+        }
+        Err(err) => {
+            warn!(
+                "local market: ticker snapshot for {module} ({} {}) failed: {err}",
+                config.exchange, config.symbol
+            );
+            None
+        }
+    }
+}
+
 pub async fn fetch_ohlcv_history(
     config: &BridgeConfig,
     until: Option<i64>,
 ) -> anyhow::Result<Vec<OhlcvCandle>> {
+    if config.market_route() == MarketRoute::Local {
+        // No backend, so no metered REST snapshot and no response cache: paging
+        // `fetch_ohlcv` is the cheapest way to get exactly the window asked for.
+        let venue = local_market::Venue::new(
+            &config.exchange,
+            &config.symbol,
+            crate::data::local_feed::product_for(config),
+        );
+        return local_market::candles(venue, &config.timeframe, config.ohlcv_limit, until).await;
+    }
     if config.rest_base_url.trim().is_empty() {
         anyhow::bail!("No API service URL configured");
     }
@@ -2102,6 +2225,7 @@ mod tests {
             trade_limit: 100,
             trade_since_current_bar: false,
             orderbook_depth: 20,
+            source: MarketSource::Auto,
         }
     }
 
@@ -2114,6 +2238,38 @@ mod tests {
         assert_eq!(cfg.timeframe, "1m");
         assert_eq!(cfg.ohlcv_limit, 500);
         assert!(cfg.market_type.is_none());
+    }
+
+    #[test]
+    fn default_dev_bridge_follows_the_market_source() {
+        assert_eq!(
+            BridgeConfig::default_dev("binance", "BTC/USDT").source,
+            MarketSource::Auto,
+            "default must not pin a transport"
+        );
+    }
+
+    #[test]
+    fn forced_source_wins_over_the_backend_configuration() {
+        let mut cfg = BridgeConfig::default_dev("binance", "BTC/USDT");
+        cfg.source = MarketSource::Local;
+        assert_eq!(cfg.market_route(), MarketRoute::Local);
+        cfg.source = MarketSource::Gateway;
+        assert_eq!(cfg.market_route(), MarketRoute::Gateway);
+    }
+
+    #[test]
+    fn auto_source_resolves_through_the_backend_predicate() {
+        let mut cfg = BridgeConfig::default_dev("binance", "BTC/USDT");
+        cfg.source = MarketSource::Auto;
+        let backend = crate::data::client::is_api_url_configured();
+        assert_eq!(cfg.market_route(), MarketSource::Auto.resolve(backend));
+        // The decision the whole module hinges on: no backend, local data.
+        assert_eq!(
+            MarketSource::Auto.resolve(false),
+            MarketRoute::Local,
+            "a build with no backend must read market data from ccxt"
+        );
     }
 
     #[test]

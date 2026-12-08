@@ -2184,7 +2184,7 @@ impl PaneGridRenderer {
                                                 let rx = bridge.subscribe_ohlcv();
                                                 let tick_rx = bridge.subscribe();
                                                 let feed = crate::data::candle_feed::CandleFeed::new(rx, Some(tick_rx), Some(timeframe.clone()));
-                                                if !crate::data::client::is_api_url_configured() {
+                                                if !crate::data::local_market::market_data_available() {
                                                     feed.set_error("No API service URL configured. Configure in Settings to stream data.".to_string());
                                                 }
                                                 let title = format!("{} {}", crate::data::products::exchange_display_name(&exchange), symbol);

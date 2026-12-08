@@ -16,6 +16,8 @@ pub mod file_control;
 pub mod gateway_registry;
 pub mod indicators;
 pub mod layout_workspace;
+pub mod local_feed;
+pub mod local_market;
 pub mod models;
 pub mod modules;
 pub mod notification_history;

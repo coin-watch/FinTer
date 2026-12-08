@@ -4646,17 +4646,22 @@ impl MainView {
 
         // ── Guest session (one-time per session) ────────────────────────
         let current_page = self.current_page;
+        // Local ccxt polling serves every market pane with no backend configured, so
+        // the "guest session can't stream" banner only fires when there is genuinely
+        // no market-data source. The `fetch_failed` branch still reports a configured
+        // backend that could not be reached.
+        let market_data_available = crate::data::local_market::market_data_available();
         let show_guest = !self.is_authenticated
             && !self.guest_banner_dismissed
             && (current_page == Page::Home || current_page == Page::Dashboard)
-            && (!crate::data::client::is_api_url_configured()
+            && (!market_data_available
                 || crate::data::gateway_registry::GatewayRegistry::global().fetch_failed());
 
         if show_guest {
             if !self.guest_toast_shown {
-                let no_api = !crate::data::client::is_api_url_configured();
+                let no_api = !market_data_available;
                 let message = if no_api {
-                    "No API service URL configured. Remote market data streaming is disabled until an API endpoint is connected."
+                    "No API service URL configured and the market source is forced to the gateway. Set FINTER_MARKET_SOURCE back to auto/local, or configure an API endpoint in Settings."
                 } else {
                     "No data could be fetched from the configured API service. Check your connection or API URL in Settings."
                 };

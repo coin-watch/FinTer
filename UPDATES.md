@@ -4,6 +4,50 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Market data comes from the venue, so Guest Mode no longer needs a backend
+
+Every market pane used to read through the CoinWatch gateway even though the ccxt
+adapter for every catalog venue was already compiled in. A build with no backend
+therefore rendered "No API service URL configured" in the chart, ticker, tape and
+order-book panes, and an empty symbol picker in the watchlist and trade desk.
+Market data now comes straight from the venue through ccxt
+(`src/data/local_market.rs`), with the gateway kept as a fully working, forceable
+fallback (`src/data/bridge.rs` is still the single seam every pane subscribes
+through).
+
+`FINTER_MARKET_SOURCE` picks the source: `auto` (default) uses the gateway when an
+API origin is configured and ccxt otherwise, `local` always uses ccxt, `gateway`
+always uses CoinWatch. New variables `FINTER_LOCAL_TICKER_MS`,
+`FINTER_LOCAL_ORDERBOOK_MS`, `FINTER_LOCAL_TRADES_MS` and `FINTER_LOCAL_KLINE_MS`
+override the local poll intervals (defaults 4 s / 2 s / 2 s / 4 s).
+
+What a reviewer should know:
+
+- **Local mode does not meter credits.** No CoinWatch request is made for candles,
+  tickers, depth, trades or the symbol catalog, so `CreditStore` is never touched
+  and no credits are spent on market data. News and market-cap panes still talk to
+  the backend and keep their "configure an API endpoint" empty states.
+- **It is REST polling, not a socket.** This ccxt release has no `watch_*` API, so
+  freshness is bounded by the poll intervals above. Two panes on the same pair run
+  two pollers (each pane owns its bridge) but share one cached ccxt client per
+  venue account, and therefore one rate limiter.
+- **The catalog comes from `load_markets`.** In local mode the watchlist and trade
+  desk symbol lists are built from ccxt markets instead of `/api/v1/symbols`, with
+  the built-in fallback lists kept for cold start and for a venue that cannot be
+  reached.
+- **The tape de-duplicates by trade id.** Polling re-reads the most recent fills on
+  every interval; each fill is printed once.
+- **Nothing changed on the wire.** `UnifiedTick`, `OrderBook`, `OhlcvCandle` and
+  `SymbolInfo` keep their shapes, and the gateway path behaves exactly as before
+  when it is selected.
+
+Live venue requests are not exercised by CI: the tests are pure functions over
+fabricated market data. During development the fetchers were run against Binance
+spot / USDⓈ-M / COIN-M, Bybit, OKX, Kraken, Kraken Futures, Bitget and Hyperliquid
+from a throwaway example (deleted before the commit), which is how the venue page
+capping described above was found. The GPUI panes themselves were not visually
+verified in that environment.
+
 ## The crosshair tag covers rail labels instead of deleting them
 
 With the crosshair active, price labels and badges on the right Y-axis rail

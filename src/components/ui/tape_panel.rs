@@ -461,7 +461,9 @@ impl Render for TapePanel {
             )
             // Scrollable Rows or Empty State
             .when(filtered_ticks.is_empty(), |el| {
-                let has_api = crate::data::client::is_api_url_configured();
+                // Trades arrive from whichever source the bridge resolved, including
+                // local ccxt polling with no backend.
+                let has_api = crate::data::local_market::market_data_available();
                 el.child(
                     div()
                         .size_full()
