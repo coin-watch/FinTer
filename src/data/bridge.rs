@@ -2637,7 +2637,9 @@ mod tests {
     fn auto_source_ignores_the_config_gateway_url() {
         // `auto` follows the process preference (env, then the settings file), whose
         // default is the venue — and never consults the gateway URL this pane carries.
-        // Comparing against the preference keeps the test independent of the shell.
+        // Comparing against the preference keeps the test independent of the shell; the
+        // shared guard keeps a settings test from changing it between the two reads.
+        let _guard = crate::data::test_support::market_globals();
         let preference = crate::data::local_market::route();
         let mut cfg = BridgeConfig::default_dev("binance", "BTC/USDT");
         cfg.source = MarketSource::Auto;
@@ -2777,7 +2779,9 @@ mod tests {
 
         // Auto follows the process preference — by default the venue — and a
         // configured origin is not a reason to prefer a relay that may have stopped
-        // serving market data.
+        // serving market data. Read under the shared guard so a settings test cannot
+        // move the preference between this read and the assertions below.
+        let _guard = crate::data::test_support::market_globals();
         let preference = crate::data::local_market::route();
         config.source = MarketSource::Auto;
         assert_eq!(config.market_route(), preference);

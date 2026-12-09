@@ -1887,8 +1887,8 @@ mod tests {
         // The preference is process-wide by design (the catalog and every pane read it),
         // so this test restores it and skips when the environment is already forcing a
         // source — the env wins over settings, which is the point of the matrix above.
-        static PREFS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = PREFS_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        // The guard is the shared one: the settings tests write this same preference.
+        let _guard = crate::data::test_support::market_globals();
         if std::env::var(SOURCE_ENV).is_ok()
             || std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok()
         {

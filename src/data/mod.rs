@@ -41,6 +41,8 @@ pub mod subscription;
 pub mod tab_settings;
 pub mod terminal_audio;
 pub mod terminal_control;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod theme;
 pub mod tick;
 pub mod trade_store;

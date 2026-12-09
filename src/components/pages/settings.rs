@@ -4123,10 +4123,10 @@ mod tests {
         use crate::data::local_market::{self, MarketRoute, TransportChoice};
         use crate::data::models::SettingsData;
 
-        // The preference is process-wide, so this test serialises on its own lock and
-        // restores the default before returning.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        // The preference is process-wide, so this test serialises on the guard every
+        // module shares (a private lock here would not exclude `local_market`'s own
+        // preference test) and restores the default before returning.
+        let _guard = crate::data::test_support::market_globals();
         if std::env::var(local_market::SOURCE_ENV).is_ok()
             || std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok()
         {
@@ -4231,6 +4231,9 @@ mod tests {
 
     #[test]
     fn apply_cloud_fields_keeps_local_settings() {
+        // `apply_cloud_fields` also re-applies the market preference, which is
+        // process-global, so this test takes the shared guard like the others.
+        let _guard = crate::data::test_support::market_globals();
         let mut committed = AppSettings::default();
         committed.agent_api_key = "local-agent-key".into();
         committed.api_key = "local-api-key".into();

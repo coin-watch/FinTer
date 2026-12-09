@@ -981,10 +981,12 @@ fn truncate_for_log(value: &str) -> String {
 #[cfg(test)]
 pub(crate) fn with_test_feeds_file<T>(body: impl FnOnce(&Path) -> T) -> T {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    // The shared guard, not a lock of this module's own: the registry is read by the
+    // `local_market` preference tests and written by the settings tests, and a private
+    // lock here would not exclude either of them.
+    let guard = crate::data::test_support::market_globals();
     let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("finter-feeds-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
