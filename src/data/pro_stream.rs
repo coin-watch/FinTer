@@ -458,6 +458,31 @@ pub(crate) fn candle_batch(rows: &[OHLCV]) -> Vec<OhlcvCandle> {
 // Supervision
 // ---------------------------------------------------------------------------
 
+/// Serve one channel for one market: socket where the venue has one, its poller where
+/// it does not.
+///
+/// This is the entry point the shared stream hub uses: one task per (market, channel),
+/// so the hub decides *when* a channel runs and this decides *how* it is delivered.
+pub(crate) async fn serve(
+    ctx: PollContext,
+    channel: local_feed::Channel,
+    cancel: CancellationToken,
+) {
+    let transport = choose_transport(Transport::configured(), pro_available(&ctx.config.exchange));
+    let exchange = ctx.config.exchange.trim().to_ascii_lowercase();
+    let compiled = crate::data::exchange_balance::is_exchange_available(&exchange);
+    if transport == Transport::Rest || !compiled {
+        debug!(
+            "local market: websocket unavailable for {} — polling {} instead",
+            ctx.label(),
+            channel.as_str()
+        );
+        local_feed::poll_channel(ctx, channel, cancel).await;
+        return;
+    }
+    serve_channel(ctx, channel, cancel).await;
+}
+
 /// Run the socket provider for one bridge.
 ///
 /// Every channel is independent: each gets its own task, its own client and its own

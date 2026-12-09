@@ -4,6 +4,49 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Panes on the same market share one stream again
+
+The CoinWatch relay served every pane from one stream, so two panes on `binance
+BTC/USDT` could not disagree. After the move to ccxt each pane ran its own upstream, and
+that was not merely wasteful: `watch_*` resolves with the *next* update from a shared
+client, so two panes consumed alternate ticks — measured on the previous build, pane A
+saw one price and pane B another inside a 20 s window, with zero ticks in common. REST
+panes each polled their own snapshot times, and the venue saw N× the request rate.
+
+- **`src/data/stream_hub.rs`** is a process-wide registry keyed by
+  (exchange, normalised symbol, product) — `BTC/USDT`, `btc/usdt` and `BTCUSDT` are one
+  entry. An entry owns the four broadcast senders, the replay caches (`last_tick`,
+  `last_book`, candle history) and one upstream task per channel, started through the
+  existing providers (`pro_stream::serve`, which still chooses socket vs poller per
+  channel). `Bridge` keeps its whole public surface; on the local route it is now a
+  subscriber instead of an owner.
+- **Channels are the union of what the panes asked for**, ref-counted per channel: a
+  ticker-only pane never starts a book subscription, a later pane (or the same pane
+  calling `subscribe_orderbook()`) adds that one channel without disturbing the others,
+  and a channel stops at zero. The entry lingers briefly after its last pane so a layout
+  rebuild does not re-handshake the venue; then it is removed and every channel is
+  cancelled.
+- **Chart bootstrap is shared**: `fetch_ohlcv_history` on the local route caches a page
+  per (market, timeframe, limit, `until` bucket) for 20 s, so two charts of the same
+  pair get the same bytes from one REST page.
+- Gateway and declared-feed routes are untouched: each of those connections is one
+  stream per bridge by design.
+
+Measured through `Bridge::start` (temporary probe, two panes on `binance:BTC/USDT`, one
+of them ticker-only and asking for the book half-way, 20 s):
+
+| | before (ws) | after (ws) | after (`FINTER_MARKET_TRANSPORT=rest`) |
+| --- | --- | --- | --- |
+| pane A ticks | 1 | 3 | 3 |
+| pane B ticks | 1 | 3 | 3 |
+| same price at the same index | 0 | 3/3 | 3/3 |
+| identical book mid/nonce | no (A had none) | yes | yes |
+| pane A books after asking mid-run | 0 | 3 | 6 |
+| venue upstreams (log lines) | two "streaming" lines | one entry, one line per channel | same |
+
+Not verified: the GPUI panes (the probe is the subscription layer they use), and the
+screens' own redraw cadence.
+
 ## The stored market source is applied at startup, not when Settings is opened
 
 The setting page could persist a source and a transport, but nothing applied them on the

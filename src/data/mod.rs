@@ -36,6 +36,7 @@ pub mod product_menu;
 pub mod products;
 pub mod session_store;
 pub mod settings;
+pub(crate) mod stream_hub;
 pub mod subscription;
 pub mod tab_settings;
 pub mod terminal_audio;

@@ -45,13 +45,13 @@ use crate::data::tick::{TradeSide, UnifiedTick};
 // ---------------------------------------------------------------------------
 
 /// Depth of the trade broadcast ring buffer.
-const BROADCAST_CAPACITY: usize = 1024;
+pub(crate) const TICK_BROADCAST_CAPACITY: usize = 1024;
 
 /// Depth of the order book broadcast ring buffer.
-const OB_BROADCAST_CAPACITY: usize = 64;
+pub(crate) const OB_BROADCAST_CAPACITY: usize = 64;
 
 /// Depth of the OHLCV broadcast ring buffer.
-const OHLCV_BROADCAST_CAPACITY: usize = 64;
+pub(crate) const OHLCV_BROADCAST_CAPACITY: usize = 64;
 
 /// Delay between WebSocket reconnection attempts (ms).
 const RECONNECT_DELAY_MS: u64 = 3_000;
@@ -593,8 +593,26 @@ impl BridgeConfig {
 
 /// Live handle to the WebSocket supervision loop.
 ///
-/// Dropping this cancels the loop and closes the WebSocket connection.
+/// Dropping this releases the subscription: a local-route pane leaves its shared
+/// market stream, and a gateway/feed pane cancels its own loop.
 pub struct Bridge {
+    source: BridgeSource,
+}
+
+/// Where this bridge's frames come from.
+///
+/// The local route is shared: every pane on the same market subscribes to one
+/// [`crate::data::stream_hub::MarketStream`], so two panes see identical frames and the
+/// venue sees one upstream. The gateway and declared-feed routes keep their own stream
+/// per bridge, because each of those connections is one connection by design.
+enum BridgeSource {
+    /// The process-wide stream for this market (local ccxt).
+    Shared(crate::data::stream_hub::HubHandle),
+    /// A stream this bridge owns (CoinWatch gateway or a declared feed).
+    Owned(OwnedStream),
+}
+
+struct OwnedStream {
     tick_sender: broadcast::Sender<Arc<UnifiedTick>>,
     trade_sender: broadcast::Sender<Arc<UnifiedTick>>,
     ob_sender: broadcast::Sender<Arc<OrderBook>>,
@@ -609,8 +627,10 @@ pub struct Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.cancel_token.cancel();
-        info!("market bridge: supervision loop cancelled");
+        if let BridgeSource::Owned(owned) = &self.source {
+            owned.cancel_token.cancel();
+            info!("market bridge: supervision loop cancelled");
+        }
     }
 }
 
@@ -644,8 +664,19 @@ impl Bridge {
     /// polls until the handle is dropped. Either way the returned handle owns the
     /// same four broadcast channels.
     pub fn start(config: BridgeConfig) -> anyhow::Result<Self> {
-        let (tick_sender, _) = broadcast::channel(BROADCAST_CAPACITY);
-        let (trade_sender, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let dispatch = Dispatch::for_config(&config);
+        if dispatch == Dispatch::Local {
+            // One upstream per market, every pane a subscriber: this is what keeps
+            // two panes on the same pair identical and the venue's request rate flat.
+            let channels = crate::data::stream_hub::channels_for(&config);
+            let handle = crate::data::stream_hub::global().acquire(&config, channels);
+            return Ok(Self {
+                source: BridgeSource::Shared(handle),
+            });
+        }
+
+        let (tick_sender, _) = broadcast::channel(TICK_BROADCAST_CAPACITY);
+        let (trade_sender, _) = broadcast::channel(TICK_BROADCAST_CAPACITY);
         let (ob_sender, _) = broadcast::channel(OB_BROADCAST_CAPACITY);
         let (ohlcv_sender, _) = broadcast::channel(OHLCV_BROADCAST_CAPACITY);
         let cancel_token = CancellationToken::new();
@@ -665,30 +696,10 @@ impl Bridge {
         let tick_cache = Arc::clone(&last_tick);
         let ob_cache = Arc::clone(&last_orderbook);
 
-        let dispatch = Dispatch::for_config(&config);
         let supervisor = tokio_runtime().spawn(async move {
             match dispatch {
-                Dispatch::Local => {
-                    // Same channels, same caches, same flags — only the transport
-                    // differs, so every consumer stays source-agnostic. The provider
-                    // itself picks the venue socket when this build has one and falls
-                    // back to the REST pollers, so `FINTER_MARKET_TRANSPORT` is honoured
-                    // in one place.
-                    crate::data::pro_stream::supervise(
-                        crate::data::local_feed::PollContext {
-                            config,
-                            tick_tx,
-                            trade_tx,
-                            ob_tx,
-                            ohlcv_tx,
-                            history: history_cache,
-                            last_tick: tick_cache,
-                            last_book: ob_cache,
-                        },
-                        token,
-                    )
-                    .await;
-                }
+                // Handled before this task existed: the hub owns the local route.
+                Dispatch::Local => {}
                 Dispatch::Feed(id) => {
                     // A declared feed speaks FinTer's own frame contract, so it fills
                     // the same channels as the other two sources.
@@ -737,54 +748,89 @@ impl Bridge {
         });
 
         Ok(Self {
-            tick_sender,
-            trade_sender,
-            ob_sender,
-            ohlcv_sender,
-            last_ohlcv_history,
-            last_tick,
-            last_orderbook,
-            cancel_token,
-            _supervisor: supervisor,
+            source: BridgeSource::Owned(OwnedStream {
+                tick_sender,
+                trade_sender,
+                ob_sender,
+                ohlcv_sender,
+                last_ohlcv_history,
+                last_tick,
+                last_orderbook,
+                cancel_token,
+                _supervisor: supervisor,
+            }),
         })
     }
 
     /// Subscribe to the trade tick stream.
     ///
     /// If a tick (e.g. from ticker snapshot) is already cached, it is replayed
-    /// immediately so new subscribers do not miss the initial price.
+    /// immediately so new subscribers do not miss the initial price — and on a shared
+    /// stream it is the very frame the other panes already painted.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<UnifiedTick>> {
-        let rx = self.tick_sender.subscribe();
-        if let Some(tick) = self.last_tick.lock().unwrap().clone() {
-            let _ = self.tick_sender.send(tick);
+        match &self.source {
+            BridgeSource::Shared(stream) => {
+                // Asking for the ticker is also how a pane that started without it
+                // joins the running stream.
+                stream.ensure(crate::data::stream_hub::HubChannel::Ticker);
+                stream.stream().subscribe_tick()
+            }
+            BridgeSource::Owned(owned) => {
+                let rx = owned.tick_sender.subscribe();
+                if let Some(tick) = owned.last_tick.lock().unwrap().clone() {
+                    let _ = owned.tick_sender.send(tick);
+                }
+                rx
+            }
         }
-        rx
     }
 
     /// Return the most recently cached tick, if any.
     pub fn latest_tick(&self) -> Option<Arc<UnifiedTick>> {
-        self.last_tick.lock().unwrap().clone()
+        match &self.source {
+            BridgeSource::Shared(stream) => stream.stream().latest_tick(),
+            BridgeSource::Owned(owned) => owned.last_tick.lock().unwrap().clone(),
+        }
     }
 
     /// Subscribe to actual executed market trades stream.
     pub fn subscribe_trades(&self) -> broadcast::Receiver<Arc<UnifiedTick>> {
-        self.trade_sender.subscribe()
+        match &self.source {
+            BridgeSource::Shared(stream) => {
+                stream.ensure(crate::data::stream_hub::HubChannel::Trades);
+                stream.stream().subscribe_trades()
+            }
+            BridgeSource::Owned(owned) => owned.trade_sender.subscribe(),
+        }
     }
 
     /// Subscribe to the order book snapshot stream.
     ///
-    /// If an order book snapshot is already cached, it is replayed immediately.
+    /// If an order book snapshot is already cached, it is replayed immediately — and a
+    /// pane that did not ask for the book at start joins the shared stream here, which
+    /// is what makes "ask later" work without restarting anything else.
     pub fn subscribe_orderbook(&self) -> broadcast::Receiver<Arc<OrderBook>> {
-        let rx = self.ob_sender.subscribe();
-        if let Some(book) = self.last_orderbook.lock().unwrap().clone() {
-            let _ = self.ob_sender.send(book);
+        match &self.source {
+            BridgeSource::Shared(stream) => {
+                stream.ensure(crate::data::stream_hub::HubChannel::Orderbook);
+                stream.stream().subscribe_orderbook()
+            }
+            BridgeSource::Owned(owned) => {
+                let rx = owned.ob_sender.subscribe();
+                if let Some(book) = owned.last_orderbook.lock().unwrap().clone() {
+                    let _ = owned.ob_sender.send(book);
+                }
+                rx
+            }
         }
-        rx
     }
 
     /// Return the most recently cached orderbook, if any.
     pub fn latest_orderbook(&self) -> Option<Arc<OrderBook>> {
-        self.last_orderbook.lock().unwrap().clone()
+        match &self.source {
+            BridgeSource::Shared(stream) => stream.stream().latest_orderbook(),
+            BridgeSource::Owned(owned) => owned.last_orderbook.lock().unwrap().clone(),
+        }
     }
 
     /// Subscribe to the OHLCV candle stream.
@@ -792,25 +838,36 @@ impl Bridge {
     /// If history is already cached, it is replayed immediately so the chart
     /// renders data without waiting for the next WS push.
     pub fn subscribe_ohlcv(&self) -> broadcast::Receiver<Arc<Vec<OhlcvCandle>>> {
-        let rx = self.ohlcv_sender.subscribe();
-        if let Some(history) = self.last_ohlcv_history.lock().unwrap().clone() {
-            info!(
-                "gateway: replaying {} cached candles to new subscriber",
-                history.len()
-            );
-            match self.ohlcv_sender.send(history) {
-                Ok(_) => info!("gateway: cache replay successful"),
-                Err(e) => warn!("gateway: cache replay failed: {}", e),
+        match &self.source {
+            BridgeSource::Shared(stream) => {
+                stream.ensure(stream.candle_channel());
+                stream.stream().subscribe_ohlcv()
             }
-        } else {
-            info!("gateway: no cached history yet — arrives after first REST fetch");
+            BridgeSource::Owned(owned) => {
+                let rx = owned.ohlcv_sender.subscribe();
+                if let Some(history) = owned.last_ohlcv_history.lock().unwrap().clone() {
+                    info!(
+                        "gateway: replaying {} cached candles to new subscriber",
+                        history.len()
+                    );
+                    match owned.ohlcv_sender.send(history) {
+                        Ok(_) => info!("gateway: cache replay successful"),
+                        Err(e) => warn!("gateway: cache replay failed: {}", e),
+                    }
+                } else {
+                    info!("gateway: no cached history yet — arrives after first REST fetch");
+                }
+                rx
+            }
         }
-        rx
     }
 
     /// Number of active trade tick subscribers.
     pub fn subscriber_count(&self) -> usize {
-        self.tick_sender.receiver_count()
+        match &self.source {
+            BridgeSource::Shared(stream) => stream.stream().tick_receivers(),
+            BridgeSource::Owned(owned) => owned.tick_sender.receiver_count(),
+        }
     }
 
     /// Check if this bridge's module (or general market-data requests) has run out of credits.
@@ -2258,14 +2315,19 @@ pub async fn fetch_ohlcv_history(
         return crate::data::feed_stream::fetch_history(spec, config, until).await;
     }
     if config.market_route() == MarketRoute::Local {
-        // No backend, so no metered REST snapshot and no response cache: paging
-        // `fetch_ohlcv` is the cheapest way to get exactly the window asked for.
+        // No backend, so no metered REST snapshot: paging `fetch_ohlcv` is the cheapest
+        // way to get exactly the window asked for. Two chart panes on the same pair and
+        // timeframe ask for the same bytes, so the page is fetched once and shared.
         let venue = local_market::Venue::new(
             &config.exchange,
             &config.symbol,
             crate::data::local_feed::product_for(config),
         );
-        return local_market::candles(venue, &config.timeframe, config.ohlcv_limit, until).await;
+        return crate::data::stream_hub::global()
+            .history(config, until, || async move {
+                local_market::candles(venue, &config.timeframe, config.ohlcv_limit, until).await
+            })
+            .await;
     }
     if config.rest_base_url.trim().is_empty() {
         anyhow::bail!("No API service URL configured");
@@ -3125,16 +3187,20 @@ mod tests {
             1000,
         ));
 
+        // The owned (gateway/feed) variant keeps its own caches: the local route's
+        // replay lives in the shared stream and is covered in `stream_hub`'s tests.
         let bridge = Bridge {
-            tick_sender: tick_tx,
-            trade_sender: trade_tx,
-            ob_sender: ob_tx,
-            ohlcv_sender: ohlcv_tx,
-            last_ohlcv_history: Arc::new(std::sync::Mutex::new(None)),
-            last_tick: Arc::new(std::sync::Mutex::new(Some(Arc::clone(&cached_tick)))),
-            last_orderbook: Arc::new(std::sync::Mutex::new(Some(Arc::clone(&cached_book)))),
-            cancel_token: CancellationToken::new(),
-            _supervisor: tokio::spawn(async {}),
+            source: BridgeSource::Owned(OwnedStream {
+                tick_sender: tick_tx,
+                trade_sender: trade_tx,
+                ob_sender: ob_tx,
+                ohlcv_sender: ohlcv_tx,
+                last_ohlcv_history: Arc::new(std::sync::Mutex::new(None)),
+                last_tick: Arc::new(std::sync::Mutex::new(Some(Arc::clone(&cached_tick)))),
+                last_orderbook: Arc::new(std::sync::Mutex::new(Some(Arc::clone(&cached_book)))),
+                cancel_token: CancellationToken::new(),
+                _supervisor: tokio::spawn(async {}),
+            }),
         };
 
         // When a subscriber attaches after bridge startup, cached tick is replayed immediately
