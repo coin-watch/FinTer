@@ -154,6 +154,18 @@ Each of the four channels is supervised on its own. If a socket cannot be create
 
 Unknown values fall back to `auto`, so a typo cannot disable market data. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
 
+### Market data in Settings → Network & Server
+
+The same choices are available in the app, and **local ccxt is the out-of-the-box default**: a fresh install reads market data from the venues with no backend, no account and no API key.
+
+- **Source** names what is serving the panes — `Local ccxt (default)` with the explanation, `CoinWatch gateway`, or `Custom feed · <id>` — and says so explicitly when an environment variable is overriding the stored choice (`Forced by FINTER_MARKET_SOURCE=gateway`).
+- **Local transport** offers `WebSocket (default)` and `REST polling`, and says when `FINTER_MARKET_TRANSPORT` is pinning one.
+- **External sources** is empty until you add something. Every entry is a URL you added yourself: the CoinWatch gateway (which appears once an API Server URL is configured) or a custom feed from `feeds.json`. Each row shows the URL and, for a feed with headers, `Authorization: <redacted>` — a header value is never rendered. Removing a feed that is currently selected puts the source back on `Local ccxt` and says so.
+- **Add data source** takes a type (`CoinWatch gateway`, or `Custom feed` with label, transport, URL, channels, optional poll interval and optional headers). Saving validates with the same rules the registry applies and shows the first error inline instead of writing a bad file.
+- **Backend Service** (the API Server URL) is for sign-in, cloud sync and account features. It only feeds market data when the CoinWatch gateway has been added and selected.
+
+The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. A change in the page is applied immediately — the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `gateway` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns.
+
 If a *forced* gateway answers that its realtime relay is switched off — HTTP `503` (body `{"error":"realtime_relay_disabled"}`), `410` or `404` on `/ws` or on `/api/v1/ohlcv` and `/api/v1/ticker` — that pane falls back to the venue for the rest of the session and logs why once, whether or not it can use a socket. Panes created later route to the venue from the start. A declared feed is unaffected.
 
 Point it at a different backend in **Settings → Network & Server**, or set the environment variable before launch:
@@ -169,8 +181,8 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_API_URL` | Backend API origin for account features and defaults. |
 | `FINTER_REST_URL` | REST market gateway; defaults to the API origin. |
 | `FINTER_WS_URL` | Optional WebSocket override; defaults to `wss://<api-origin>/ws`. |
-| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default, the venue through ccxt), `local` (the same, spelled out), `gateway` (CoinWatch) or `feed:<id>` (a custom feed). See above. |
-| `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`. Forced REST still polls the venue, it just does not subscribe. |
+| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default, the venue through ccxt), `local` (the same, spelled out), `gateway` (CoinWatch) or `feed:<id>` (a custom feed). Overrides the same setting in the app. See above. |
+| `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`. Forced REST still polls the venue, it just does not subscribe. Overrides the same setting in the app. |
 | `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
 | `FINTER_LOCAL_TICKER_MS` | Local ticker poll interval in ms (default 4000, clamped to 250–300000). |
 | `FINTER_LOCAL_ORDERBOOK_MS` | Local order-book poll interval in ms (default 2000). |

@@ -4,6 +4,50 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Market data is a first-class setting, and the venue is the default
+
+Settings → Network & Server used to be a single "API Server URL" field whose description
+claimed it drove market-data streaming. After ccxt became the default source that was
+simply false, and a user had no way to see which source was serving the panes or to add
+one deliberately while in the app.
+
+- **New "Market Data" group.** *Source* names what is serving the panes — `Local ccxt
+  (default)`, `CoinWatch gateway`, or `Custom feed · <id>` — with the one-line
+  explanation, and states plainly when `FINTER_MARKET_SOURCE` is overriding the stored
+  choice. *Local transport* offers `WebSocket (default)` and `REST polling` and says when
+  `FINTER_MARKET_TRANSPORT` is pinning one. *External sources* starts empty with a note
+  that data already comes from the venues; each added source is one row with its URL,
+  `Authorization: <redacted>` for any header, a *Use* action and *Remove*. *Add data
+  source* is an inline form (the same show/hide pattern as the AI provider editor) for a
+  CoinWatch gateway or a custom feed.
+- **Backend Service** keeps the API Server URL but now says what it is for: sign-in,
+  cloud sync and account features. It feeds market data only through the gateway source.
+- **Precedence: env > settings file > default** (`local`, `ws`), documented in the page
+  and the README. The choice is stored as `marketSource` / `marketTransport` in the
+  shared settings record, which is where the web client can see it too.
+- **No restart.** `local_market::configured_source()` and `pro_stream::Transport::configured()`
+  were read-once `OnceLock`s. They now read a shared preference
+  (`local_market::source_preference` / `transport_preference`) seeded from the settings
+  record at load and updated on every commit, so the catalog, the empty-state predicates
+  and the next bridge start follow a change immediately. `BridgeConfig::market_route`
+  resolves `Auto` through that preference.
+- **`feeds.json` is editable from the app.** `feed_sources` gained `add_feed`,
+  `remove_feed` and `reload`; the registry is a swappable `Arc` snapshot, so a running
+  feed keeps the list it started with while the next bridge sees the new one. Writes are
+  read-modify-write of the whole document through a temp file (0600) and a rename: they
+  preserve every feed and unknown key FinTer does not own, refuse to overwrite a file
+  that does not parse, and validate with the same rules the registry applies so the form
+  reports the registry's own reason. Header values are written but never logged or
+  rendered. Removing the selected feed resets the source to `local` and says so.
+
+Verified: pure unit tests (precedence matrix for source and transport, settings
+normalisation and defaults, `feeds.json` add → reload → remove → reload through
+`FINTER_FEEDS_FILE`, unknown-key preservation, rejected form leaves the file untouched,
+header redaction, selected-feed removal). Not verified: the page was **not** visually
+inspected — this environment has no display — so spacing, wrapping and the inline form's
+focus behaviour are unproven, as is the commit → save round trip through the backend
+record (only its serde shape is tested).
+
 ## A socket channel that cannot hold its data now degrades alone
 
 Review of the socket path found two defects the unit tests could not see. Both are

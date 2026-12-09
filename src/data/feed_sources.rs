@@ -30,7 +30,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -307,14 +307,33 @@ impl FeedRegistry {
     }
 }
 
-/// Process-wide registry, read once at startup.
+/// Process-wide registry, read once at startup and swapped on reload.
 ///
-/// Read once rather than per request because it is consulted on the market-data
-/// decision path, and because a feed list that changes under a running poller would
-/// only produce reconnects.
-pub fn registry() -> &'static FeedRegistry {
-    static REGISTRY: OnceLock<FeedRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(|| load_registry(&config_path()))
+/// A snapshot behind an `Arc` rather than a plain `OnceLock`: the settings page can
+/// add or remove a feed while panes are streaming, and a feed list that changed under
+/// a running poller may only produce reconnects. A caller takes a snapshot and keeps
+/// it for as long as it is using it — a running provider therefore stays on the feed
+/// it started with, while the next bridge start sees the new list.
+pub fn registry() -> Arc<FeedRegistry> {
+    cells()
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+fn cells() -> &'static RwLock<Arc<FeedRegistry>> {
+    static REGISTRY: OnceLock<RwLock<Arc<FeedRegistry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(Arc::new(load_registry(&config_path()))))
+}
+
+/// Re-read the feed file, publish the result and return it.
+///
+/// Called after [`add_feed`] / [`remove_feed`] and by the settings page's refresh, so
+/// the in-memory list never disagrees with the file on disk.
+pub fn reload() -> Arc<FeedRegistry> {
+    let fresh = Arc::new(load_registry(&config_path()));
+    *cells().write().unwrap_or_else(|err| err.into_inner()) = Arc::clone(&fresh);
+    fresh
 }
 
 /// Where the feed file lives: [`FEEDS_FILE_ENV`] when set, else the config dir.
@@ -420,6 +439,296 @@ pub fn parse_registry(text: &str) -> FeedRegistry {
     };
 
     FeedRegistry { default, feeds }
+}
+
+// ---------------------------------------------------------------------------
+// Editing the file
+// ---------------------------------------------------------------------------
+
+/// One feed the settings page is asking to add.
+///
+/// Deliberately not `Debug`: [`FeedDraft::headers`] carries the same secrets a
+/// [`FeedSpec`] does, and a derived `Debug` would print them the first time somebody
+/// logged the form state.
+#[derive(Clone, Default)]
+pub struct FeedDraft {
+    pub label: String,
+    pub kind: Option<FeedKind>,
+    pub url: String,
+    pub channels: Vec<FeedChannel>,
+    pub poll_ms: Option<u64>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Add a feed to the file, validate the result and publish it.
+///
+/// The write is a read-modify-write of the *whole* document, so anything FinTer does
+/// not own — other feeds, a `rest` block somebody hand-edited, keys from a newer
+/// version of this file — is preserved byte-for-byte as JSON. Nothing is written
+/// unless the resulting document validates and contains the new feed, and a file that
+/// does not parse is never overwritten: losing an operator's feeds to a typo in the
+/// editor would be worse than refusing to save.
+pub fn add_feed(draft: &FeedDraft) -> Result<FeedSpec, String> {
+    let path = config_path();
+    let mut document = read_document(&path)?;
+
+    let id = unique_id(&document, slugify(&draft.label));
+    let kind = draft.kind.unwrap_or(FeedKind::Ws);
+    let mut entry = serde_json::Map::new();
+    entry.insert("id".into(), serde_json::Value::String(id.clone()));
+    entry.insert(
+        "label".into(),
+        serde_json::Value::String(draft.label.trim().to_string()),
+    );
+    entry.insert(
+        "kind".into(),
+        serde_json::Value::String(kind.as_str().to_string()),
+    );
+    entry.insert(
+        "url".into(),
+        serde_json::Value::String(draft.url.trim().to_string()),
+    );
+    entry.insert(
+        "channels".into(),
+        serde_json::Value::Array(
+            draft
+                .channels
+                .iter()
+                .map(|channel| serde_json::Value::String(channel.as_str().to_string()))
+                .collect(),
+        ),
+    );
+    if let Some(poll_ms) = draft.poll_ms {
+        entry.insert("poll_ms".into(), serde_json::Value::from(poll_ms));
+    }
+    if kind == FeedKind::Rest {
+        // A `rest` feed needs at least one template to be valid. The form offers one
+        // URL, so it becomes the template for every declared channel; an operator who
+        // needs a different endpoint per channel edits the file (it is theirs).
+        let mut templates = serde_json::Map::new();
+        for channel in &draft.channels {
+            templates.insert(
+                channel.template_key().to_string(),
+                serde_json::Value::String(draft.url.trim().to_string()),
+            );
+        }
+        entry.insert("rest".into(), serde_json::Value::Object(templates));
+    }
+    let headers: serde_json::Map<String, serde_json::Value> = draft
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.trim().is_empty())
+        .map(|(name, value)| {
+            (
+                name.trim().to_string(),
+                serde_json::Value::String(value.clone()),
+            )
+        })
+        .collect();
+    if !headers.is_empty() {
+        entry.insert("headers".into(), serde_json::Value::Object(headers));
+    }
+
+    let entry = serde_json::Value::Object(entry);
+    // Validate the entry on its own first, so a bad form reports the registry's own
+    // reason instead of "the document did not contain your feed".
+    let spec = validate_feed(&entry)?;
+
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
+    let feeds = object
+        .entry("feeds".to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    match feeds {
+        serde_json::Value::Array(entries) => entries.push(entry),
+        other => {
+            return Err(format!(
+                "`feeds` in {} is not an array (found {})",
+                path.display(),
+                json_kind(other)
+            ));
+        }
+    }
+
+    write_document(&path, &document)?;
+    let registry = reload();
+    if registry.get(&spec.id).is_none() {
+        return Err(format!(
+            "feed `{}` did not survive validation; check `{}`",
+            spec.id,
+            path.display()
+        ));
+    }
+    info!(
+        "feeds: added `{}` ({} {}) to {}",
+        spec.id,
+        spec.kind.as_str(),
+        spec.url,
+        path.display()
+    );
+    Ok(spec)
+}
+
+/// Remove a feed from the file and publish the result.
+///
+/// Returns whether anything was removed. A `default` that named the removed feed is
+/// dropped with it, otherwise `FINTER_MARKET_SOURCE=feed` would resolve to a feed that
+/// no longer exists.
+pub fn remove_feed(id: &str) -> Result<bool, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("no feed id given".to_string());
+    }
+    let path = config_path();
+    let mut document = read_document(&path)?;
+
+    let Some(entries) = document
+        .get_mut("feeds")
+        .and_then(|feeds| feeds.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let before = entries.len();
+    entries.retain(|entry| {
+        !entry
+            .get("id")
+            .and_then(|value| value.as_str())
+            .is_some_and(|candidate| candidate.trim().eq_ignore_ascii_case(id))
+    });
+    let removed = entries.len() != before;
+    if !removed {
+        return Ok(false);
+    }
+
+    let names_removed = document
+        .get("default")
+        .and_then(|value| value.as_str())
+        .is_some_and(|default| default.trim().eq_ignore_ascii_case(id));
+    if names_removed && let Some(object) = document.as_object_mut() {
+        object.remove("default");
+    }
+
+    write_document(&path, &document)?;
+    reload();
+    info!("feeds: removed `{id}` from {}", path.display());
+    Ok(true)
+}
+
+/// Read the feed document, treating an absent file as an empty one.
+fn read_document(path: &Path) -> Result<serde_json::Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(value @ serde_json::Value::Object(_)) => Ok(value),
+            Ok(_) => Err(format!(
+                "{} is not a JSON object; fix it before adding a feed here",
+                path.display()
+            )),
+            Err(err) => Err(format!(
+                "{} is not valid JSON ({err}); fix it before adding a feed here",
+                path.display()
+            )),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(serde_json::Value::Object(serde_json::Map::new()))
+        }
+        Err(err) => Err(format!("could not read {}: {err}", path.display())),
+    }
+}
+
+/// Write the document through a sibling temp file and a rename.
+///
+/// A feed file holds header secrets, so the temp file is created with owner-only
+/// permissions before anything is written into it, and a crash mid-write leaves the
+/// previous file intact rather than a truncated one.
+fn write_document(path: &Path, document: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(document)
+        .map_err(|err| format!("could not serialise the feed file: {err}"))?;
+    let temp = path.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .map_err(|err| format!("could not write {}: {err}", temp.display()))?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|err| format!("could not write {}: {err}", temp.display()))?;
+    }
+    std::fs::rename(&temp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        format!("could not replace {}: {err}", path.display())
+    })
+}
+
+/// Slug a label into a feed id, the same way the validator will read it back.
+fn slugify(label: &str) -> String {
+    let mut slug = String::new();
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= MAX_ID_LEN {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "feed".to_string()
+    } else {
+        slug
+    }
+}
+
+/// First free id for `base`, so two feeds with the same label can coexist.
+fn unique_id(document: &serde_json::Value, base: String) -> String {
+    let taken: HashSet<String> = document
+        .get("feeds")
+        .and_then(|feeds| feeds.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("id").and_then(|id| id.as_str()))
+                .map(|id| id.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !taken.contains(&base) {
+        return base;
+    }
+    for suffix in 2..1000 {
+        let candidate = format!("{base}-{suffix}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
 }
 
 /// Raw feed entry. Field values are only touched by [`validate_feed`].
@@ -905,5 +1214,190 @@ mod tests {
         );
         // An unknown id stays unknown: the bridge reports it instead of guessing.
         assert!(registry.resolve("missing").is_none());
+    }
+
+    // -- editing the file ---------------------------------------------------
+    //
+    // These tests write a real file, but only through `FINTER_FEEDS_FILE`, and they
+    // serialise on a mutex because the variable and the registry are process-wide.
+
+    static FEEDS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Point the registry at a throwaway file for the duration of `body`.
+    fn with_feeds_file<T>(body: impl FnOnce(&Path) -> T) -> T {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let guard = FEEDS_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("finter-feeds-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("feeds.json");
+
+        let previous = std::env::var(FEEDS_FILE_ENV).ok();
+        // SAFETY: the lock above keeps every other test that touches this variable
+        // out, and the guard restores it before the lock is released.
+        unsafe { std::env::set_var(FEEDS_FILE_ENV, &path) };
+        let result = body(&path);
+        match previous {
+            Some(value) => unsafe { std::env::set_var(FEEDS_FILE_ENV, value) },
+            None => unsafe { std::env::remove_var(FEEDS_FILE_ENV) },
+        }
+        // Leave the process registry pointed at the real (absent) file again.
+        reload();
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(guard);
+        result
+    }
+
+    fn draft(label: &str, url: &str) -> FeedDraft {
+        FeedDraft {
+            label: label.to_string(),
+            kind: Some(FeedKind::Ws),
+            url: url.to_string(),
+            channels: FeedChannel::ALL.to_vec(),
+            poll_ms: None,
+            headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn adding_a_feed_writes_it_and_reloads_the_registry() {
+        with_feeds_file(|path| {
+            let spec =
+                add_feed(&draft("My Aggregator", "wss://feed.example/stream")).expect("feed saved");
+            assert_eq!(spec.id, "my-aggregator");
+            assert!(path.exists(), "the file must exist after a save");
+            // In memory without a manual reload, and from disk.
+            assert_eq!(
+                registry()
+                    .resolve("my-aggregator")
+                    .map(|feed| feed.label.clone()),
+                Some("My Aggregator".to_string())
+            );
+            let on_disk = std::fs::read_to_string(path).expect("file");
+            assert!(on_disk.contains("my-aggregator"));
+
+            assert!(remove_feed("my-aggregator").expect("removed"));
+            assert!(reload().resolve("my-aggregator").is_none());
+            // Removing a feed that is not there is a no-op, not an error.
+            assert!(!remove_feed("my-aggregator").expect("no-op"));
+        });
+    }
+
+    #[test]
+    fn a_second_feed_with_the_same_label_gets_its_own_id() {
+        with_feeds_file(|_| {
+            let first = add_feed(&draft("Desk feed", "wss://a.example/stream")).expect("first");
+            let second = add_feed(&draft("Desk feed", "wss://b.example/stream")).expect("second");
+            assert_eq!(first.id, "desk-feed");
+            assert_eq!(second.id, "desk-feed-2");
+            assert_eq!(registry().feeds().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_write_preserves_what_finter_does_not_own() {
+        with_feeds_file(|path| {
+            // A hand-written entry that does not validate, an unknown top-level key
+            // and a `rest` block on somebody else's feed: all of it must survive.
+            let original = r#"{
+                "default": "legacy",
+                "comment": "hand-written",
+                "feeds": [
+                    {"id": "legacy", "kind": "carrier-pigeon", "url": "pigeon://coop"},
+                    {"id": "desk", "kind": "rest", "url": "https://desk.example",
+                     "rest": {"ticker": "https://desk.example/t?ex={exchange}&sym={symbol}"},
+                     "channels": ["ticker"], "poll_ms": 1500}
+                ]
+            }"#;
+            std::fs::write(path, original).expect("seed file");
+
+            add_feed(&draft("Added", "wss://added.example/stream")).expect("added");
+
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
+            assert_eq!(written["comment"], "hand-written");
+            assert_eq!(written["default"], "legacy");
+            let feeds = written["feeds"].as_array().expect("array");
+            assert_eq!(feeds.len(), 3, "nothing was dropped");
+            assert_eq!(feeds[0]["id"], "legacy");
+            assert_eq!(
+                feeds[1]["rest"]["ticker"],
+                "https://desk.example/t?ex={exchange}&sym={symbol}"
+            );
+            assert_eq!(feeds[2]["id"], "added");
+            // The registry still skips the invalid entry rather than failing the file.
+            assert_eq!(registry().feeds().len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_bad_form_is_rejected_with_the_registrys_own_reason_and_nothing_is_written() {
+        with_feeds_file(|path| {
+            // A `ws` feed with an http URL is the registry's own complaint.
+            let err = add_feed(&draft("Wrong scheme", "https://feed.example/stream"))
+                .expect_err("rejected");
+            assert!(err.contains("scheme"), "unexpected message: {err}");
+            assert!(!path.exists(), "a rejected form must not create the file");
+
+            let mut empty = draft("No channels", "wss://feed.example/stream");
+            empty.channels.clear();
+            let err = add_feed(&empty).expect_err("rejected");
+            assert!(
+                err.contains("no usable channel"),
+                "unexpected message: {err}"
+            );
+
+            // An empty draft has no URL: the registry says so, and still writes
+            // nothing.
+            let blank = FeedDraft::default();
+            let err = add_feed(&blank).expect_err("rejected");
+            assert!(err.contains("no `url`"), "unexpected message: {err}");
+        });
+    }
+
+    #[test]
+    fn a_rest_feed_saved_from_one_url_is_polled_per_channel() {
+        with_feeds_file(|_| {
+            let mut rest = draft("Polled feed", "https://feed.example/envelope");
+            rest.kind = Some(FeedKind::Rest);
+            rest.channels = vec![FeedChannel::Ticker, FeedChannel::Ohlcv];
+            rest.poll_ms = Some(1_500);
+            let spec = add_feed(&rest).expect("rest feed saved");
+            assert_eq!(spec.kind, FeedKind::Rest);
+            assert_eq!(spec.poll_ms, Some(1_500));
+            // Only the ticked channels got a template.
+            assert!(spec.rest.ticker.is_some());
+            assert!(spec.rest.ohlcv.is_some());
+            assert!(spec.rest.trades.is_none());
+        });
+    }
+
+    #[test]
+    fn header_values_are_written_but_never_printed() {
+        with_feeds_file(|path| {
+            let mut secret = draft("Secret feed", "wss://feed.example/stream");
+            secret.headers = vec![("Authorization".to_string(), "Bearer s3cret".to_string())];
+            let spec = add_feed(&secret).expect("saved");
+            assert_eq!(spec.header_pairs().len(), 1);
+            let printed = format!("{spec:?}");
+            assert!(printed.contains("Authorization"));
+            assert!(!printed.contains("s3cret"), "a header value reached Debug");
+            let on_disk = std::fs::read_to_string(path).expect("file");
+            assert!(
+                on_disk.contains("Bearer s3cret"),
+                "the value must be stored"
+            );
+        });
+    }
+
+    #[test]
+    fn a_slug_is_short_lowercase_and_never_empty() {
+        assert_eq!(slugify("My Aggregator"), "my-aggregator");
+        assert_eq!(slugify("  --Desk__Feed--  "), "desk-feed");
+        assert_eq!(slugify("!!!"), "feed");
+        assert_eq!(slugify(&"x".repeat(200)).len(), MAX_ID_LEN);
     }
 }

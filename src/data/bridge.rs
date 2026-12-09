@@ -204,7 +204,7 @@ pub async fn fetch_ticker_snapshot(
 ) -> Option<serde_json::Value> {
     if let MarketRoute::Feed(id) = config.market_route() {
         let registry = crate::data::feed_sources::registry();
-        let Some(spec) = registry.resolve(id) else {
+        let Some(spec) = registry.resolve(&id) else {
             warn!(
                 "feed {id} is not declared in {}; no ticker snapshot for {module}",
                 crate::data::feed_sources::config_path().display()
@@ -480,8 +480,14 @@ impl BridgeConfig {
     ///
     /// Resolved per request rather than stored, so a pane that outlives a settings
     /// change follows it on the next poll.
-    pub fn market_route(&self) -> MarketRoute<'_> {
-        self.source.resolve()
+    pub fn market_route(&self) -> MarketRoute {
+        match &self.source {
+            // `Auto` is "whatever this process is configured to use": the settings
+            // page can change the source without a restart, and a pane that kept the
+            // default follows the new choice on its next route decision.
+            MarketSource::Auto => local_market::route(),
+            source => source.resolve(),
+        }
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.
@@ -2243,7 +2249,7 @@ pub async fn fetch_ohlcv_history(
         // A feed's history comes from its own `rest.ohlcv` template. When it has none
         // the error names both ways out, because the chart shows this text verbatim.
         let registry = crate::data::feed_sources::registry();
-        let Some(spec) = registry.resolve(id) else {
+        let Some(spec) = registry.resolve(&id) else {
             anyhow::bail!(
                 "feed {id} is not declared in {}",
                 crate::data::feed_sources::config_path().display()
@@ -2567,18 +2573,20 @@ mod tests {
 
     #[test]
     fn auto_source_ignores_the_config_gateway_url() {
-        // `auto` is the venue, even for a pane that carries a gateway URL: a configured
-        // backend is no longer a reason to prefer a relay over a venue ccxt can reach.
+        // `auto` follows the process preference (env, then the settings file), whose
+        // default is the venue — and never consults the gateway URL this pane carries.
+        // Comparing against the preference keeps the test independent of the shell.
+        let preference = crate::data::local_market::route();
         let mut cfg = BridgeConfig::default_dev("binance", "BTC/USDT");
         cfg.source = MarketSource::Auto;
         cfg.rest_base_url = "https://coinwat.ch".to_string();
-        assert_eq!(cfg.market_route(), MarketRoute::Local);
+        assert_eq!(cfg.market_route(), preference);
 
         // And of course with no gateway URL either.
         cfg.rest_base_url = String::new();
-        assert_eq!(cfg.market_route(), MarketRoute::Local);
+        assert_eq!(cfg.market_route(), preference);
         cfg.rest_base_url = "   ".to_string();
-        assert_eq!(cfg.market_route(), MarketRoute::Local);
+        assert_eq!(cfg.market_route(), preference);
     }
 
     #[test]
@@ -2705,14 +2713,16 @@ mod tests {
         let mut config = base_cfg();
         config.rest_base_url = "https://staging.coinwat.ch".to_string();
 
-        // Auto means the venue: a configured origin is not a reason to prefer a relay
-        // that may have stopped serving market data.
+        // Auto follows the process preference — by default the venue — and a
+        // configured origin is not a reason to prefer a relay that may have stopped
+        // serving market data.
+        let preference = crate::data::local_market::route();
         config.source = MarketSource::Auto;
-        assert_eq!(config.market_route(), MarketRoute::Local);
+        assert_eq!(config.market_route(), preference);
 
         // The same answer with no origin at all: nothing changed for guests.
         config.rest_base_url.clear();
-        assert_eq!(config.market_route(), MarketRoute::Local);
+        assert_eq!(config.market_route(), preference);
 
         // An explicit gateway still means gateway: the user asked for it.
         config.source = MarketSource::Gateway;
@@ -2720,7 +2730,10 @@ mod tests {
 
         // A declared feed is untouched by any of this.
         config.source = MarketSource::Feed("my-feed".to_string());
-        assert_eq!(config.market_route(), MarketRoute::Feed("my-feed"));
+        assert_eq!(
+            config.market_route(),
+            MarketRoute::Feed("my-feed".to_string())
+        );
     }
 
     #[test]
@@ -2746,7 +2759,7 @@ mod tests {
         );
         assert_eq!(
             config.market_route(),
-            MarketRoute::Feed("nope"),
+            MarketRoute::Feed("nope".to_string()),
             "the borrowed route agrees with the owned one"
         );
     }

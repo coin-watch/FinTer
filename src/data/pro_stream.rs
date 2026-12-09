@@ -116,6 +116,11 @@ pub(crate) enum Transport {
 
 impl Transport {
     /// Parse a [`TRANSPORT_ENV`] value. `None` means "no explicit choice".
+    ///
+    /// The runtime path goes through
+    /// [`crate::data::local_market::TransportChoice::parse`] (which also understands
+    /// the settings file); this spelling is kept for the transport matrix tests.
+    #[cfg(test)]
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ws" | "websocket" | "socket" => Some(Self::Ws),
@@ -124,27 +129,23 @@ impl Transport {
         }
     }
 
-    /// The environment's choice, read once.
+    /// The configured choice, resolved as env > settings > default.
     ///
-    /// Cached because the bridge asks on every start and `std::env::var` allocates;
-    /// an unrecognised value keeps the default and says so once.
+    /// `None` means "nothing was chosen", which keeps the historical behaviour: the
+    /// socket where the venue has one, the pollers where it does not. Both the
+    /// environment variable and the settings page are read through
+    /// [`crate::data::local_market::transport_preference`], so a change in the settings
+    /// page takes effect on the next bridge start without a restart.
     pub(crate) fn configured() -> Option<Self> {
-        static CHOICE: OnceLock<Option<Transport>> = OnceLock::new();
-        *CHOICE.get_or_init(|| match std::env::var(TRANSPORT_ENV) {
-            Ok(raw) if raw.trim().is_empty() => None,
-            Ok(raw) => {
-                let parsed = Transport::parse(&raw);
-                if parsed.is_none() {
-                    warn!(
-                        "market transport `{}` is not one of ws|rest; using the default \
-                         (websocket when the venue has one)",
-                        raw.trim()
-                    );
-                }
-                parsed
+        match crate::data::local_market::transport_preference() {
+            preference if preference.origin == crate::data::local_market::PrefOrigin::Default => {
+                None
             }
-            Err(_) => None,
-        })
+            preference => Some(match preference.value {
+                crate::data::local_market::TransportChoice::Ws => Transport::Ws,
+                crate::data::local_market::TransportChoice::Rest => Transport::Rest,
+            }),
+        }
     }
 }
 
