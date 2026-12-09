@@ -4,6 +4,59 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Settings → Network & Server reads as one page instead of a pile of paragraphs
+
+The page answered every question except the first one: *what is serving my market data
+right now?* It opened with prose, spread the same explanation under several controls,
+gave the source, the transport, the feed list, the add-form and the backend URL the same
+weight, and put the "Add data source" form in its own card that competed with the list it
+was adding to. The owner's verdict was "nhìn rất lộn xộn" — it looks like a mess.
+
+Presentation only. Every persistence key (`marketSource`, `marketTransport`, `serverUrl`),
+validator message, element id and write path is unchanged; nothing in `src/data/**` was
+touched.
+
+- **One status block, first.** The active source is a headline (`Local ccxt`,
+  `CoinWatch gateway`, `Custom feed · <id>`) with a state badge — `Default`, `Settings` or
+  `Forced` — the transport on the line beneath it (`WebSocket · venue via ccxt`), and one
+  footnote sentence. The two override notes are the only other lines, and they are stated
+  once here: `Forced by FINTER_MARKET_SOURCE=gateway — the stored source is ignored`.
+  `override_note` gained a `setting` word so the line still names what lost; the tests
+  cover both forms.
+- **External sources is a list, not a card.** Its header carries a one-line
+  description and the `Add data source` action; with nothing added it is one line
+  ("No external sources — market data comes straight from the venue.") instead of a
+  second invitation to act. The built-in source is no longer listed as if it were
+  external: the way back from an external choice is `Use venue default` on the status
+  block, which reuses the old local row's id and write path.
+- **The add-form opens under the rows, in the same section,** so adding is an action on
+  the list. Form rows share one 104 px label column, so every control starts at the same
+  x; the channel checkboxes became four chips with a reserved tick slot (selection is
+  never colour alone, and toggling never reflows the row); header rows are one line each;
+  Save (primary) and Cancel (ghost) sit bottom-right, distinct from the outline Remove
+  icon on a row. The text controls are `InputState` entities owned by `MarketUiState`,
+  created and reset when the form opens, with a change subscription feeding the plain
+  fields the validators already read.
+- **Backend Service last and quieter:** the former inline paragraph is now the group's
+  one-line description ("Sign-in, cloud sync and account features. Not a market-data
+  source."), and the API Server URL row keeps its input and default value.
+- **Typography and rhythm.** One spacing scale for the page (8/10/12/14 px), `text_lg`
+  semibold for the source headline, `text_sm` for labels and the transport line, `text_xs`
+  for footnotes and metadata, and theme tokens only (`muted`, `muted_foreground`,
+  `border`, `primary`, `info`, `danger`, `background`) — no hard-coded colours, so all ten
+  themes keep working in light and dark.
+
+Not verified: I cannot run the app in this environment, so nothing was seen on screen.
+The Rust side is verified by `cargo fmt`, `cargo clippy --workspace --all-targets` (same
+188 pre-existing `finter` warnings as before this change, none from this page) and
+`cargo test --lib components::pages::settings` (12 passing, including the rewritten
+source-block test for the label, the badge words, the route line and both override
+forms). A reviewer should open Settings → Network & Server in Guest Mode (default source,
+empty list), with `FINTER_MARKET_SOURCE=gateway` / `FINTER_MARKET_TRANSPORT=rest` set (the
+`Forced` badge and one note line each), with one feed added (row, `Active` badge, masked
+header), and with the form open plus a validation error (label cleared → the danger line
+above the footer).
+
 ## Panes on the same market share one stream again
 
 The CoinWatch relay served every pane from one stream, so two panes on `binance
