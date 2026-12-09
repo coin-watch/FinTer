@@ -806,6 +806,11 @@ impl MainView {
                         .map(|s| s == "dark")
                         .unwrap_or(false);
                     apply_theme(&theme_name, dark_mode, cx);
+                    // Same rule as the cloud path: the guest file is the record the
+                    // panes are about to be built from.
+                    crate::components::pages::settings::apply_market_preference_from_record(
+                        &settings,
+                    );
                     self.user_settings = Some(settings);
                     self.sync_toast_prefs(cx);
                     self.apply_update_channel(update_channel.as_deref(), cx);
@@ -1083,6 +1088,12 @@ impl MainView {
                         theme_name
                     );
                     apply_theme(&theme_name, dark_mode, cx);
+                    // Before any pane exists: the saved layout below builds bridges that
+                    // read this preference once, at start. Without it a stored feed or
+                    // gateway choice would only take effect after opening Settings.
+                    crate::components::pages::settings::apply_market_preference_from_record(
+                        &settings,
+                    );
                     self.user_settings = Some(settings);
                     self.sync_toast_prefs(cx);
                 }
@@ -3382,10 +3393,32 @@ impl MainView {
             .as_ref()
             .and_then(|settings| settings.server_url.as_deref())
             .and_then(crate::data::client::normalize_api_origin);
-        self.user_settings = local_server_url.map(|server_url| SettingsData {
-            server_url: Some(server_url),
-            ..Default::default()
-        });
+        // The market source is machine state like the API origin: an account switch
+        // must not silently drop a configured feed before the new record arrives.
+        let market_source = self
+            .user_settings
+            .as_ref()
+            .and_then(|settings| settings.market_source.clone());
+        let market_transport = self
+            .user_settings
+            .as_ref()
+            .and_then(|settings| settings.market_transport.clone());
+        self.user_settings = match (local_server_url, market_source) {
+            (Some(server_url), market_source) => Some(SettingsData {
+                server_url: Some(server_url),
+                market_source,
+                market_transport,
+                ..Default::default()
+            }),
+            // No origin but a stored market source: keep that, or the switch would
+            // silently reset it to the built-in default.
+            (None, Some(market_source)) => Some(SettingsData {
+                market_source: Some(market_source),
+                market_transport,
+                ..Default::default()
+            }),
+            (None, None) => None,
+        };
         self.sync_toast_prefs(cx);
         if let Some(panel) = &self.alerts_panel {
             panel.update(cx, |panel, cx| panel.clear(cx));
@@ -4162,6 +4195,15 @@ impl MainView {
                     Err(error) => {
                         tracing::warn!(?error, "Failed to load settings; keeping local settings");
                     }
+                }
+
+                // The account record may have replaced (or failed to replace) the one
+                // loaded at startup. Apply the market preference from whatever record
+                // this view now holds — before the panes below ask for market data.
+                if let Some(settings) = view.user_settings.clone() {
+                    crate::components::pages::settings::apply_market_preference_from_record(
+                        &settings,
+                    );
                 }
 
                 // Layouts are always local and load independently of auth.

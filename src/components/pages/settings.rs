@@ -319,10 +319,7 @@ impl AppSettings {
         // The market-data preference is read by the catalog, the empty-state
         // predicates and every bridge start, so it is pushed here — the one place
         // settings are committed — instead of requiring a restart.
-        crate::data::local_market::apply_settings(
-            Some(self.market_source.as_ref()),
-            Some(self.market_transport.as_ref()),
-        );
+        self.apply_market_preference();
         self.dark_mode = other.dark_mode;
         self.theme = other.theme.clone();
         self.enable_animations = other.enable_animations;
@@ -340,6 +337,18 @@ impl AppSettings {
         self.update_channel = other.update_channel.clone();
         self.sync_dashboard_tabs = other.sync_dashboard_tabs;
         self.default_timezone = other.default_timezone.clone();
+    }
+
+    /// Push this editor state's market-data preference into the market layer.
+    ///
+    /// Built as a record so the normalisation happens once, in
+    /// [`apply_market_preference_from_record`], however the value got here.
+    pub fn apply_market_preference(&self) {
+        apply_market_preference_from_record(&SettingsData {
+            market_source: Some(self.market_source.to_string()),
+            market_transport: Some(self.market_transport.to_string()),
+            ..Default::default()
+        });
     }
 
     pub fn to_settings_data(&self) -> SettingsData {
@@ -1385,6 +1394,29 @@ fn normalise_market_transport(raw: Option<&str>) -> String {
     }
 }
 
+/// Apply the market-data preference stored in a settings record.
+///
+/// The one implementation behind every seeding point: the startup loader (which has a
+/// [`SettingsData`] in hand and must run this **before** any pane or bridge is built),
+/// [`SettingsPage::new_with_data`], and `AppSettings::apply_cloud_fields` (the live
+/// commit path). Both values are normalised here, so a record written by a newer build
+/// cannot push an unknown vocabulary into the market layer.
+pub(crate) fn apply_market_preference_from_record(data: &SettingsData) {
+    // An absent key stays absent: the market layer then reports the built-in default,
+    // which is the truth for a record written before these settings existed. A present
+    // but unrecognised value normalises to the default *as a setting*, because someone
+    // did store something.
+    let source = data
+        .market_source
+        .as_deref()
+        .map(|raw| normalise_market_source(Some(raw)));
+    let transport = data
+        .market_transport
+        .as_deref()
+        .map(|raw| normalise_market_transport(Some(raw)));
+    crate::data::local_market::apply_settings(source.as_deref(), transport.as_deref());
+}
+
 /// What to fall back to when the selected feed is deleted.
 ///
 /// Removing the feed that is currently selected must not leave every pane pointed at
@@ -2317,12 +2349,10 @@ impl SettingsPage {
         cx: &mut App,
     ) -> Self {
         // The settings record is the source of truth for the market-data preference
-        // until the page commits a change, so seed the live preference from it here:
-        // the catalog, the empty-state predicates and every bridge start read it.
-        crate::data::local_market::apply_settings(
-            data.market_source.as_deref(),
-            data.market_transport.as_deref(),
-        );
+        // until the page commits a change. Startup already applies it before any pane
+        // is built; doing it again here keeps a page opened against a refreshed record
+        // consistent with itself.
+        apply_market_preference_from_record(data);
         Self {
             settings: cx.new(|_| AppSettings::from_settings_data(data, profile)),
             committed: cx.new(|_| AppSettings::from_settings_data(data, profile)),
@@ -3674,6 +3704,106 @@ mod tests {
         let written = serde_json::to_value(&legacy).expect("serialise");
         assert_eq!(written["theme"], "nord");
         assert!(written.get("marketSource").is_none() || written["marketSource"].is_null());
+    }
+
+    #[test]
+    fn the_startup_path_applies_the_stored_market_preference() {
+        use crate::data::feed_sources;
+        use crate::data::local_market::{self, MarketRoute, TransportChoice};
+        use crate::data::models::SettingsData;
+
+        // The preference is process-wide, so this test serialises on its own lock and
+        // restores the default before returning.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        if std::env::var(local_market::SOURCE_ENV).is_ok()
+            || std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok()
+        {
+            // The environment outranks the record by design, and it is read once per
+            // process; `local_market`'s precedence matrix covers that case purely.
+            return;
+        }
+
+        // The exact call `MainView::start_restore` makes, and nothing else: no settings
+        // page, no commit. Before this, the process would still be on the default and a
+        // saved gateway choice would be ignored until Settings was opened.
+        local_market::apply_settings(None, None);
+        assert_eq!(
+            local_market::source_preference().value,
+            MarketSource::Local,
+            "the process starts on the built-in default"
+        );
+
+        let mut gateway = SettingsData::default();
+        gateway.market_source = Some("gateway".to_string());
+        gateway.market_transport = Some("rest".to_string());
+        super::apply_market_preference_from_record(&gateway);
+
+        assert_eq!(
+            local_market::source_preference().value,
+            MarketSource::Gateway
+        );
+        assert_eq!(
+            local_market::source_preference().origin,
+            PrefOrigin::Settings
+        );
+        assert_eq!(local_market::route(), MarketRoute::Gateway);
+        assert_eq!(
+            local_market::transport_preference().value,
+            TransportChoice::Rest
+        );
+
+        // A declared feed resolves to itself, so a pane built after startup streams the
+        // feed the user added — not ccxt.
+        feed_sources::with_test_feeds_file(|path| {
+            std::fs::write(
+                path,
+                r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws",
+                     "url":"wss://desk.example/stream","channels":["ticker"]}]}"#,
+            )
+            .expect("seed feed file");
+            feed_sources::reload();
+
+            let mut feed = SettingsData::default();
+            feed.market_source = Some("feed:desk".to_string());
+            super::apply_market_preference_from_record(&feed);
+            assert_eq!(
+                local_market::source_preference().value,
+                MarketSource::Feed("desk".to_string())
+            );
+            assert_eq!(local_market::route(), MarketRoute::Feed("desk".to_string()));
+
+            // The next start where the file no longer lists it: the venue answers
+            // rather than a source that cannot.
+            std::fs::remove_file(path).expect("remove feed file");
+            feed_sources::reload();
+            super::apply_market_preference_from_record(&feed);
+            assert_eq!(local_market::source_preference().value, MarketSource::Local);
+        });
+
+        // The editor state uses the same implementation: `apply_cloud_fields` on every
+        // commit, and this method for anything that holds an `AppSettings`.
+        let mut editor = AppSettings::default();
+        editor.market_source = "gateway".into();
+        editor.market_transport = "rest".into();
+        editor.apply_market_preference();
+        assert_eq!(
+            local_market::source_preference().value,
+            MarketSource::Gateway
+        );
+
+        // A record written before this setting existed means the defaults — not
+        // "whatever was applied last".
+        super::apply_market_preference_from_record(&SettingsData::default());
+        assert_eq!(local_market::source_preference().value, MarketSource::Local);
+        assert_eq!(
+            local_market::source_preference().origin,
+            PrefOrigin::Default
+        );
+        assert_eq!(
+            local_market::transport_preference().value,
+            TransportChoice::Ws
+        );
     }
 
     #[test]

@@ -4,6 +4,39 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## The stored market source is applied at startup, not when Settings is opened
+
+The setting page could persist a source and a transport, but nothing applied them on the
+way up: `local_market`'s preference was seeded only by `SettingsPage::new_with_data` and
+`apply_cloud_fields`, both of which run when the page is built or committed. A user who
+added a feed, restarted and went straight to a chart got local ccxt until they opened
+Settings.
+
+- **One implementation.** `apply_market_preference_from_record(&SettingsData)` is now the
+  only place a record's `marketSource`/`marketTransport` is normalised and pushed into
+  `local_market::apply_settings`. `AppSettings::apply_market_preference` (used by
+  `apply_cloud_fields` on every commit), `SettingsPage::new_with_data` and the startup
+  loader all call it. An absent key stays absent so the market layer reports the
+  built-in default rather than a stored `local`.
+- **Applied before any pane exists.** `MainView::start_restore` applies the cached record
+  immediately after parsing it and before `restore_local_workspace`, which is what builds
+  the saved layout's panes and their bridges; `load_settings_then_modules` re-applies
+  whatever record won (account record, or the local one when the request fails or is
+  unauthenticated) before it restores the workspace; `load_guest_layout` does the same
+  for the guest file. An account switch keeps the market keys alongside the API origin
+  instead of dropping them.
+- **No reset on account switch.** `reset_workspace_for_account_switch` used to rebuild
+  `user_settings` from the API origin alone, which would have silently reset a stored
+  feed before the new account's record arrived.
+
+Verified by `the_startup_path_applies_the_stored_market_preference`: a `SettingsData`
+with `gateway` + `rest`, and one with `feed:<id>` against a declared feed, applied
+through the startup call only, change `local_market::source_preference`,
+`transport_preference` and `route()`; a feed that the file no longer lists falls back to
+the venue; a record without the keys means the defaults. Not verified: I cannot run the
+app here, so "restart → the pane uses the stored feed" is proven at the level of the
+loader call plus the preference, not by watching a window open a chart.
+
 ## Market data is a first-class setting, and the venue is the default
 
 Settings → Network & Server used to be a single "API Server URL" field whose description

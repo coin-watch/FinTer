@@ -972,6 +972,40 @@ fn truncate_for_log(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
+/// Point the process feed registry at a throwaway file for the duration of `body`.
+///
+/// Test-only, and the only way a test may set [`FEEDS_FILE_ENV`]: the variable and the
+/// in-memory registry are process-wide, so every caller serialises on one lock and both
+/// are restored before returning. Lives here rather than in the test module because the
+/// settings tests also need a declared feed to resolve a `feed:<id>` preference.
+#[cfg(test)]
+pub(crate) fn with_test_feeds_file<T>(body: impl FnOnce(&Path) -> T) -> T {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("finter-feeds-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("feeds.json");
+
+    let previous = std::env::var(FEEDS_FILE_ENV).ok();
+    // SAFETY: the lock above keeps every other test that touches this variable out,
+    // and the guard restores it before the lock is released.
+    unsafe { std::env::set_var(FEEDS_FILE_ENV, &path) };
+    let result = body(&path);
+    match previous {
+        Some(value) => unsafe { std::env::set_var(FEEDS_FILE_ENV, value) },
+        None => unsafe { std::env::remove_var(FEEDS_FILE_ENV) },
+    }
+    // Leave the process registry pointed at the real (usually absent) file again.
+    reload();
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(guard);
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests — pure: no filesystem, no network, no real config dir
 // ---------------------------------------------------------------------------
@@ -1221,34 +1255,9 @@ mod tests {
     // These tests write a real file, but only through `FINTER_FEEDS_FILE`, and they
     // serialise on a mutex because the variable and the registry are process-wide.
 
-    static FEEDS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Point the registry at a throwaway file for the duration of `body`.
+    /// Shorthand for the shared helper: one lock, one restored environment.
     fn with_feeds_file<T>(body: impl FnOnce(&Path) -> T) -> T {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        let guard = FEEDS_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("finter-feeds-{}-{unique}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("feeds.json");
-
-        let previous = std::env::var(FEEDS_FILE_ENV).ok();
-        // SAFETY: the lock above keeps every other test that touches this variable
-        // out, and the guard restores it before the lock is released.
-        unsafe { std::env::set_var(FEEDS_FILE_ENV, &path) };
-        let result = body(&path);
-        match previous {
-            Some(value) => unsafe { std::env::set_var(FEEDS_FILE_ENV, value) },
-            None => unsafe { std::env::remove_var(FEEDS_FILE_ENV) },
-        }
-        // Leave the process registry pointed at the real (absent) file again.
-        reload();
-        let _ = std::fs::remove_dir_all(&dir);
-        drop(guard);
-        result
+        with_test_feeds_file(body)
     }
 
     fn draft(label: &str, url: &str) -> FeedDraft {
