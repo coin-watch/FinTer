@@ -192,6 +192,61 @@ pub(crate) fn product_for(config: &BridgeConfig) -> MarketType {
 // Supervision
 // ---------------------------------------------------------------------------
 
+/// One of the four market-data channels a pane can ask for.
+///
+/// Shared by the pollers and the socket provider so "which channel" means one thing:
+/// a pane can stream three of them and poll the fourth, and nothing has to translate
+/// between vocabularies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Channel {
+    Ticker,
+    Trades,
+    Orderbook,
+    Ohlcv,
+}
+
+impl Channel {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Channel::Ticker => "ticker",
+            Channel::Trades => "trades",
+            Channel::Orderbook => "orderbook",
+            Channel::Ohlcv => "ohlcv",
+        }
+    }
+}
+
+/// Channels this pane's flags ask for, in a stable order.
+pub(crate) fn channels_for(config: &BridgeConfig) -> Vec<Channel> {
+    let mut channels = Vec::new();
+    if config.ticker {
+        channels.push(Channel::Ticker);
+    }
+    if config.orderbook {
+        channels.push(Channel::Orderbook);
+    }
+    if config.trades {
+        channels.push(Channel::Trades);
+    }
+    if config.kline || config.fetch_history {
+        channels.push(Channel::Ohlcv);
+    }
+    channels
+}
+
+/// Poll one channel until the pane is dropped.
+///
+/// This is the REST arm a socket channel falls back to on its own: the provider stops
+/// the failing subscription and calls this, while every other channel keeps streaming.
+pub(crate) async fn poll_channel(ctx: PollContext, channel: Channel, cancel: CancellationToken) {
+    match channel {
+        Channel::Ticker => ticker_loop(ctx, cancel).await,
+        Channel::Trades => trades_loop(ctx, cancel).await,
+        Channel::Orderbook => orderbook_loop(ctx, cancel).await,
+        Channel::Ohlcv => kline_loop(ctx, cancel).await,
+    }
+}
+
 /// Run the pollers for one bridge until it is dropped.
 ///
 /// Each enabled channel gets its own task so a slow depth request cannot delay the
@@ -220,17 +275,12 @@ pub(crate) async fn supervise(ctx: PollContext, cancel: CancellationToken) {
     );
 
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
-    if ctx.config.ticker {
-        tasks.push(tokio::spawn(ticker_loop(ctx.clone(), cancel.clone())));
-    }
-    if ctx.config.orderbook {
-        tasks.push(tokio::spawn(orderbook_loop(ctx.clone(), cancel.clone())));
-    }
-    if ctx.config.trades {
-        tasks.push(tokio::spawn(trades_loop(ctx.clone(), cancel.clone())));
-    }
-    if ctx.config.kline || ctx.config.fetch_history {
-        tasks.push(tokio::spawn(kline_loop(ctx.clone(), cancel.clone())));
+    for channel in channels_for(&ctx.config) {
+        tasks.push(tokio::spawn(poll_channel(
+            ctx.clone(),
+            channel,
+            cancel.clone(),
+        )));
     }
 
     cancel.cancelled().await;

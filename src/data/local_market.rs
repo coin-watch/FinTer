@@ -385,6 +385,24 @@ struct CachedClient {
 type ClientHandle = Arc<tokio::sync::Mutex<CachedClient>>;
 type ClientCache = HashMap<ClientKey, ClientHandle>;
 
+impl CachedClient {
+    /// Drop this client from the process-wide cache.
+    ///
+    /// Called when the client has proven unusable (a load that yields no markets), so
+    /// the next request builds a fresh one instead of inheriting the broken instance.
+    /// Requests already holding this handle finish on it; only new lookups see the
+    /// fresh client, which is exactly the granularity we need.
+    fn evict(&self) {
+        let key = ClientKey {
+            exchange: self.exchange.clone(),
+            account_type: self.account_type,
+        };
+        with_clients(|cache| {
+            cache.remove(&key);
+        });
+    }
+}
+
 /// Process-wide client cache.
 ///
 /// The typed ccxt methods take `&mut self`, so each client sits behind its own
@@ -472,11 +490,28 @@ async fn ensure_markets(entry: &mut CachedClient) -> anyhow::Result<Arc<Vec<Mark
     // `reload` tells ccxt to refetch; the first call only needs to load.
     let reload = entry.markets_loaded_at.is_some();
     entry.client.load_markets(reload).await;
-    let markets = entry.client.markets();
+    let mut markets = entry.client.markets();
     if markets.is_empty() {
-        // `load_markets` folds a venue error into an empty list, so this is where a
-        // network failure surfaces. Keep whatever we had before: a stale symbol
-        // list still resolves symbols that have not been delisted.
+        // A load can be cut short: ccxt fills its market map before the request
+        // finishes, so a task cancelled mid-`load_markets` (a pane being dropped, a
+        // socket channel giving up) leaves a client whose next `load_markets(false)`
+        // returns that half-filled map *instantly* — no request, no error, no markets.
+        // The same shape appears when a venue answers with an empty list once. Force
+        // one real reload before believing it, otherwise a single hiccup poisons this
+        // (venue, account type) for the rest of the process.
+        warn!(
+            "local market: {} ({}) has no markets after a load — reloading once",
+            entry.exchange.to_uppercase(),
+            entry.account_type
+        );
+        entry.client.load_markets(true).await;
+        markets = entry.client.markets();
+    }
+    if markets.is_empty() {
+        // Still nothing: this client is not going to serve anything, so drop it instead
+        // of letting every later poll repeat the same instant failure. The next request
+        // builds a fresh one.
+        entry.evict();
         anyhow::bail!(
             "{} ({}) returned no markets",
             entry.exchange.to_uppercase(),
@@ -1378,6 +1413,40 @@ mod tests {
                 MarketType::Future,
             ),
         ]
+    }
+
+    // -- client cache ------------------------------------------------------
+
+    /// A client that cannot load markets must not be handed back for ever.
+    ///
+    /// This is the regression for the socket handover: a `load_markets` cut short (the
+    /// pane's channel task was dropped mid-request) leaves ccxt with a non-null but
+    /// empty market map, and every later `load_markets(false)` returns it *instantly*.
+    /// Before, that client stayed in the cache and every REST poller failed in
+    /// microseconds for the rest of the process; now `ensure_markets` evicts it, so the
+    /// next request builds a fresh one.
+    #[cfg(feature = "exchange-binance")]
+    #[tokio::test]
+    async fn a_client_that_yielded_no_markets_is_evicted() {
+        let poisoned = client_for("binance", MarketType::Spot)
+            .await
+            .expect("cached client");
+        {
+            let entry = poisoned.lock().await;
+            entry.evict();
+        }
+        let fresh = client_for("binance", MarketType::Spot)
+            .await
+            .expect("fresh client");
+        assert!(
+            !Arc::ptr_eq(&poisoned, &fresh),
+            "an evicted client must not be reused"
+        );
+        // Leave the cache as we found it.
+        {
+            let entry = fresh.lock().await;
+            entry.evict();
+        }
     }
 
     // -- source parsing / routing ------------------------------------------

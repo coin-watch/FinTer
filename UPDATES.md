@@ -4,6 +4,62 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## A socket channel that cannot hold its data now degrades alone
+
+Review of the socket path found two defects the unit tests could not see. Both are
+fixed, and the fix is verified through `Bridge::start` rather than through an internal
+helper.
+
+- **Per-channel supervision.** `src/data/pro_stream.rs` used to carry one health
+  counter for the pane: after three book failures the *whole* pane was handed to the
+  REST pollers, so a bad book took a working tape and ticker down with it. Each of the
+  four channels now runs in its own task with its own client, its own
+  `ChannelHealth`, and its own route (`ChannelRoute::{Socket,Rest}`); only the failing
+  channel is handed to `local_feed::poll_channel`, the other three keep streaming.
+- **`ChecksumError` and `InvalidNonce` are resync signals, not failures.** ccxt
+  documents both as "call `watchOrderBook` again". The channel drops *its* client and
+  resubscribes without touching the failure streak. Because a channel can flap
+  (publish one book per resubscribe, measured on OKX `SOL/USDT`: one cycle every six
+  seconds, 2 books in 25 s), resubscribes are also budgeted over the channel's
+  lifetime (`MAX_LIFETIME_RESYNCS = 8`), after which that channel is polled.
+- **The REST handoff was poisoned by the socket provider.** ccxt fills its market map
+  *before* `load_markets` finishes, so a task cancelled mid-load left a client whose
+  next `load_markets(false)` returned that half-filled map instantly — every poller in
+  the handoff failed with `BINANCE (spot) returned no markets` in microseconds for the
+  rest of the process, while a fresh process worked. `local_market::ensure_markets`
+  now forces one real reload when a load yields no markets and *evicts* the client if
+  that also comes back empty, so the next request builds a fresh one.
+- **The book is subscribed at the venue's default depth.** Venues accept a fixed depth
+  menu (Bybit spot: 1/50/200/1000, Kraken: 10/25/100/500/1000) and `ccxt-pro` validates
+  it by *panicking*, not by returning an error, so the requested depth killed the book
+  task before it could fall back. The socket now always asks for the venue's own book
+  and trims to `orderbook_depth` locally; the REST poller still honours the depth
+  exactly.
+- **Two smaller hardening steps.** A one-sided book is dropped instead of published
+  (venues push a partial snapshot on subscribe), and a `watch_*` call that panics is
+  converted into an ordinary channel failure, so a crate panic can never leave a pane
+  with a socket that silently delivers nothing.
+
+Measured through `Bridge::start`, 25 s per venue, default transport (`ws`), all four
+channels subscribed:
+
+| Venue | ticks | trades | books | candle batches | book route |
+| --- | --- | --- | --- | --- | --- |
+| binance `BTC/USDT` | 9 | 731 | 5 | 5 | REST poll (deliberate) |
+| bybit `ETH/USDT` | 29 | 55 | 182 | 9 | socket |
+| okx `SOL/USDT` | 72 | 3 | 2 | 3 | socket, flapping → REST after 75 s |
+| kraken `BTC/USD` | 14 | 24 | 105 | 14 | socket |
+| binanceusdm `BTC/USDT:USDT` | 10 | 857 | 11 | 34 | REST poll (deliberate) |
+
+A 75 s run of the same probe on OKX `SOL/USDT` shows the budget working: six
+resubscribes, then `polling orderbook over REST for OKX SOL/USDT (1m) only`, with
+`ticks=314 trades=215 books=16 candles=26`. `FINTER_MARKET_TRANSPORT=rest`, 25 s per
+venue, delivers on every channel too (binance 4/172/7/4, bybit 5/104/10/5, okx
+5/272/10/5, kraken 4/117/5/3, binanceusdm 6/494/11/5).
+
+Not verified: the other four catalog venues' sockets (krakenfutures, bitget,
+hyperliquid, binancecoinm), and the GPUI panes themselves.
+
 ## Live market data is subscribed over the venue's socket, and ccxt is the default source
 
 Two gaps in the previous change. Market data was only polled: the `ccxt` crate has no
