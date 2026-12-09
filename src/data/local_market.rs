@@ -149,6 +149,22 @@ pub enum MarketRoute<'a> {
     Feed(&'a str),
 }
 
+impl MarketRoute<'_> {
+    /// See [`backend_expected`]: true only for the gateway route.
+    ///
+    /// Kept on the route so the answer is a pure function of the decision, which is
+    /// what makes the local/feed/gateway × configured/unconfigured matrix testable
+    /// without touching the environment.
+    pub fn backend_expected(self) -> bool {
+        matches!(self, MarketRoute::Gateway)
+    }
+
+    /// See [`venue_catalog_available`]: every source that addresses a venue itself.
+    pub fn venue_catalog_available(self) -> bool {
+        matches!(self, MarketRoute::Local | MarketRoute::Feed(_))
+    }
+}
+
 impl MarketSource {
     /// Parse a [`SOURCE_ENV`] value.
     ///
@@ -250,9 +266,45 @@ pub fn route() -> MarketRoute<'static> {
     configured_source().resolve(crate::data::client::is_api_url_configured())
 }
 
-/// True when market data is served by ccxt rather than the gateway or a feed.
-pub fn is_local() -> bool {
-    matches!(route(), MarketRoute::Local)
+/// True when a configured backend is what is *supposed* to serve market data.
+///
+/// Only the gateway needs a CoinWatch origin. Local ccxt polling and a declared feed
+/// are sources in their own right, so "no API URL configured" is not a fault for
+/// them and nothing about the backend should be reported as broken while they are
+/// serving the panes. Callers that report backend trouble — the exchange catalog's
+/// failure flag, the guest banner — ask this rather than inferring it from
+/// [`market_data_available`], which is true for a working feed too.
+pub fn backend_expected() -> bool {
+    route().backend_expected()
+}
+
+/// True when this source can build a symbol catalog from the venue itself.
+///
+/// Local ccxt polling and a declared feed both address venues directly, so
+/// `load_markets` is the catalog; the gateway builds it from `/api/v1/symbols`
+/// instead. A feed counts: its panes need exchange and symbol lists exactly like a
+/// venue-backed pane, and leaving it on the compiled fallback lists would strand a
+/// feed-only guest with no symbol search.
+pub fn venue_catalog_available() -> bool {
+    route().venue_catalog_available()
+}
+
+/// True when the guest banner has a market-data problem to report.
+///
+/// Pure over the resolved route and the two flags the UI already holds, so the rule
+/// is testable without a window. A local or feed source never warns — it is serving
+/// the panes — while the gateway warns both when no origin is configured at all and
+/// when the configured origin could not be reached. The banner picks its wording
+/// from [`market_data_available`], which is false in the first case only.
+pub fn market_data_problem(
+    route: MarketRoute<'_>,
+    backend_configured: bool,
+    gateway_failed: bool,
+) -> bool {
+    match route {
+        MarketRoute::Local | MarketRoute::Feed(_) => false,
+        MarketRoute::Gateway => !backend_configured || gateway_failed,
+    }
 }
 
 /// True when the market panes have somewhere to get data from.
@@ -1349,6 +1401,71 @@ mod tests {
         assert_eq!(feed.resolve(false), MarketRoute::Feed("my-feed"));
         // The label survives a round trip through the logs' vocabulary.
         assert_eq!(feed.as_str(), "feed:my-feed");
+    }
+
+    #[test]
+    fn catalog_and_backend_predicates_follow_the_resolved_route() {
+        // (source, backend configured) -> (catalog from the venue, backend expected)
+        let matrix = [
+            (MarketSource::Local, true, true, false),
+            (MarketSource::Local, false, true, false),
+            (MarketSource::Gateway, true, false, true),
+            (MarketSource::Gateway, false, false, true),
+            (MarketSource::Feed("my-feed".to_string()), true, true, false),
+            (
+                MarketSource::Feed("my-feed".to_string()),
+                false,
+                true,
+                false,
+            ),
+            // Auto follows the backend: a configured origin means the gateway serves.
+            (MarketSource::Auto, true, false, true),
+            (MarketSource::Auto, false, true, false),
+        ];
+        for (source, configured, venue_catalog, backend_expected) in matrix {
+            let route = source.resolve(configured);
+            assert_eq!(
+                route.venue_catalog_available(),
+                venue_catalog,
+                "{source:?} with backend_configured={configured}"
+            );
+            assert_eq!(
+                route.backend_expected(),
+                backend_expected,
+                "{source:?} with backend_configured={configured}"
+            );
+            // Exactly one of the two always holds: a route either builds its catalog
+            // from the venue or needs the backend, and never both or neither.
+            assert_ne!(route.venue_catalog_available(), route.backend_expected());
+        }
+    }
+
+    #[test]
+    fn the_guest_banner_only_reports_a_real_market_data_problem() {
+        // A venue-backed source — local ccxt polling or a declared feed — is serving
+        // the panes, so a missing or unreachable backend must not be reported on its
+        // behalf, whatever the flags say.
+        for backend_configured in [true, false] {
+            for gateway_failed in [true, false] {
+                assert!(!market_data_problem(
+                    MarketRoute::Local,
+                    backend_configured,
+                    gateway_failed
+                ));
+                assert!(!market_data_problem(
+                    MarketRoute::Feed("my-feed"),
+                    backend_configured,
+                    gateway_failed
+                ));
+            }
+        }
+
+        // The gateway with no origin at all is the "No API service URL configured"
+        // case; a healthy gateway says nothing.
+        assert!(market_data_problem(MarketRoute::Gateway, false, false));
+        assert!(!market_data_problem(MarketRoute::Gateway, true, false));
+        // A configured origin that could not be reached is still reported.
+        assert!(market_data_problem(MarketRoute::Gateway, true, true));
     }
 
     #[test]

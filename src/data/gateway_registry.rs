@@ -486,11 +486,12 @@ impl GatewayRegistry {
 // ---------------------------------------------------------------------------
 
 async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) {
-    if crate::data::local_market::is_local() {
-        // Local mode has no catalog endpoint: the exchange list is whatever this
-        // build compiled, which is the same matrix the offline fallback uses. No
-        // network, so this cannot fail and cannot leave `fetch_failed` set (the
-        // guest banner keys off that flag).
+    if crate::data::local_market::venue_catalog_available() {
+        // Local ccxt polling and a declared feed both address venues directly, so
+        // there is no catalog endpoint to ask: the exchange list is whatever this
+        // build compiled, the same matrix the offline fallback uses. No network, so
+        // this cannot fail and cannot leave `fetch_failed` set (the guest banner
+        // keys off that flag — a working feed must not look like a broken backend).
         let infos: Vec<ExchangeInfo> = compiled_default_exchanges()
             .iter()
             .map(|&id| {
@@ -505,7 +506,7 @@ async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) 
         guard.fetch_failed = false;
         guard.exchanges_fetch_in_flight = false;
         info!(
-            "GatewayRegistry: {} compiled exchanges (local market source)",
+            "GatewayRegistry: {} compiled exchanges (market data does not come from the gateway)",
             guard.exchanges.len()
         );
         return;
@@ -515,7 +516,11 @@ async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) 
     if base.trim().is_empty() {
         let mut guard = inner.lock().unwrap();
         guard.exchanges_fetch_in_flight = false;
-        guard.fetch_failed = true;
+        // A missing origin is only a failure for a source that was supposed to use
+        // one. Local and feed builds reach this branch with no catalog endpoint by
+        // design; reporting that as a backend failure is what made a healthy feed
+        // raise the guest banner.
+        guard.fetch_failed = crate::data::local_market::backend_expected();
         return;
     }
     let url = format!("{base}/api/v1/exchanges");
@@ -585,7 +590,9 @@ async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) 
 }
 
 async fn fetch_symbols(inner: Arc<Mutex<RegistryInner>>, exchange: &str, token: Option<&str>) {
-    if crate::data::local_market::is_local() {
+    if crate::data::local_market::venue_catalog_available() {
+        // `load_markets` is the catalog for both venue-backed sources, so a feed-only
+        // guest gets real symbol lists and search instead of the compiled fallback.
         fetch_local_symbols(inner, exchange).await;
         return;
     }

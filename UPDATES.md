@@ -4,6 +4,32 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## A feed is a market-data source of its own, not a missing backend
+
+Feed mode inherited two gateway-era assumptions. With no backend configured, the
+exchange catalog's `fetch_exchanges` treated the empty API origin as a failure and
+set `fetch_failed`, so Home and the Dashboard raised the guest toast "No data could
+be fetched from the configured API service" while the feed was serving every pane.
+And `fetch_symbols` only reached ccxt `load_markets` in local mode, so a feed-only
+guest silently fell back to the compiled symbol lists and lost symbol search.
+
+`src/data/local_market.rs` now answers two honest questions instead of reusing
+`is_local()`, which conflated "ccxt" with "not the gateway": `backend_expected()` is
+true only for the gateway route, and `venue_catalog_available()` is true for local
+ccxt polling *and* a declared feed — both address venues directly, so both build the
+catalog from `load_markets`. The gateway route is unchanged: `/api/v1/exchanges` and
+`/api/v1/symbols` as before, and every real gateway error still sets `fetch_failed`.
+
+The guest banner now fires for `market_data_problem(route, backend_configured,
+gateway_failed)` — no source at all, or a backend that was expected and could not be
+reached. A working local or feed source never nags; the two existing messages and
+the one-time-per-session behaviour are unchanged. `is_local()` was removed so no
+future caller can repeat the conflation.
+
+Live feeds and venue catalogs are not exercised by CI; the new tests are pure
+predicate matrices over `MarketSource`/`MarketRoute`, and the GPUI banner itself was
+not visually verified.
+
 ## Market data comes from the venue, so Guest Mode no longer needs a backend
 
 Every market pane used to read through the CoinWatch gateway even though the ccxt
@@ -93,10 +119,10 @@ What a reviewer should know:
 - **History needs a template.** `fetch_ohlcv_history` uses the feed's `rest.ohlcv`;
   without one the chart shows *"feed &lt;id&gt; has no ohlcv history endpoint —
   configure rest.ohlcv or use FINTER_MARKET_SOURCE=local"* rather than a spinner.
-- **The catalog is unchanged.** A feed is a transport, not a market list, so the
-  symbol pickers keep their existing sources: ccxt `load_markets` in local mode, the
-  gateway's `/api/v1/symbols` when a backend is configured, and the built-in
-  fallback lists otherwise.
+- **The catalog still comes from the venue, not the feed.** A feed is a transport, not
+  a market list, so the symbol pickers build their lists from ccxt `load_markets`
+  (local *and* feed mode), from the gateway's `/api/v1/symbols` when a backend serves
+  the catalog, and from the built-in fallback lists otherwise.
 
 Live third-party feeds are not exercised by CI: the tests are pure functions over
 literal frames and declarations, with `FINTER_FEEDS_FILE` pointed at a temporary

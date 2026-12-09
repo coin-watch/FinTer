@@ -4646,16 +4646,21 @@ impl MainView {
 
         // ── Guest session (one-time per session) ────────────────────────
         let current_page = self.current_page;
-        // Local ccxt polling serves every market pane with no backend configured, so
-        // the "guest session can't stream" banner only fires when there is genuinely
-        // no market-data source. The `fetch_failed` branch still reports a configured
-        // backend that could not be reached.
+        // Local ccxt polling and a declared feed serve every market pane with no
+        // backend configured, so the "guest session can't stream" banner only fires
+        // when there is genuinely no source, or when the backend this build *is*
+        // supposed to use could not be reached. A working feed therefore never nags,
+        // and the reachability half only applies where a backend was expected.
         let market_data_available = crate::data::local_market::market_data_available();
+        let market_data_problem = crate::data::local_market::market_data_problem(
+            crate::data::local_market::route(),
+            crate::data::client::is_api_url_configured(),
+            crate::data::gateway_registry::GatewayRegistry::global().fetch_failed(),
+        );
         let show_guest = !self.is_authenticated
             && !self.guest_banner_dismissed
             && (current_page == Page::Home || current_page == Page::Dashboard)
-            && (!market_data_available
-                || crate::data::gateway_registry::GatewayRegistry::global().fetch_failed());
+            && market_data_problem;
 
         if show_guest {
             if !self.guest_toast_shown {

@@ -184,6 +184,8 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 
 FinTer can take market data from **any** endpoint that speaks FinTer's own feed shape — an aggregator, a strategy runner, a recorded replay, a bridge to a venue the ccxt build does not cover. The ccxt and CoinWatch paths are untouched: a feed is a third source behind the same seam (`src/data/bridge.rs` → `src/data/feed_stream.rs`), so the chart, ticker, tape, order book and watchlist work without knowing where the numbers came from.
 
+A feed is a transport, not a market list: the symbol catalog still comes from the venue's `load_markets` (as in `local` mode) or from the gateway when one is configured, with the built-in fallback lists only when a venue cannot be reached. Nothing is metered and no gateway request is made while a feed serves the panes.
+
 Declare feeds in `feeds.json` — `~/.config/finter/feeds.json`, or the path in `FINTER_FEEDS_FILE`:
 
 ```json
