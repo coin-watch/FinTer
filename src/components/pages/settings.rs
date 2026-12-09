@@ -1524,19 +1524,62 @@ fn override_note(
     }
 }
 
-/// Which kind of external source the inline form is creating.
+/// What the "Add data source" form is building.
+///
+/// The backend is a source like any other: it holds the one API origin FinTer's account
+/// features use, and the user decides whether it also serves market data. The two feed
+/// kinds are separate choices rather than a transport toggle beside a URL, because the
+/// transport is what decides which schemes the URL may use — asking for both invites the
+/// pair that cannot work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AddSourceKind {
     #[default]
-    Gateway,
-    Feed,
+    Backend,
+    WsFeed,
+    RestFeed,
 }
 
 impl AddSourceKind {
+    /// The picker's order: the backend FinTer ships against first, then the two ways to
+    /// point FinTer at somebody else's socket or REST endpoints.
+    const ALL: [AddSourceKind; 3] = [
+        AddSourceKind::Backend,
+        AddSourceKind::WsFeed,
+        AddSourceKind::RestFeed,
+    ];
+
     const fn as_str(self) -> &'static str {
         match self {
-            AddSourceKind::Gateway => "gateway",
-            AddSourceKind::Feed => "feed",
+            AddSourceKind::Backend => "backend",
+            AddSourceKind::WsFeed => "ws",
+            AddSourceKind::RestFeed => "rest",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            AddSourceKind::Backend => "CoinWatch backend",
+            AddSourceKind::WsFeed => "WebSocket feed",
+            AddSourceKind::RestFeed => "REST feed",
+        }
+    }
+
+    /// The feed transport this choice builds, if it is a feed at all.
+    const fn feed_kind(self) -> Option<crate::data::feed_sources::FeedKind> {
+        use crate::data::feed_sources::FeedKind;
+        match self {
+            AddSourceKind::Backend => None,
+            AddSourceKind::WsFeed => Some(FeedKind::Ws),
+            AddSourceKind::RestFeed => Some(FeedKind::Rest),
+        }
+    }
+
+    /// The picker choice that edits a feed of this kind.
+    const fn for_feed_kind(kind: crate::data::feed_sources::FeedKind) -> Self {
+        use crate::data::feed_sources::FeedKind;
+        match kind {
+            FeedKind::Ws => AddSourceKind::WsFeed,
+            FeedKind::Rest => AddSourceKind::RestFeed,
         }
     }
 }
@@ -1586,17 +1629,35 @@ fn form_input(
 struct MarketUiState {
     adding: bool,
     add_kind: AddSourceKind,
+    /// The feed the form is editing, if it was opened from a feed row. `None` means the
+    /// save creates a new feed.
+    editing: Option<String>,
     label: SharedString,
-    kind: SharedString,
     url: SharedString,
     /// ticker, trades, orderbook, ohlcv — every channel on by default.
     channels: [bool; 4],
     poll_ms: SharedString,
+    /// Per-channel REST endpoints, indexed like [`FeedChannel::ALL`]. Empty keeps the
+    /// single URL as the template for every ticked channel.
+    rest: [SharedString; 4],
+    /// The "Advanced" disclosure. Closed until a user needs a different endpoint per
+    /// channel; the one-URL form is the common case and stays uncluttered.
+    advanced: bool,
     headers: Vec<HeaderRow>,
+    /// Headers an edited feed already has. The values are secrets, so they are merged
+    /// into the save and never rendered: the form lists the names as `<redacted>`.
+    stored_headers: Vec<(String, String)>,
+    /// The backend form's "also serve market data" choice.
+    use_for_market_data: bool,
+    /// The backend row's inline origin editor.
+    editing_backend: bool,
+    backend_url: SharedString,
     /// The form's text controls, created on the first open and reset on every open.
     label_input: Option<FormInput>,
     url_input: Option<FormInput>,
     poll_input: Option<FormInput>,
+    rest_inputs: [Option<FormInput>; 4],
+    backend_input: Option<FormInput>,
     /// First validation error from the feed registry, shown inline.
     error: Option<String>,
     /// `(is_error, message)` for the list above the form.
@@ -1608,15 +1669,25 @@ impl Default for MarketUiState {
         Self {
             adding: false,
             add_kind: AddSourceKind::default(),
+            editing: None,
             label: SharedString::default(),
-            kind: SharedString::from(MARKET_TRANSPORT_WS),
             url: SharedString::default(),
             channels: [true; 4],
             poll_ms: SharedString::default(),
+            rest: std::array::from_fn(|_| SharedString::default()),
+            advanced: false,
             headers: Vec::new(),
+            stored_headers: Vec::new(),
+            // Adding a backend is usually an intent to use it; the user can unselect it
+            // here and keep the origin for account features only.
+            use_for_market_data: true,
+            editing_backend: false,
+            backend_url: SharedString::default(),
             label_input: None,
             url_input: None,
             poll_input: None,
+            rest_inputs: std::array::from_fn(|_| None),
+            backend_input: None,
             error: None,
             feedback: None,
         }
@@ -1624,15 +1695,58 @@ impl Default for MarketUiState {
 }
 
 impl MarketUiState {
-    /// Open the form on a clean slate.
+    /// Open the form on a clean slate: a new source of the default kind.
     ///
-    /// The text controls carry their own copy of the value, so they are reset with the
-    /// rest of the editor state: a cancelled draft must not reappear as visible text
-    /// that the validators cannot see.
-    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `backend_url` is the origin already stored, so choosing `CoinWatch backend` starts
+    /// from what the app is using today instead of an empty field the user has to
+    /// remember.
+    fn open(&mut self, backend_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_form();
         self.adding = true;
         self.feedback = None;
+        self.backend_url = SharedString::from(backend_url.to_string());
+        self.ensure_inputs(window, cx);
+        self.sync_inputs(window, cx);
+    }
+
+    /// Open the form on an existing feed, prefilled from it.
+    ///
+    /// Header values are the one thing the form cannot show: they stay in
+    /// [`MarketUiState::stored_headers`] and are written back untouched unless the user
+    /// removes one, so an edit never needs the secret on screen to preserve it.
+    fn open_edit(
+        &mut self,
+        spec: &crate::data::feed_sources::FeedSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::data::feed_sources::FeedChannel;
+
+        self.reset_form();
+        self.adding = true;
+        self.feedback = None;
+        self.add_kind = AddSourceKind::for_feed_kind(spec.kind);
+        self.editing = Some(spec.id.clone());
+        self.label = SharedString::from(spec.label.clone());
+        self.url = SharedString::from(spec.url.clone());
+        for (index, channel) in FeedChannel::ALL.iter().enumerate() {
+            self.channels[index] = spec.speaks(*channel);
+            self.rest[index] = SharedString::from(
+                spec.rest
+                    .for_channel(*channel)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+            );
+        }
+        self.poll_ms =
+            SharedString::from(spec.poll_ms.map(|ms| ms.to_string()).unwrap_or_default());
+        self.stored_headers = spec.header_pairs().to_vec();
+        self.ensure_inputs(window, cx);
+        self.sync_inputs(window, cx);
+    }
+
+    /// Create the text controls the form owns, once.
+    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.label_input.is_none() {
             let input = form_input(window, cx, "Desk feed", |state| &mut state.label);
             self.label_input = Some(input);
@@ -1647,14 +1761,53 @@ impl MarketUiState {
             let input = form_input(window, cx, "optional", |state| &mut state.poll_ms);
             self.poll_input = Some(input);
         }
+        if self.backend_input.is_none() {
+            let input = form_input(window, cx, "https://api.example.com", |state| {
+                &mut state.backend_url
+            });
+            self.backend_input = Some(input);
+        }
+        for (index, sink) in REST_SINKS.into_iter().enumerate() {
+            if self.rest_inputs[index].is_none() {
+                let input = form_input(window, cx, "optional", sink);
+                self.rest_inputs[index] = Some(input);
+            }
+        }
+    }
+
+    /// Push the editor state into the text controls.
+    ///
+    /// The controls carry their own copy of the value, so they are reset with the rest of
+    /// the state: a cancelled draft must not reappear as visible text that the validators
+    /// cannot see.
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rest: Vec<(
+            Option<Entity<gpui_component::input::InputState>>,
+            SharedString,
+        )> = self
+            .rest_inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                (
+                    input.as_ref().map(|input| input.input.clone()),
+                    self.rest[index].clone(),
+                )
+            })
+            .collect();
         let values = [
             (self.label_input.as_ref(), self.label.clone()),
             (self.url_input.as_ref(), self.url.clone()),
             (self.poll_input.as_ref(), self.poll_ms.clone()),
+            (self.backend_input.as_ref(), self.backend_url.clone()),
         ];
         for (input, value) in values
             .into_iter()
             .filter_map(|(input, value)| input.map(|input| (input.input.clone(), value)))
+            .chain(
+                rest.into_iter()
+                    .filter_map(|(input, value)| input.map(|i| (i, value))),
+            )
         {
             input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
@@ -1663,12 +1816,15 @@ impl MarketUiState {
     /// Clear the form back to its defaults, keeping `adding` as the caller set it.
     fn reset_form(&mut self) {
         self.add_kind = AddSourceKind::default();
+        self.editing = None;
         self.label = SharedString::default();
-        self.kind = SharedString::from(MARKET_TRANSPORT_WS);
         self.url = SharedString::default();
         self.channels = [true; 4];
         self.poll_ms = SharedString::default();
+        self.rest = std::array::from_fn(|_| SharedString::default());
+        self.advanced = false;
         self.headers.clear();
+        self.stored_headers.clear();
         self.error = None;
     }
 
@@ -1685,52 +1841,118 @@ impl MarketUiState {
 
     /// The feed the form would write, or the first thing wrong with it.
     fn draft(&self, cx: &App) -> Result<crate::data::feed_sources::FeedDraft, String> {
-        use crate::data::feed_sources::{FeedDraft, FeedKind};
-        let label = self.label.trim();
-        if label.is_empty() {
-            return Err("Give the feed a label so you can recognise it later.".to_string());
-        }
-        let channels = self.selected_channels();
-        if channels.is_empty() {
-            return Err(
-                "Select at least one channel: ticker, trades, orderbook or ohlcv.".to_string(),
-            );
-        }
-        let poll_ms = match self.poll_ms.trim() {
-            "" => None,
-            raw => Some(raw.parse::<u64>().map_err(|_| {
-                format!("Poll interval `{raw}` is not a whole number of milliseconds.")
-            })?),
-        };
-        let kind = if self
-            .kind
-            .as_ref()
-            .eq_ignore_ascii_case(MARKET_TRANSPORT_REST)
-        {
-            FeedKind::Rest
-        } else {
-            FeedKind::Ws
-        };
-        let headers = self
-            .headers
-            .iter()
-            .map(|row| {
-                (
-                    row.name.read(cx).value().trim().to_string(),
-                    row.value.read(cx).value().to_string(),
-                )
-            })
-            .filter(|(name, _)| !name.is_empty())
-            .collect();
-        Ok(FeedDraft {
-            label: label.to_string(),
-            kind: Some(kind),
-            url: self.url.trim().to_string(),
-            channels,
-            poll_ms,
+        let kind = self
+            .add_kind
+            .feed_kind()
+            .ok_or_else(|| "Pick a feed type first.".to_string())?;
+        let mut headers = self.stored_headers.clone();
+        headers.extend(
+            self.headers
+                .iter()
+                .map(|row| {
+                    (
+                        row.name.read(cx).value().trim().to_string(),
+                        row.value.read(cx).value().to_string(),
+                    )
+                })
+                .filter(|(name, _)| !name.is_empty()),
+        );
+        let rest = [
+            self.rest[0].as_ref(),
+            self.rest[1].as_ref(),
+            self.rest[2].as_ref(),
+            self.rest[3].as_ref(),
+        ];
+        feed_draft_from_form(FeedFormValues {
+            label: self.label.as_ref(),
+            kind,
+            url: self.url.as_ref(),
+            channels: self.selected_channels(),
+            poll_ms: self.poll_ms.as_ref(),
             headers,
+            rest,
         })
     }
+}
+
+/// Sinks for the per-channel override fields, in [`FeedChannel::ALL`] order.
+const REST_SINKS: [fn(&mut MarketUiState) -> &mut SharedString; 4] = [
+    |state| &mut state.rest[0],
+    |state| &mut state.rest[1],
+    |state| &mut state.rest[2],
+    |state| &mut state.rest[3],
+];
+
+/// What the feed form holds, as plain values.
+///
+/// The form collects strings from GPUI; validation is a pure function over them so the
+/// rules the user meets on screen are the rules the tests exercise.
+struct FeedFormValues<'a> {
+    label: &'a str,
+    kind: crate::data::feed_sources::FeedKind,
+    url: &'a str,
+    channels: Vec<crate::data::feed_sources::FeedChannel>,
+    poll_ms: &'a str,
+    headers: Vec<(String, String)>,
+    /// ticker, trades, orderbook, ohlcv, in that order.
+    rest: [&'a str; 4],
+}
+
+/// The feed a form filled with these values would write, or the first thing wrong.
+fn feed_draft_from_form(
+    form: FeedFormValues<'_>,
+) -> Result<crate::data::feed_sources::FeedDraft, String> {
+    use crate::data::feed_sources::{FeedChannel, FeedDraft, FeedKind, RestTemplates};
+
+    let label = form.label.trim();
+    if label.is_empty() {
+        return Err("Give the feed a label so you can recognise it later.".to_string());
+    }
+    if form.channels.is_empty() {
+        return Err("Select at least one channel: ticker, trades, orderbook or ohlcv.".to_string());
+    }
+    let poll_ms = match form.poll_ms.trim() {
+        "" => None,
+        raw => Some(raw.parse::<u64>().map_err(|_| {
+            format!("Poll interval `{raw}` is not a whole number of milliseconds.")
+        })?),
+    };
+    // An override is only meaningful for a channel the feed speaks; keeping one for an
+    // unticked channel would write an endpoint nothing ever calls.
+    let override_for = |channel: FeedChannel| -> Option<String> {
+        if !form.channels.contains(&channel) {
+            return None;
+        }
+        let index = FeedChannel::ALL
+            .iter()
+            .position(|candidate| *candidate == channel)?;
+        let template = form.rest[index].trim();
+        (!template.is_empty()).then(|| template.to_string())
+    };
+    let rest = RestTemplates {
+        ticker: override_for(FeedChannel::Ticker),
+        trades: override_for(FeedChannel::Trades),
+        orderbook: override_for(FeedChannel::Orderbook),
+        ohlcv: override_for(FeedChannel::Ohlcv),
+    };
+    // The single URL is a socket for a `ws` feed and an endpoint for a `rest` one, so the
+    // scheme rules are stated here, before the file is touched.
+    let url = form.url.trim();
+    if url.is_empty() {
+        return Err(match form.kind {
+            FeedKind::Ws => "Give the feed a WebSocket URL (ws:// or wss://).".to_string(),
+            FeedKind::Rest => "Give the feed an endpoint URL (http:// or https://).".to_string(),
+        });
+    }
+    Ok(FeedDraft {
+        label: label.to_string(),
+        kind: Some(form.kind),
+        url: url.to_string(),
+        channels: form.channels,
+        poll_ms,
+        headers: form.headers,
+        rest,
+    })
 }
 
 /// Width of the add-form's label column. Every control starts at the same offset, so
@@ -1964,17 +2186,19 @@ fn market_transport_row(
     row.into_any_element()
 }
 
-/// One entry in the external-source list: the CoinWatch gateway or a declared feed.
+/// One feed in the data-source list.
 struct SourceRow {
     label: String,
-    /// Where the source comes from: "Backend" or "Custom feed · <id>".
+    /// The transport badge: "WebSocket feed" or "REST feed".
     kind: String,
     url: String,
-    /// Channels, cadence and redacted headers, joined onto one line so every row is the
-    /// same height.
+    /// Id, channels, cadence and redacted headers, joined onto one line so every row is
+    /// the same height.
     detail: String,
     /// The stored `marketSource` value this row selects.
     value: String,
+    /// The feed this row edits, when it is one of `feeds.json`'s entries.
+    feed_id: Option<String>,
 }
 
 fn market_source_entry(
@@ -2055,47 +2279,52 @@ fn market_source_entry(
             }),
         );
     }
-    let remove_settings = settings.clone();
-    let remove_cloud = cloud.clone();
-    let remove_state = state.clone();
-    let value = row.value.clone();
-    actions = actions.child(
-        Button::new(SharedString::from(format!(
-            "remove-market-source-{}",
-            row.value
-        )))
-        .small()
-        .outline()
-        .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
-        .tooltip("Remove source")
-        .on_click(move |_, _, cx| match value.strip_prefix("feed:") {
-            Some(id) => remove_market_feed(
-                &remove_settings,
-                &remove_state,
-                &remove_cloud,
-                id.to_string(),
-                cx,
-            ),
-            None => {
-                // The gateway *is* the backend origin, so removing it as a market
-                // source means going back to the venue — the origin itself stays
-                // configured for account features.
-                remove_settings.update(cx, |s, _| {
-                    s.market_source = MARKET_SOURCE_LOCAL.into();
-                });
-                remove_cloud.commit(cx);
-                remove_state.update(cx, |state, _| {
-                    state.feedback = Some((
-                        false,
-                        "Market data now comes from the venues through ccxt. The CoinWatch \
-                         gateway stays available in Add data source."
-                            .to_string(),
-                    ));
-                });
-                cx.refresh_windows();
-            }
-        }),
-    );
+    if let Some(feed_id) = row.feed_id.clone() {
+        let edit_state = state.clone();
+        let edit_id = feed_id.clone();
+        actions = actions.child(
+            Button::new(SharedString::from(format!("edit-market-source-{feed_id}")))
+                .small()
+                .outline()
+                .label("Edit")
+                .on_click(move |_, window, cx| {
+                    let id = edit_id.clone();
+                    let spec = crate::data::feed_sources::registry().get(&id).cloned();
+                    let Some(spec) = spec else {
+                        edit_state.update(cx, |state, _| {
+                            state.feedback =
+                                Some((true, format!("Feed `{id}` is no longer in feeds.json.")));
+                        });
+                        cx.refresh_windows();
+                        return;
+                    };
+                    edit_state.update(cx, |state, cx| state.open_edit(&spec, window, cx));
+                    cx.refresh_windows();
+                }),
+        );
+        let remove_settings = settings.clone();
+        let remove_cloud = cloud.clone();
+        let remove_state = state.clone();
+        actions = actions.child(
+            Button::new(SharedString::from(format!(
+                "remove-market-source-{}",
+                row.value
+            )))
+            .small()
+            .outline()
+            .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+            .tooltip("Remove feed")
+            .on_click(move |_, _, cx| {
+                remove_market_feed(
+                    &remove_settings,
+                    &remove_state,
+                    &remove_cloud,
+                    feed_id.clone(),
+                    cx,
+                );
+            }),
+        );
+    }
 
     h_flex()
         .w_full()
@@ -2115,7 +2344,8 @@ fn market_source_entry(
 }
 
 /// Nothing added yet: one quiet line. The Add button already sits in the section
-/// header, so the empty state does not repeat the invitation.
+/// header, so the empty state does not repeat the invitation, and it names the state as
+/// normal rather than as a problem to fix.
 fn market_empty_state(cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     h_flex()
@@ -2133,13 +2363,10 @@ fn market_empty_state(cx: &App) -> AnyElement {
                 .flex_shrink_0()
                 .text_color(muted),
         )
-        .child(
-            div()
-                .min_w_0()
-                .text_xs()
-                .text_color(muted)
-                .child("No external sources — market data comes straight from the venue."),
-        )
+        .child(div().min_w_0().text_xs().text_color(muted).child(
+            "No sources added — market data comes straight from the venues through \
+                     ccxt.",
+        ))
         .into_any_element()
 }
 
@@ -2260,7 +2487,7 @@ fn market_form_note(note: impl Into<SharedString>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Header name/value rows for the feed form: one line each, created on demand.
+/// Header rows for the new pairs the form is adding.
 fn market_header_rows(state: Entity<MarketUiState>, cx: &mut App) -> AnyElement {
     let text_muted = cx.theme().muted_foreground;
     let rows: Vec<(
@@ -2328,7 +2555,7 @@ fn market_header_rows(state: Entity<MarketUiState>, cx: &mut App) -> AnyElement 
                             .min_w_0()
                             .text_xs()
                             .text_color(text_muted)
-                            .child("No headers."),
+                            .child("No new headers."),
                     )
                 })
                 .child(
@@ -2356,38 +2583,126 @@ fn market_header_rows(state: Entity<MarketUiState>, cx: &mut App) -> AnyElement 
         .into_any_element()
 }
 
+/// Header rows an edited feed already carries.
+///
+/// Only the names are rendered: a stored value is a secret, so the row shows the
+/// [`crate::data::feed_sources::REDACTED`] marker and offers to remove the pair. Keeping
+/// the values out of the inputs is what makes editing safe without a "reveal" affordance.
+fn market_stored_header_rows(state: Entity<MarketUiState>, cx: &App) -> AnyElement {
+    use crate::data::feed_sources::REDACTED;
+
+    let text_muted = cx.theme().muted_foreground;
+    let names: Vec<String> = state
+        .read(cx)
+        .stored_headers
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut column = v_flex().w_full().min_w_0().gap(px(6.));
+    for (index, name) in names.into_iter().enumerate() {
+        let remove_state = state.clone();
+        column = column.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_family("monospace")
+                        .text_color(cx.theme().foreground)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(text_muted)
+                        .child(REDACTED),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "feed-header-stored-remove-{index}"
+                    )))
+                    .small()
+                    .outline()
+                    .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+                    .tooltip("Remove header")
+                    .on_click(move |_, _, cx| {
+                        remove_state.update(cx, |state, _| {
+                            if index < state.stored_headers.len() {
+                                state.stored_headers.remove(index);
+                            }
+                        });
+                        cx.refresh_windows();
+                    }),
+                ),
+        );
+    }
+    column.into_any_element()
+}
+
+/// One per-channel REST endpoint field, labelled with the channel it feeds.
+fn market_rest_rows(state: Entity<MarketUiState>, cx: &App) -> AnyElement {
+    use crate::data::feed_sources::FeedChannel;
+
+    let inputs: [Option<Entity<gpui_component::input::InputState>>; 4] =
+        std::array::from_fn(|index| {
+            state
+                .read(cx)
+                .rest_inputs
+                .get(index)
+                .and_then(|input| input.as_ref())
+                .map(|input| input.input.clone())
+        });
+    let mut column = v_flex().w_full().min_w_0().gap(px(6.));
+    for (index, channel) in FeedChannel::ALL.into_iter().enumerate() {
+        let Some(input) = inputs[index].clone() else {
+            continue;
+        };
+        column = column.child(market_form_row(
+            match channel {
+                FeedChannel::Ticker => "Ticker URL",
+                FeedChannel::Trades => "Trades URL",
+                FeedChannel::Orderbook => "Book URL",
+                FeedChannel::Ohlcv => "Candles URL",
+            },
+            div()
+                .w_full()
+                .min_w_0()
+                .child(gpui_component::input::Input::new(&input).small()),
+            cx,
+        ));
+    }
+    column.into_any_element()
+}
+
 /// The inline "Add data source" form.
 ///
 /// It sits inside the same section as the list, directly under the rows, so adding reads
-/// as an action on that list rather than as a second card competing with it. Fields,
-/// validators and the write path are unchanged.
+/// as an action on that list rather than as a second card competing with it. The same form
+/// edits an existing feed: the row's Edit button prefills it and the save writes back
+/// through the registry instead of appending.
 fn market_add_form(
     settings: Entity<AppSettings>,
     cloud: CloudSync,
     state: Entity<MarketUiState>,
     cx: &mut App,
 ) -> AnyElement {
-    let (kind, error, label_input, url_input, poll_input) = {
+    let (kind, error, editing, advanced, use_for_market_data) = {
         let ui = state.read(cx);
         (
             ui.add_kind,
             ui.error.clone(),
-            ui.label_input.as_ref().map(|input| input.input.clone()),
-            ui.url_input.as_ref().map(|input| input.input.clone()),
-            ui.poll_input.as_ref().map(|input| input.input.clone()),
+            ui.editing.clone(),
+            ui.advanced,
+            ui.use_for_market_data,
         )
-    };
-    let (label_input, url_input, poll_input) = match (label_input, url_input, poll_input) {
-        (Some(label), Some(url), Some(poll)) => (label, url, poll),
-        // The controls are created when the form is opened, so this cannot normally
-        // happen; say so rather than rendering an empty box.
-        _ => {
-            return market_feedback_banner(
-                true,
-                "Reopen Add data source to continue editing.".to_string(),
-                cx,
-            );
-        }
     };
 
     // Colours are copied out of the theme: the header rows below need `&mut App`.
@@ -2408,37 +2723,58 @@ fn market_add_form(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(foreground)
-                .child("Add data source"),
+                .child(match &editing {
+                    Some(id) => format!("Edit feed `{id}`"),
+                    None => "Add data source".to_string(),
+                }),
         );
 
-    let kind_state = state.clone();
-    let mut kind_chips = Vec::new();
-    for (value, label) in [
-        (AddSourceKind::Gateway, "CoinWatch gateway"),
-        (AddSourceKind::Feed, "Custom feed"),
-    ] {
-        let chip_state = kind_state.clone();
-        kind_chips.push(market_choice(
-            SharedString::from(format!("add-source-kind-{}", value.as_str())),
-            label,
-            kind == value,
-            move |_, cx| {
-                chip_state.update(cx, |state, _| {
-                    state.add_kind = value;
-                    state.error = None;
-                });
-                cx.refresh_windows();
-            },
+    if editing.is_some() {
+        // A feed keeps its transport: the type decides which URL schemes are valid, so
+        // changing it would be changing the source, not editing it.
+        form = form.child(market_form_row(
+            "Type",
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap(px(8.))
+                .child(market_pill(kind.label(), MarketBadge::Row, cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Transport is fixed while editing."),
+                ),
+            cx,
         ));
+    } else {
+        let kind_state = state.clone();
+        let mut kind_chips = Vec::new();
+        for value in AddSourceKind::ALL {
+            let chip_state = kind_state.clone();
+            kind_chips.push(market_choice(
+                SharedString::from(format!("add-source-kind-{}", value.as_str())),
+                value.label(),
+                kind == value,
+                move |_, cx| {
+                    chip_state.update(cx, |state, _| {
+                        state.add_kind = value;
+                        state.error = None;
+                    });
+                    cx.refresh_windows();
+                },
+            ));
+        }
+        form = form.child(market_form_row("Type", market_choice_row(kind_chips), cx));
     }
-    form = form.child(market_form_row("Type", market_choice_row(kind_chips), cx));
     form = form.child(market_form_note(
         match kind {
-            AddSourceKind::Gateway => {
-                "Relays through the API Server URL in Backend Service; it must be an absolute \
-                 http(s) origin."
+            AddSourceKind::Backend => {
+                "Sign-in, cloud sync, credits, alerts and news. Add it here to also read \
+                 market data through it — it must be an absolute http(s) origin."
             }
-            AddSourceKind::Feed => {
+            AddSourceKind::WsFeed | AddSourceKind::RestFeed => {
                 "Speaks FinTer's feed frame contract. Saved to feeds.json, a file you own."
             }
         },
@@ -2446,41 +2782,81 @@ fn market_add_form(
     ));
 
     match kind {
-        AddSourceKind::Gateway => {
-            let server_url = settings.read(cx).server_url.to_string();
-            let value = if server_url.trim().is_empty() {
-                "Not set".to_string()
-            } else {
-                server_url
+        AddSourceKind::Backend => {
+            let (input, origin) = {
+                let ui = state.read(cx);
+                (
+                    ui.backend_input.as_ref().map(|i| i.input.clone()),
+                    ui.backend_url.clone(),
+                )
             };
             form = form.child(market_form_row(
-                "Server",
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_family("monospace")
-                            .text_color(foreground)
-                            .child(value),
+                "URL",
+                match input {
+                    Some(input) => div()
+                        .w_full()
+                        .min_w_0()
+                        .child(gpui_component::input::Input::new(&input).small())
+                        .into_any_element(),
+                    None => div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(origin.to_string())
+                        .into_any_element(),
+                },
+                cx,
+            ));
+            form = form.child(market_form_note(
+                "Replaces the stored API Server URL. Header values are never involved.",
+                cx,
+            ));
+
+            let toggle_state = state.clone();
+            form = form.child(market_form_row(
+                "Use for data",
+                market_choice_row(vec![
+                    market_choice(
+                        SharedString::from("add-source-use-for-market-data"),
+                        match use_for_market_data {
+                            true => "Read market data through it",
+                            false => "Account features only",
+                        },
+                        use_for_market_data,
+                        move |_, cx| {
+                            toggle_state.update(cx, |state, _| {
+                                state.use_for_market_data = !state.use_for_market_data;
+                            });
+                            cx.refresh_windows();
+                        },
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("from Backend Service"),
-                    ),
+                    .child(market_chip_tick(use_for_market_data, cx)),
+                ]),
                 cx,
             ));
         }
-        AddSourceKind::Feed => {
+        AddSourceKind::WsFeed | AddSourceKind::RestFeed => {
+            let (label_input, url_input, poll_input, stored_headers) = {
+                let ui = state.read(cx);
+                (
+                    ui.label_input.as_ref().map(|input| input.input.clone()),
+                    ui.url_input.as_ref().map(|input| input.input.clone()),
+                    ui.poll_input.as_ref().map(|input| input.input.clone()),
+                    ui.stored_headers.len(),
+                )
+            };
+
+            let (Some(label_input), Some(url_input), Some(poll_input)) =
+                (label_input, url_input, poll_input)
+            else {
+                // The controls are created when the form is opened, so this cannot
+                // normally happen; say so rather than rendering an empty box.
+                return market_feedback_banner(
+                    true,
+                    "Reopen the data source form to continue editing.".to_string(),
+                    cx,
+                );
+            };
+
             form = form.child(market_form_row(
                 "Label",
                 div()
@@ -2488,30 +2864,6 @@ fn market_add_form(
                     .min_w_0()
                     .max_w(px(320.))
                     .child(gpui_component::input::Input::new(&label_input).small()),
-                cx,
-            ));
-
-            let transport_state = state.clone();
-            let current_kind = state.read(cx).kind.to_string();
-            let mut transport_chips = Vec::new();
-            for (value, label) in [
-                (MARKET_TRANSPORT_WS, "WebSocket"),
-                (MARKET_TRANSPORT_REST, "REST polling"),
-            ] {
-                let chip_state = transport_state.clone();
-                transport_chips.push(market_choice(
-                    SharedString::from(format!("add-feed-kind-{value}")),
-                    label,
-                    current_kind.eq_ignore_ascii_case(value),
-                    move |_, cx| {
-                        chip_state.update(cx, |state, _| state.kind = value.into());
-                        cx.refresh_windows();
-                    },
-                ));
-            }
-            form = form.child(market_form_row(
-                "Transport",
-                market_choice_row(transport_chips),
                 cx,
             ));
 
@@ -2524,7 +2876,14 @@ fn market_add_form(
                 cx,
             ));
             form = form.child(market_form_note(
-                "ws:// or wss:// for a socket; http:// or https:// for REST polling.",
+                match kind {
+                    AddSourceKind::RestFeed => {
+                        "Any http(s) endpoint. It is the template for every ticked channel \
+                         unless Advanced names a different one; use {exchange}, {symbol}, \
+                         {timeframe} and {limit}."
+                    }
+                    _ => "Any ws(s) socket. Every ticked channel arrives on it.",
+                },
                 cx,
             ));
 
@@ -2573,6 +2932,13 @@ fn market_add_form(
                 cx,
             ));
 
+            if stored_headers > 0 {
+                form = form.child(market_form_row(
+                    "Saved headers",
+                    market_stored_header_rows(state.clone(), cx),
+                    cx,
+                ));
+            }
             let headers_state = state.clone();
             form = form.child(market_form_row(
                 "Headers",
@@ -2583,6 +2949,39 @@ fn market_add_form(
                 "Stored in feeds.json only, never logged, and shown here as <redacted>.",
                 cx,
             ));
+
+            // Advanced: a different endpoint per channel. Closed by default, because the
+            // common feed is one socket or one host with a path per channel.
+            let advanced_state = state.clone();
+            form = form.child(market_form_row(
+                "Advanced",
+                market_choice_row(vec![
+                    market_choice(
+                        SharedString::from("feed-advanced-toggle"),
+                        match advanced {
+                            true => "Per-channel URLs",
+                            false => "Per-channel URLs (optional)",
+                        },
+                        advanced,
+                        move |_, cx| {
+                            advanced_state.update(cx, |state, _| state.advanced = !state.advanced);
+                            cx.refresh_windows();
+                        },
+                    )
+                    .child(market_chip_tick(advanced, cx)),
+                ]),
+                cx,
+            ));
+            if advanced {
+                let rest_state = state.clone();
+                form = form.child(market_rest_rows(rest_state, cx));
+                form = form.child(market_form_note(
+                    "Leave a field empty to use the URL above. A REST feed fills one \
+                     template per ticked channel; a socket feed still reads candles here \
+                     for chart history.",
+                    cx,
+                ));
+            }
         }
     }
 
@@ -2646,7 +3045,7 @@ fn market_add_form(
                     .icon(Icon::new(IconName::Check))
                     .label("Save")
                     .on_click(move |_, _, cx| {
-                        save_new_source(&save_settings, &save_state, &save_cloud, cx);
+                        save_source(&save_settings, &save_state, &save_cloud, cx);
                     }),
             ),
     )
@@ -2674,13 +3073,12 @@ fn external_sources_section(
         (ui.adding, ui.feedback.clone())
     };
 
-    let selected = settings.read(cx).market_source.to_string();
     let effective = local_market::source_preference();
-    let gateway_available = crate::data::client::is_api_url_configured();
-    // A stored gateway choice stays visible even if the origin has since been cleared,
-    // otherwise the chart would name a source with no row to switch away from.
-    let gateway_listed = gateway_available || selected.eq_ignore_ascii_case(MARKET_SOURCE_GATEWAY);
     let registry = feed_sources::registry();
+    let server_url = settings.read(cx).server_url.trim().to_string();
+    // The backend row exists only while an origin is stored: the list is a list of
+    // sources this install has, not a catalogue of ones it could add.
+    let backend_listed = backend_row_visible(&server_url);
     let is_gateway_active = matches!(effective.value, MarketSource::Gateway);
     let active_feed = match &effective.value {
         MarketSource::Feed(id) => Some(id.clone()),
@@ -2688,6 +3086,7 @@ fn external_sources_section(
     };
 
     let add_state = state.clone();
+    let open_url = server_url.clone();
     let header = h_flex()
         .w_full()
         .min_w_0()
@@ -2705,13 +3104,13 @@ fn external_sources_section(
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_primary)
-                        .child("External sources"),
+                        .child("Data sources"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(text_muted)
-                        .child("Feeds you add. Empty is normal — the venue source needs none."),
+                        .child("Everything here was added by you. Empty is normal."),
                 ),
         )
         .when(!adding, |row| {
@@ -2722,7 +3121,8 @@ fn external_sources_section(
                     .icon(Icon::new(IconName::Plus))
                     .label("Add data source")
                     .on_click(move |_, window, cx| {
-                        add_state.update(cx, |state, cx| state.open(window, cx));
+                        let origin = open_url.to_string();
+                        add_state.update(cx, |state, cx| state.open(&origin, window, cx));
                         cx.refresh_windows();
                     }),
             )
@@ -2741,15 +3141,9 @@ fn external_sources_section(
         section = section.child(market_feedback_banner(is_error, message, cx));
     }
 
-    if gateway_listed {
-        section = section.child(market_source_entry(
-            SourceRow {
-                label: "CoinWatch gateway".to_string(),
-                kind: "Backend".to_string(),
-                url: settings.read(cx).server_url.to_string(),
-                detail: "Relayed by the backend; metered there.".to_string(),
-                value: MARKET_SOURCE_GATEWAY.to_string(),
-            },
+    if backend_listed {
+        section = section.child(market_backend_entry(
+            server_url,
             is_gateway_active,
             &settings,
             &cloud,
@@ -2759,14 +3153,16 @@ fn external_sources_section(
     }
 
     for feed in registry.feeds() {
-        let mut detail = format!(
-            "{} · {} channel(s){}",
-            feed.kind.as_str().to_uppercase(),
-            feed.channels.len(),
-            feed.poll_ms
-                .map(|ms| format!(" · {ms} ms poll"))
-                .unwrap_or_default()
-        );
+        let mut detail = format!("`{}` · ", feed.id);
+        let channels: Vec<&str> = feed
+            .channels
+            .iter()
+            .map(|channel| channel.as_str())
+            .collect();
+        detail.push_str(&channels.join(", "));
+        if let Some(ms) = feed.poll_ms {
+            detail.push_str(&format!(" · {ms} ms poll"));
+        }
         for (name, _) in feed.header_pairs() {
             // Header values are secrets: the list shows the name and the marker, never
             // the value, exactly like every log line.
@@ -2775,10 +3171,11 @@ fn external_sources_section(
         section = section.child(market_source_entry(
             SourceRow {
                 label: feed.label.clone(),
-                kind: format!("Custom feed · {}", feed.id),
+                kind: feed_kind_label(feed.kind).to_string(),
                 url: feed.url.clone(),
                 detail,
                 value: feed_source_value(&feed.id),
+                feed_id: Some(feed.id.clone()),
             },
             active_feed.as_deref() == Some(feed.id.as_str()),
             &settings,
@@ -2788,9 +3185,13 @@ fn external_sources_section(
         ));
     }
 
-    if registry.is_empty() && !gateway_listed && !adding {
+    if registry.is_empty() && !backend_listed && !adding {
         section = section.child(market_empty_state(cx));
     }
+
+    // Said once for the whole list: a source is only useful if it speaks the same frames
+    // the venue feeds do, and the contract is documentation, not a per-row warning.
+    section = section.child(market_frame_contract_note(cx));
 
     if adding {
         section = section.child(market_add_form(
@@ -2802,6 +3203,290 @@ fn external_sources_section(
     }
 
     section.into_any_element()
+}
+
+/// The one line under the list that says what a source has to speak.
+fn market_frame_contract_note(cx: &App) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("A source must speak FinTer's documented frame contract —"),
+        )
+        .child(
+            gpui_component::link::Link::new("feed-frame-contract")
+                .href("https://github.com/coin-watch/FinTer#custom-data-feeds")
+                .text_xs()
+                .child("README → Custom data feeds"),
+        )
+        .into_any_element()
+}
+
+/// The CoinWatch backend as one row in the same list as the feeds.
+///
+/// It is the only source with a second job: the API origin FinTer's account features use.
+/// The row therefore separates "this is where the backend is" from "the backend also
+/// serves market data", and both leaving and re-pointing it are explicit actions.
+fn market_backend_entry(
+    url: String,
+    active: bool,
+    settings: &Entity<AppSettings>,
+    cloud: &CloudSync,
+    state: &Entity<MarketUiState>,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let border = theme.border;
+    let card_bg = theme.background;
+    let text_primary = theme.foreground;
+    let text_muted = theme.muted_foreground;
+    let primary = theme.primary;
+
+    let (editing, input) = {
+        let ui = state.read(cx);
+        (
+            ui.editing_backend,
+            ui.backend_input.as_ref().map(|input| input.input.clone()),
+        )
+    };
+
+    let role = match active {
+        true => "Sign-in · credits · alerts · news · serving market data".to_string(),
+        false => "Sign-in · credits · alerts · news".to_string(),
+    };
+
+    let mut details = v_flex().flex_1().min_w_0().gap(px(2.)).child(
+        h_flex()
+            .min_w_0()
+            .gap(px(6.))
+            .items_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(text_primary)
+                    .child("CoinWatch backend"),
+            )
+            .child(market_pill("Backend", MarketBadge::Row, cx))
+            .when(active, |line| {
+                line.child(market_pill("Active", MarketBadge::Choice, cx))
+            }),
+    );
+
+    if editing {
+        if let Some(input) = input {
+            details = details.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(gpui_component::input::Input::new(&input).small()),
+                    ),
+            );
+        } else {
+            details = details.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_family("monospace")
+                    .text_color(text_muted)
+                    .child(url.clone()),
+            );
+        }
+    } else {
+        details = details.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_family("monospace")
+                .text_color(text_muted)
+                .child(url.clone()),
+        );
+    }
+    details = details.child(
+        div()
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(text_muted)
+            .child(role),
+    );
+
+    let mut actions = h_flex()
+        .flex_shrink_0()
+        .gap(px(6.))
+        .items_center()
+        .flex_wrap();
+
+    if editing {
+        let save_settings = settings.clone();
+        let save_cloud = cloud.clone();
+        let save_state = state.clone();
+        actions = actions.child(
+            Button::new("save-backend-url")
+                .small()
+                .primary()
+                .label("Save")
+                .on_click(move |_, _, cx| {
+                    commit_backend_origin(&save_settings, &save_state, &save_cloud, None, cx);
+                }),
+        );
+        let cancel_state = state.clone();
+        actions = actions.child(
+            Button::new("cancel-backend-url")
+                .small()
+                .ghost()
+                .label("Cancel")
+                .on_click(move |_, _, cx| {
+                    cancel_state.update(cx, |state, _| state.editing_backend = false);
+                    cx.refresh_windows();
+                }),
+        );
+    } else {
+        let edit_state = state.clone();
+        let edit_url = url.clone();
+        actions = actions.child(
+            Button::new("edit-backend-url")
+                .small()
+                .outline()
+                .label("Edit URL")
+                .on_click(move |_, window, cx| {
+                    let url = edit_url.clone();
+                    edit_state.update(cx, |state, cx| {
+                        state.editing_backend = true;
+                        state.backend_url = url.clone().into();
+                        state.ensure_inputs(window, cx);
+                        state.sync_inputs(window, cx);
+                    });
+                    cx.refresh_windows();
+                }),
+        );
+        if !active {
+            let use_settings = settings.clone();
+            let use_cloud = cloud.clone();
+            actions = actions.child(
+                Button::new("use-backend-for-market-data")
+                    .small()
+                    .outline()
+                    .label("Use for market data")
+                    .on_click(move |_, _, cx| {
+                        use_settings.update(cx, |s, _| {
+                            s.market_source = MARKET_SOURCE_GATEWAY.into();
+                        });
+                        use_cloud.commit(cx);
+                        cx.refresh_windows();
+                    }),
+            );
+        }
+        let forget_settings = settings.clone();
+        let forget_cloud = cloud.clone();
+        let forget_state = state.clone();
+        actions = actions.child(
+            Button::new("forget-backend")
+                .small()
+                .outline()
+                .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
+                .tooltip("Forget backend")
+                .on_click(move |_, _, cx| {
+                    let stored = forget_settings.read(cx).market_source.to_string();
+                    let (server_url, market_source) = after_forgetting_backend(&stored, active);
+                    let reset = market_source != stored;
+                    forget_settings.update(cx, |s, _| {
+                        s.server_url = server_url.into();
+                        s.market_source = market_source.into();
+                    });
+                    forget_cloud.commit(cx);
+                    // The origin is gone, so the editor that was opened on it cannot
+                    // stay on screen.
+                    forget_state.update(cx, |state, _| {
+                        state.editing_backend = false;
+                        state.feedback = Some((
+                            false,
+                            match reset {
+                                true => "Forgot the backend. Market data comes from the venues \
+                                         through ccxt again."
+                                    .to_string(),
+                                false => "Forgot the backend. Its URL is cleared from \
+                                         settings."
+                                    .to_string(),
+                            },
+                        ));
+                    });
+                    cx.refresh_windows();
+                }),
+        );
+    }
+
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .flex_wrap()
+        .p(px(10.))
+        .rounded(px(6.))
+        .bg(card_bg)
+        .border_1()
+        .border_color(if active { primary.opacity(0.4) } else { border })
+        .child(details)
+        .child(actions)
+        .into_any_element()
+}
+
+/// Whether the backend gets a row in the list.
+///
+/// The list shows the sources this install *has*, so the backend appears once an origin is
+/// stored and disappears when it is cleared — there is no "CoinWatch backend" entry to
+/// click while there is nothing to connect to.
+fn backend_row_visible(server_url: &str) -> bool {
+    !server_url.trim().is_empty()
+}
+
+/// The stored market source a backend save should also write, if any.
+///
+/// Adding a backend for account features only (`Some(false)`, or `None` when the row's
+/// inline editor re-points an existing origin) must not silently replace the feed or the
+/// venue the user chose; only an explicit "read market data through it" selects it.
+fn backend_save_source(select: Option<bool>) -> Option<&'static str> {
+    match select {
+        Some(true) => Some(MARKET_SOURCE_GATEWAY),
+        _ => None,
+    }
+}
+
+/// What "Forget backend" leaves behind: no origin, and the venue whenever the backend was
+/// the source serving market data.
+///
+/// A forgotten origin that stays the selected market source would leave every pane pointed
+/// at nothing, so the stored choice resets in the same write. When another source is
+/// selected, forgetting the backend leaves that choice alone — it was never the backend's.
+fn after_forgetting_backend(stored_source: &str, active_market_data: bool) -> (String, String) {
+    let source = if active_market_data {
+        MARKET_SOURCE_LOCAL.to_string()
+    } else {
+        stored_source.to_string()
+    };
+    (String::new(), source)
 }
 
 /// Delete a feed and reset the stored source if it was the selected one.
@@ -2846,40 +3531,23 @@ fn remove_market_feed(
 }
 
 /// Validate and save whatever the inline form currently holds.
-fn save_new_source(
+///
+/// Three paths share one Save button because they share one form: an origin for the
+/// backend, a new feed, or an edit of an existing one. Each one validates before it
+/// touches a file or a setting, and reports its own outcome in the list above.
+fn save_source(
     settings: &Entity<AppSettings>,
     state: &Entity<MarketUiState>,
     cloud: &CloudSync,
     cx: &mut App,
 ) {
-    let kind = state.read(cx).add_kind;
-    match kind {
-        AddSourceKind::Gateway => {
-            let raw = settings.read(cx).server_url.to_string();
-            match crate::data::client::normalize_api_origin(&raw) {
-                Some(origin) => {
-                    settings.update(cx, |s, _| {
-                        s.server_url = origin.into();
-                        s.market_source = MARKET_SOURCE_GATEWAY.into();
-                    });
-                    cloud.commit(cx);
-                    state.update(cx, |state, _| {
-                        state.adding = false;
-                        state.reset_form();
-                        state.feedback =
-                            Some((false, "CoinWatch gateway added and selected.".to_string()));
-                    });
-                }
-                None => state.update(cx, |state, _| {
-                    state.error = Some(
-                        "Set an absolute http(s) API Server URL in Backend Service first — the \
-                         gateway has nowhere to connect."
-                            .to_string(),
-                    );
-                }),
-            }
-        }
-        AddSourceKind::Feed => {
+    let (kind, editing, use_for_market_data) = {
+        let ui = state.read(cx);
+        (ui.add_kind, ui.editing.clone(), ui.use_for_market_data)
+    };
+    match kind.feed_kind() {
+        None => commit_backend_origin(settings, state, cloud, Some(use_for_market_data), cx),
+        Some(_) => {
             let draft = match state.read(cx).draft(cx) {
                 Ok(draft) => draft,
                 Err(err) => {
@@ -2888,19 +3556,28 @@ fn save_new_source(
                     return;
                 }
             };
-            match crate::data::feed_sources::add_feed(&draft) {
-                Ok(spec) => {
-                    settings.update(cx, |s, _| {
-                        s.market_source = feed_source_value(&spec.id).into();
-                    });
-                    cloud.commit(cx);
+            let saved = match &editing {
+                Some(id) => crate::data::feed_sources::update_feed(id, &draft)
+                    .map(|spec| (spec, format!("Saved feed `{id}`."))),
+                None => crate::data::feed_sources::add_feed(&draft).map(|spec| {
+                    let message = format!("Added feed `{}` and selected it.", spec.label);
+                    (spec, message)
+                }),
+            };
+            match saved {
+                Ok((spec, message)) => {
+                    // A new feed becomes the source; an edit leaves the user's choice
+                    // where it was — editing a label is not a request to switch streams.
+                    if editing.is_none() {
+                        settings.update(cx, |s, _| {
+                            s.market_source = feed_source_value(&spec.id).into();
+                        });
+                        cloud.commit(cx);
+                    }
                     state.update(cx, |state, _| {
                         state.adding = false;
                         state.reset_form();
-                        state.feedback = Some((
-                            false,
-                            format!("Added feed `{}` and selected it.", spec.label),
-                        ));
+                        state.feedback = Some((false, message));
                     });
                 }
                 Err(err) => state.update(cx, |state, _| {
@@ -2909,6 +3586,60 @@ fn save_new_source(
             }
         }
     }
+    cx.refresh_windows();
+}
+
+/// Write the backend origin from the form or the row, and optionally select it.
+///
+/// `select` is `Some(true)` when the add-form asked to read market data through it,
+/// `Some(false)` when it asked for account features only, and `None` when the row's inline
+/// editor saved a new URL for the backend's existing job — re-pointing an origin is not a
+/// request to change where market data comes from.
+fn commit_backend_origin(
+    settings: &Entity<AppSettings>,
+    state: &Entity<MarketUiState>,
+    cloud: &CloudSync,
+    select: Option<bool>,
+    cx: &mut App,
+) {
+    let raw = state.read(cx).backend_url.to_string();
+    let Some(origin) = crate::data::client::normalize_api_origin(&raw) else {
+        state.update(cx, |state, _| {
+            state.error = Some(
+                "That is not an absolute http(s) origin — the backend needs a full URL like \
+                 https://api.example.com."
+                    .to_string(),
+            );
+        });
+        cx.refresh_windows();
+        return;
+    };
+    let selected_source = backend_save_source(select);
+    settings.update(cx, |s, _| {
+        s.server_url = origin.clone().into();
+        if let Some(source) = selected_source {
+            s.market_source = source.into();
+        }
+    });
+    cloud.commit(cx);
+    state.update(cx, |state, _| {
+        state.error = None;
+        state.editing_backend = false;
+        // Only the add-form's own save closes and clears it; the row's inline editor
+        // leaves an unrelated draft alone.
+        if select.is_some() {
+            state.adding = false;
+            state.reset_form();
+        }
+        state.feedback = Some((
+            false,
+            match select {
+                Some(true) => format!("Backend `{origin}` added and selected."),
+                Some(false) => format!("Backend `{origin}` added for account features."),
+                None => format!("Backend URL set to `{origin}`."),
+            },
+        ));
+    });
     cx.refresh_windows();
 }
 
@@ -3060,11 +3791,12 @@ impl SettingsPage {
     ) -> SettingPage {
         SettingPage::new("Network & Server")
             .description(
-                "Market data comes from the venues through ccxt. Changes are saved \
-                 automatically on this machine.",
+                "Market data comes from the venues through ccxt. The CoinWatch backend is \
+                 optional: it carries sign-in, credits, alerts and news, and only serves \
+                 market data if you add it below. Changes are saved automatically on this \
+                 machine.",
             )
-            .group(self.build_market_data_group(settings.clone(), cloud.clone(), cx))
-            .group(self.build_backend_group(settings, cloud))
+            .group(self.build_market_data_group(settings, cloud, cx))
     }
 
     /// The "Market Data" group: one status block, the transport choice, then the
@@ -3173,32 +3905,6 @@ impl SettingsPage {
                     cx,
                 )
             }))
-    }
-
-    /// Account and cloud-sync origin, after the market-data section because it no longer
-    /// decides where market data comes from.
-    fn build_backend_group(&self, settings: Entity<AppSettings>, cloud: CloudSync) -> SettingGroup {
-        SettingGroup::new()
-            .title("Backend Service")
-            .description("Sign-in, cloud sync and account features. Not a market-data source.")
-            .item(SettingItem::new(
-                "API Server URL",
-                SettingField::input(
-                    {
-                        let settings = settings.clone();
-                        move |cx| settings.read(cx).server_url.clone()
-                    },
-                    {
-                        let settings = settings.clone();
-                        let cloud = cloud.clone();
-                        move |value: SharedString, cx| {
-                            settings.update(cx, |s, _| s.server_url = value);
-                            cloud.commit(cx);
-                        }
-                    },
-                )
-                .default_value(SharedString::from(crate::data::client::default_api_url())),
-            ))
     }
 
     fn build_agent_page(&self, settings: Entity<AppSettings>, cx: &App) -> SettingPage {
@@ -4218,15 +4924,218 @@ mod tests {
     }
 
     #[test]
-    fn the_add_form_defaults_to_the_gateway_and_every_channel() {
+    fn the_add_form_defaults_to_the_backend_and_every_channel() {
         let state = super::MarketUiState::default();
-        assert_eq!(state.add_kind, AddSourceKind::Gateway);
+        // The backend is the one source FinTer ships against, so it leads the picker.
+        assert_eq!(state.add_kind, AddSourceKind::Backend);
+        assert_eq!(state.add_kind.feed_kind(), None);
         assert_eq!(state.channels, [true; 4]);
         assert_eq!(state.selected_channels().len(), 4);
-        assert_eq!(state.kind.as_ref(), MARKET_TRANSPORT_WS);
         // Nothing is pre-filled, so an abandoned form cannot invent a feed.
         assert!(state.label.is_empty());
         assert!(state.url.is_empty());
+        assert!(
+            state
+                .rest
+                .iter()
+                .all(|override_url| override_url.is_empty())
+        );
+        assert!(!state.advanced);
+        // The row is not an editor until the user opens one.
+        assert!(!state.editing_backend);
+        assert_eq!(state.editing, None);
+    }
+
+    #[test]
+    fn the_type_picker_offers_the_backend_and_both_feed_transports() {
+        let labels: Vec<&str> = AddSourceKind::ALL.iter().map(|kind| kind.label()).collect();
+        assert_eq!(
+            labels,
+            vec!["CoinWatch backend", "WebSocket feed", "REST feed"]
+        );
+        // Every feed choice round-trips to the transport it builds and back, so editing a
+        // feed reopens the form on the chip that wrote it.
+        for kind in AddSourceKind::ALL {
+            match kind.feed_kind() {
+                Some(feed_kind) => assert_eq!(AddSourceKind::for_feed_kind(feed_kind), kind),
+                None => assert_eq!(kind, AddSourceKind::Backend),
+            }
+        }
+        // Element ids are distinct, or two chips would share a click target.
+        let ids: Vec<&str> = AddSourceKind::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
+        assert_eq!(ids, vec!["backend", "ws", "rest"]);
+    }
+
+    #[test]
+    fn the_backend_row_exists_only_while_an_origin_is_stored() {
+        assert!(!super::backend_row_visible(""));
+        // Whitespace is not an origin: an empty field must not leave a dead row behind.
+        assert!(!super::backend_row_visible("   "));
+        assert!(super::backend_row_visible("https://api.example.com"));
+        assert!(super::backend_row_visible(" http://127.0.0.1:8080 "));
+    }
+
+    #[test]
+    fn selecting_the_backend_is_an_explicit_choice_not_a_side_effect() {
+        // "Read market data through it" writes the stored gateway choice…
+        assert_eq!(
+            super::backend_save_source(Some(true)),
+            Some(MARKET_SOURCE_GATEWAY)
+        );
+        // …while account-only and a plain origin edit write nothing, so a feed or the
+        // venue stays selected.
+        assert_eq!(super::backend_save_source(Some(false)), None);
+        assert_eq!(super::backend_save_source(None), None);
+    }
+
+    #[test]
+    fn forgetting_the_backend_clears_the_origin_and_only_moves_the_source_it_served() {
+        // Serving market data: the origin goes and the venue takes over in the same write,
+        // so no pane is left pointing at a backend that is no longer there.
+        assert_eq!(
+            super::after_forgetting_backend(MARKET_SOURCE_GATEWAY, true),
+            (String::new(), MARKET_SOURCE_LOCAL.to_string())
+        );
+        // A feed was selected: forgetting the backend does not disturb it.
+        assert_eq!(
+            super::after_forgetting_backend("feed:desk", false),
+            (String::new(), "feed:desk".to_string())
+        );
+        // The venue was already the source: nothing to move.
+        assert_eq!(
+            super::after_forgetting_backend(MARKET_SOURCE_LOCAL, false),
+            (String::new(), MARKET_SOURCE_LOCAL.to_string())
+        );
+    }
+
+    #[test]
+    fn a_feed_form_rejects_what_the_registry_would_reject() {
+        use super::FeedFormValues;
+        use crate::data::feed_sources::{FeedChannel, FeedKind};
+
+        let form = |label: &'static str,
+                    kind: FeedKind,
+                    url: &'static str,
+                    channels: Vec<FeedChannel>,
+                    poll_ms: &'static str|
+         -> FeedFormValues<'static> {
+            FeedFormValues {
+                label,
+                kind,
+                url,
+                channels,
+                poll_ms,
+                headers: Vec::new(),
+                rest: [""; 4],
+            }
+        };
+        // `FeedDraft` has no `Debug` on purpose (it carries header secrets), so a rejected
+        // form is unwrapped by hand.
+        fn rejection(form: FeedFormValues<'_>) -> String {
+            match super::feed_draft_from_form(form) {
+                Ok(_) => panic!("the form should have been rejected"),
+                Err(err) => err,
+            }
+        }
+
+        assert_eq!(
+            rejection(form(
+                "   ",
+                FeedKind::Ws,
+                "wss://feed.example/stream",
+                vec![FeedChannel::Ticker],
+                "",
+            )),
+            "Give the feed a label so you can recognise it later."
+        );
+        assert_eq!(
+            rejection(form(
+                "Desk",
+                FeedKind::Ws,
+                "wss://feed.example/stream",
+                Vec::new(),
+                "",
+            )),
+            "Select at least one channel: ticker, trades, orderbook or ohlcv."
+        );
+        assert_eq!(
+            rejection(form(
+                "Desk",
+                FeedKind::Ws,
+                "wss://feed.example/stream",
+                vec![FeedChannel::Ticker],
+                "soon",
+            )),
+            "Poll interval `soon` is not a whole number of milliseconds."
+        );
+        // The transport decides which scheme is valid, and says so before a file is
+        // touched: a socket URL is not a REST endpoint and vice versa.
+        assert_eq!(
+            rejection(form(
+                "Desk",
+                FeedKind::Ws,
+                "  ",
+                vec![FeedChannel::Ticker],
+                ""
+            )),
+            "Give the feed a WebSocket URL (ws:// or wss://)."
+        );
+        assert_eq!(
+            rejection(form(
+                "Desk",
+                FeedKind::Rest,
+                "",
+                vec![FeedChannel::Ticker],
+                ""
+            )),
+            "Give the feed an endpoint URL (http:// or https://)."
+        );
+    }
+
+    #[test]
+    fn a_feed_form_carries_per_channel_overrides_only_for_ticked_channels() {
+        use super::{FeedFormValues, feed_draft_from_form};
+        use crate::data::feed_sources::{FeedChannel, FeedKind};
+
+        let draft = feed_draft_from_form(FeedFormValues {
+            label: "Desk",
+            kind: FeedKind::Rest,
+            url: "https://feed.example/all?ex={exchange}",
+            // Candles is not ticked, so its override is dropped rather than written for a
+            // channel nothing will ever poll.
+            channels: vec![
+                FeedChannel::Ticker,
+                FeedChannel::Trades,
+                FeedChannel::Orderbook,
+            ],
+            poll_ms: "1000",
+            headers: vec![("Authorization".to_string(), "Bearer t".to_string())],
+            rest: [
+                " https://ticker.example/one?sym={symbol} ",
+                "",
+                "https://book.example/depth",
+                "https://candles.example/history",
+            ],
+        })
+        .expect("valid form");
+
+        assert_eq!(draft.kind, Some(FeedKind::Rest));
+        assert_eq!(draft.poll_ms, Some(1000));
+        assert_eq!(
+            draft.rest.ticker.as_deref(),
+            Some("https://ticker.example/one?sym={symbol}")
+        );
+        // Empty stays empty: the save falls back to the single URL for this channel.
+        assert_eq!(draft.rest.trades, None);
+        assert_eq!(
+            draft.rest.orderbook.as_deref(),
+            Some("https://book.example/depth")
+        );
+        assert_eq!(draft.rest.ohlcv, None);
+        assert_eq!(draft.headers.len(), 1);
     }
 
     #[test]

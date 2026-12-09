@@ -4,6 +4,41 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## The backend is one data source among the others, and any feed can name its own endpoints
+
+Settings still had two places to configure where data comes from: a "Backend Service" group
+holding the API Server URL, and a "Data sources" list holding feeds plus a hard-coded
+"CoinWatch gateway" type that silently borrowed that URL. The owner asked for one
+integrated list where every source — any URL, any number of them — is added explicitly.
+
+- **One list, in the Market Data group.** The CoinWatch backend is one optional row while
+  `serverUrl` is stored: URL in monospace with an in-place `Edit URL`, its non-market role
+  (`Sign-in · credits · alerts · news`, plus "· serving market data" when selected),
+  `Use for market data`, and `Forget backend`. Forgetting an origin that is also the active
+  source resets the stored choice to the venue in the same write, so no pane is left
+  pointing at a backend that is no longer there; a selected feed is not disturbed. The
+  `Backend Service` group is gone — its URL is that row, and still `serverUrl`, so cloud
+  sync and every account feature keep reading it unchanged.
+- **Feeds are rows with `Use` / `Edit` / `Remove`**, showing label, transport badge, URL,
+  id, channels, cadence and header *names* only (`Authorization: <redacted>`).
+- **One add/edit form.** The type picker is `CoinWatch backend` · `WebSocket feed` ·
+  `REST feed`; feeds add an **Advanced** disclosure with per-channel URL overrides. That is
+  what makes "any source" real — a feed can now use a different host or path for ticker,
+  trades, order book and candles, where the form previously wrote the single URL as every
+  channel's template. Empty overrides keep the old behaviour exactly.
+- **Editing is an in-place rewrite.** `feed_sources::update_feed` keeps the file's own id,
+  preserves every key FinTer does not own (in that entry and in the rest of the document),
+  and clears the fields the form emptied. Header values are never rendered: the form shows
+  the names and carries the values over untouched unless one is removed.
+- **One line under the list** states that a source must speak FinTer's documented frame
+  contract, linking the README section, instead of repeating the rule per row.
+
+Tests cover the backend row's presence, the "explicit choice" rule for both selecting and
+forgetting, the form's validation messages, per-channel overrides surviving add → edit →
+remove and expanding per channel, arbitrary hosts accepted with a wrong scheme refused, and
+a hand-written entry's unknown keys surviving an edit. Not verified: the pixels — no
+display in this environment.
+
 ## Settings → Network & Server reads as one page instead of a pile of paragraphs
 
 The page answered every question except the first one: *what is serving my market data

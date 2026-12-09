@@ -445,7 +445,7 @@ pub fn parse_registry(text: &str) -> FeedRegistry {
 // Editing the file
 // ---------------------------------------------------------------------------
 
-/// One feed the settings page is asking to add.
+/// One feed the settings page is asking to add or change.
 ///
 /// Deliberately not `Debug`: [`FeedDraft::headers`] carries the same secrets a
 /// [`FeedSpec`] does, and a derived `Debug` would print them the first time somebody
@@ -458,6 +458,10 @@ pub struct FeedDraft {
     pub channels: Vec<FeedChannel>,
     pub poll_ms: Option<u64>,
     pub headers: Vec<(String, String)>,
+    /// Per-channel REST endpoints. An empty slot falls back to [`FeedDraft::url`] for a
+    /// `rest` feed and is simply absent for a `ws` feed, which is what the form offered
+    /// before a feed could name a different host or path per channel.
+    pub rest: RestTemplates,
 }
 
 /// Add a feed to the file, validate the result and publish it.
@@ -473,63 +477,7 @@ pub fn add_feed(draft: &FeedDraft) -> Result<FeedSpec, String> {
     let mut document = read_document(&path)?;
 
     let id = unique_id(&document, slugify(&draft.label));
-    let kind = draft.kind.unwrap_or(FeedKind::Ws);
-    let mut entry = serde_json::Map::new();
-    entry.insert("id".into(), serde_json::Value::String(id.clone()));
-    entry.insert(
-        "label".into(),
-        serde_json::Value::String(draft.label.trim().to_string()),
-    );
-    entry.insert(
-        "kind".into(),
-        serde_json::Value::String(kind.as_str().to_string()),
-    );
-    entry.insert(
-        "url".into(),
-        serde_json::Value::String(draft.url.trim().to_string()),
-    );
-    entry.insert(
-        "channels".into(),
-        serde_json::Value::Array(
-            draft
-                .channels
-                .iter()
-                .map(|channel| serde_json::Value::String(channel.as_str().to_string()))
-                .collect(),
-        ),
-    );
-    if let Some(poll_ms) = draft.poll_ms {
-        entry.insert("poll_ms".into(), serde_json::Value::from(poll_ms));
-    }
-    if kind == FeedKind::Rest {
-        // A `rest` feed needs at least one template to be valid. The form offers one
-        // URL, so it becomes the template for every declared channel; an operator who
-        // needs a different endpoint per channel edits the file (it is theirs).
-        let mut templates = serde_json::Map::new();
-        for channel in &draft.channels {
-            templates.insert(
-                channel.template_key().to_string(),
-                serde_json::Value::String(draft.url.trim().to_string()),
-            );
-        }
-        entry.insert("rest".into(), serde_json::Value::Object(templates));
-    }
-    let headers: serde_json::Map<String, serde_json::Value> = draft
-        .headers
-        .iter()
-        .filter(|(name, _)| !name.trim().is_empty())
-        .map(|(name, value)| {
-            (
-                name.trim().to_string(),
-                serde_json::Value::String(value.clone()),
-            )
-        })
-        .collect();
-    if !headers.is_empty() {
-        entry.insert("headers".into(), serde_json::Value::Object(headers));
-    }
-
-    let entry = serde_json::Value::Object(entry);
+    let entry = feed_entry(draft, &id, serde_json::Map::new());
     // Validate the entry on its own first, so a bad form reports the registry's own
     // reason instead of "the document did not contain your feed".
     let spec = validate_feed(&entry)?;
@@ -562,6 +510,165 @@ pub fn add_feed(draft: &FeedDraft) -> Result<FeedSpec, String> {
     }
     info!(
         "feeds: added `{}` ({} {}) to {}",
+        spec.id,
+        spec.kind.as_str(),
+        spec.url,
+        path.display()
+    );
+    Ok(spec)
+}
+
+/// The keys FinTer owns in a feed entry.
+///
+/// Everything else in the object — a field from a newer build, an operator's own
+/// annotation — is preserved on every write, so editing a feed through the app never
+/// deletes what the file's owner put there. Owned keys are removed before the draft's
+/// values go in, so clearing a field (headers, an override, the cadence) really clears
+/// it instead of leaving the previous value behind.
+const OWNED_KEYS: [&str; 8] = [
+    "id", "label", "kind", "url", "channels", "poll_ms", "rest", "headers",
+];
+
+/// Build the entry FinTer owns for `draft`, keeping every key it does not.
+fn feed_entry(
+    draft: &FeedDraft,
+    id: &str,
+    mut base: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    for key in OWNED_KEYS {
+        base.remove(key);
+    }
+    let kind = draft.kind.unwrap_or(FeedKind::Ws);
+    base.insert("id".into(), serde_json::Value::String(id.to_string()));
+    base.insert(
+        "label".into(),
+        serde_json::Value::String(draft.label.trim().to_string()),
+    );
+    base.insert(
+        "kind".into(),
+        serde_json::Value::String(kind.as_str().to_string()),
+    );
+    base.insert(
+        "url".into(),
+        serde_json::Value::String(draft.url.trim().to_string()),
+    );
+    base.insert(
+        "channels".into(),
+        serde_json::Value::Array(
+            draft
+                .channels
+                .iter()
+                .map(|channel| serde_json::Value::String(channel.as_str().to_string()))
+                .collect(),
+        ),
+    );
+    if let Some(poll_ms) = draft.poll_ms {
+        base.insert("poll_ms".into(), serde_json::Value::from(poll_ms));
+    }
+    let templates = rest_block(draft, kind);
+    if !templates.is_empty() {
+        base.insert("rest".into(), serde_json::Value::Object(templates));
+    }
+    let headers: serde_json::Map<String, serde_json::Value> = draft
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.trim().is_empty())
+        .map(|(name, value)| {
+            (
+                name.trim().to_string(),
+                serde_json::Value::String(value.clone()),
+            )
+        })
+        .collect();
+    if !headers.is_empty() {
+        base.insert("headers".into(), serde_json::Value::Object(headers));
+    }
+    serde_json::Value::Object(base)
+}
+
+/// The `rest` block for a draft: an override wins, and a `rest` feed falls back to the
+/// single URL for every channel it ticked.
+///
+/// That fallback is what keeps the one-URL form working unchanged, while an operator who
+/// needs a different host or path per channel gets exactly the endpoints they typed. A
+/// `ws` feed only ever carries the overrides it was given — its socket is the stream, and
+/// `rest.ohlcv` is the one template it can still use, for chart history.
+fn rest_block(draft: &FeedDraft, kind: FeedKind) -> serde_json::Map<String, serde_json::Value> {
+    let mut templates = serde_json::Map::new();
+    for channel in &draft.channels {
+        let template = draft
+            .rest
+            .for_channel(*channel)
+            .map(str::trim)
+            .filter(|template| !template.is_empty())
+            .or_else(|| (kind == FeedKind::Rest).then(|| draft.url.trim()))
+            .filter(|template| !template.is_empty());
+        if let Some(template) = template {
+            templates.insert(
+                channel.template_key().to_string(),
+                serde_json::Value::String(template.to_string()),
+            );
+        }
+    }
+    templates
+}
+
+/// Change an existing feed in place and publish the result.
+///
+/// The id is the file's own and never changes: it is what `marketSource`, `default` and
+/// every log line already name. Everything else the form holds replaces what was there,
+/// keys FinTer does not own are preserved (see [`OWNED_KEYS`]), and the whole document is
+/// read-modify-written so other feeds and their unknown keys survive an edit.
+pub fn update_feed(id: &str, draft: &FeedDraft) -> Result<FeedSpec, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("no feed id given".to_string());
+    }
+    let path = config_path();
+    let mut document = read_document(&path)?;
+
+    let entries = document
+        .get_mut("feeds")
+        .and_then(|feeds| feeds.as_array_mut())
+        .ok_or_else(|| format!("{} has no `feeds` array", path.display()))?;
+    let position = entries
+        .iter()
+        .position(|entry| {
+            entry
+                .get("id")
+                .and_then(|value| value.as_str())
+                .is_some_and(|candidate| candidate.trim().eq_ignore_ascii_case(id))
+        })
+        .ok_or_else(|| format!("feed `{id}` is not in {}", path.display()))?;
+
+    // The id as the file spells it stays the entry's id, so a hand-written
+    // `"id": "Desk"` is not silently rewritten by an edit of its label.
+    let file_id = entries[position]
+        .get("id")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let base = match entries[position].clone() {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let entry = feed_entry(draft, &file_id, base);
+    let spec = validate_feed(&entry)?;
+    entries[position] = entry;
+
+    write_document(&path, &document)?;
+    let registry = reload();
+    if registry.get(&spec.id).is_none() {
+        return Err(format!(
+            "feed `{}` did not survive validation; check `{}`",
+            spec.id,
+            path.display()
+        ));
+    }
+    info!(
+        "feeds: updated `{}` ({} {}) in {}",
         spec.id,
         spec.kind.as_str(),
         spec.url,
@@ -1270,6 +1377,7 @@ mod tests {
             channels: FeedChannel::ALL.to_vec(),
             poll_ms: None,
             headers: Vec::new(),
+            rest: RestTemplates::default(),
         }
     }
 
@@ -1366,6 +1474,169 @@ mod tests {
             let blank = FeedDraft::default();
             let err = add_feed(&blank).expect_err("rejected");
             assert!(err.contains("no `url`"), "unexpected message: {err}");
+        });
+    }
+
+    #[test]
+    fn per_channel_endpoints_round_trip_and_expand_one_per_channel() {
+        with_feeds_file(|path| {
+            // Three different hosts and paths: the "any source" case the one-URL form
+            // could not express.
+            let mut rest = draft("Mixed hosts", "https://feed.example/ticker");
+            rest.kind = Some(FeedKind::Rest);
+            rest.channels = FeedChannel::ALL.to_vec();
+            rest.rest = RestTemplates {
+                ticker: Some("https://one.example/t?ex={exchange}&sym={symbol}".to_string()),
+                trades: None,
+                orderbook: Some("https://two.example:8443/depth?sym={symbol}".to_string()),
+                ohlcv: Some("https://three.example/h?tf={timeframe}&n={limit}".to_string()),
+            };
+            let spec = add_feed(&rest).expect("saved");
+            assert_eq!(
+                spec.rest.for_channel(FeedChannel::Orderbook),
+                Some("https://two.example:8443/depth?sym={symbol}")
+            );
+            // A channel without an override keeps the single URL, so the form still means
+            // "this endpoint for everything I ticked unless I said otherwise".
+            assert_eq!(
+                spec.rest.for_channel(FeedChannel::Trades),
+                Some("https://feed.example/ticker")
+            );
+
+            // Back from disk, expanded the way the transport expands it.
+            let loaded = registry();
+            let reloaded = loaded.resolve("mixed-hosts").expect("from disk");
+            assert_eq!(
+                reloaded.rest.for_channel(FeedChannel::Ticker),
+                Some("https://one.example/t?ex={exchange}&sym={symbol}")
+            );
+            let vars = TemplateVars {
+                exchange: "binance",
+                symbol: "BTC/USDT",
+                timeframe: "1m",
+                limit: 500,
+            };
+            assert_eq!(
+                expand_template(
+                    reloaded
+                        .rest
+                        .for_channel(FeedChannel::Ohlcv)
+                        .expect("ohlcv"),
+                    &vars
+                ),
+                "https://three.example/h?tf=1m&n=500"
+            );
+            assert_eq!(
+                expand_template(
+                    reloaded
+                        .rest
+                        .for_channel(FeedChannel::Orderbook)
+                        .expect("book"),
+                    &vars
+                ),
+                "https://two.example:8443/depth?sym=BTC%2FUSDT"
+            );
+
+            // The written document holds the fallback for the ticked channel that had no
+            // override, so a `rest` feed is never short a template.
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
+            assert_eq!(
+                written["feeds"][0]["rest"]["trades"],
+                "https://feed.example/ticker"
+            );
+        });
+    }
+
+    #[test]
+    fn an_edit_rewrites_the_feed_in_place_and_keeps_what_it_does_not_own() {
+        with_feeds_file(|path| {
+            let original = r#"{
+                "comment": "hand-written",
+                "feeds": [
+                    {"id": "desk", "label": "Desk", "kind": "rest", "url": "https://old.example",
+                     "channels": ["ticker"], "rest": {"ticker": "https://old.example/t"},
+                     "poll_ms": 1500, "note": "keep me"},
+                    {"id": "other", "kind": "ws", "url": "wss://other.example/s",
+                     "channels": ["trades"]}
+                ]
+            }"#;
+            std::fs::write(path, original).expect("seed file");
+
+            let mut edit = draft("Trading desk", "https://new.example/ticker");
+            edit.kind = Some(FeedKind::Rest);
+            edit.channels = vec![FeedChannel::Ticker, FeedChannel::Ohlcv];
+            edit.poll_ms = None;
+            edit.rest = RestTemplates {
+                ticker: Some("https://new.example/t".to_string()),
+                ohlcv: Some("https://new.example/h".to_string()),
+                ..RestTemplates::default()
+            };
+            let spec = update_feed("desk", &edit).expect("updated");
+            assert_eq!(spec.id, "desk", "the id is the file's and never changes");
+            assert_eq!(spec.label, "Trading desk");
+            assert_eq!(
+                spec.rest.for_channel(FeedChannel::Ohlcv),
+                Some("https://new.example/h")
+            );
+
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
+            assert_eq!(written["comment"], "hand-written");
+            let feeds = written["feeds"].as_array().expect("array");
+            assert_eq!(feeds.len(), 2, "the other feed is untouched");
+            assert_eq!(feeds[0]["id"], "desk");
+            assert_eq!(feeds[0]["label"], "Trading desk");
+            assert_eq!(feeds[0]["url"], "https://new.example/ticker");
+            // A key FinTer does not own survives an edit, exactly like an add.
+            assert_eq!(feeds[0]["note"], "keep me");
+            // A cleared cadence is cleared, not left behind from the previous entry.
+            assert!(feeds[0].get("poll_ms").is_none() || feeds[0]["poll_ms"].is_null());
+            assert_eq!(feeds[1]["id"], "other");
+            assert_eq!(feeds[1]["url"], "wss://other.example/s");
+        });
+    }
+
+    #[test]
+    fn any_host_is_accepted_and_the_wrong_scheme_is_not() {
+        with_feeds_file(|_| {
+            // Two feeds on one host, and a plain-http endpoint: nothing may assume a
+            // vendor, a subdomain or TLS.
+            let first = add_feed(&draft("Alpha", "wss://same.example/one")).expect("saved");
+            assert_eq!(first.id, "alpha");
+            let second = add_feed(&{
+                let mut feed = draft("Beta", "ws://same.example/two");
+                feed.channels = vec![FeedChannel::Trades];
+                feed
+            })
+            .expect("ws feed on the same host");
+            assert_eq!(second.id, "beta");
+            let third = add_feed(&{
+                let mut feed = draft("Gamma", "http://127.0.0.1:9000/ticker");
+                feed.kind = Some(FeedKind::Rest);
+                feed.channels = vec![FeedChannel::Ticker];
+                feed
+            })
+            .expect("plain-http REST feed");
+            assert_eq!(third.id, "gamma");
+
+            // A socket URL is not a REST endpoint.
+            let wrong = add_feed(&{
+                let mut feed = draft("Wrong", "wss://same.example/socket");
+                feed.kind = Some(FeedKind::Rest);
+                feed.channels = vec![FeedChannel::Ticker];
+                feed
+            });
+            assert!(
+                wrong.is_err(),
+                "rest feed with a ws scheme must be rejected"
+            );
+
+            // A duplicate label is not a duplicate id: the second gets its own.
+            let again = add_feed(&draft("Alpha", "wss://same.example/three")).expect("saved");
+            assert_ne!(again.id, "alpha");
+            // Nothing was partially written by the rejections.
+            assert_eq!(registry().feeds().len(), 4);
         });
     }
 
