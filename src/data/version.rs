@@ -475,7 +475,9 @@ mod tests {
         assert_eq!(info.changelog.as_deref(), Some("- Fixed lag"));
         assert_eq!(
             info.downloads.darwin_arm64.as_deref(),
-            Some("https://github.com/coin-watch/FinTer/releases/download/v0.1.1/finter-v0.1.1-darwin-arm64")
+            Some(
+                "https://github.com/coin-watch/FinTer/releases/download/v0.1.1/finter-v0.1.1-darwin-arm64"
+            )
         );
         assert_eq!(info.checksums.windows.as_deref(), Some("def456"));
     }
@@ -541,10 +543,7 @@ mod tests {
     #[test]
     fn test_url_for_channel_leaves_custom_endpoint_unchanged() {
         let custom = "https://example.com/updates/version.json";
-        assert_eq!(
-            url_for_channel(custom, UpdateChannel::Alpha),
-            custom
-        );
+        assert_eq!(url_for_channel(custom, UpdateChannel::Alpha), custom);
     }
 
     #[test]

@@ -35,14 +35,9 @@ pub enum TerminalAction {
         open: Option<bool>,
     },
     /// Rename a layout file or folder.
-    RenameDashboard {
-        dashboard: String,
-        name: String,
-    },
+    RenameDashboard { dashboard: String, name: String },
     /// Duplicate a layout next to the original.
-    DuplicateDashboard {
-        dashboard: String,
-    },
+    DuplicateDashboard { dashboard: String },
     /// Delete a layout file or folder. Requires `confirm: true`.
     DeleteDashboard {
         dashboard: String,
@@ -66,9 +61,7 @@ pub enum TerminalAction {
         dashboard: Option<String>,
     },
     /// Set the terminal timezone (for example `Europe/Zurich`).
-    SetTimezone {
-        timezone: String,
-    },
+    SetTimezone { timezone: String },
     /// Switch the visual theme. `dark` defaults to the current mode.
     SetTheme {
         theme: String,
@@ -76,9 +69,7 @@ pub enum TerminalAction {
         dark: Option<bool>,
     },
     /// Enable or mute terminal alert sounds.
-    SetAlertSound {
-        enabled: bool,
-    },
+    SetAlertSound { enabled: bool },
 }
 
 impl TerminalAction {

@@ -51,16 +51,20 @@ pub fn download_update(
             CoinWatchError::UpdateDownload("No download URL for current platform".into())
         })?;
 
-    let expected_checksum = version_info.checksum_for_current_platform().ok_or_else(|| {
-        CoinWatchError::UpdateDownload("Missing required SHA256 checksum".into())
-    })?;
+    let expected_checksum = version_info
+        .checksum_for_current_platform()
+        .ok_or_else(|| CoinWatchError::UpdateDownload("Missing required SHA256 checksum".into()))?;
     if expected_checksum.len() != 64 || !expected_checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CoinWatchError::UpdateDownload("Invalid SHA256 checksum metadata".into()));
+        return Err(CoinWatchError::UpdateDownload(
+            "Invalid SHA256 checksum metadata".into(),
+        ));
     }
     let parsed_url = reqwest::Url::parse(url)
         .map_err(|e| CoinWatchError::UpdateDownload(format!("Invalid download URL: {e}")))?;
     if parsed_url.scheme() != "https" {
-        return Err(CoinWatchError::UpdateDownload("Download URL must use HTTPS".into()));
+        return Err(CoinWatchError::UpdateDownload(
+            "Download URL must use HTTPS".into(),
+        ));
     }
 
     if crate::data::version::SemVer::parse(&version_info.version).is_none() {
@@ -103,14 +107,21 @@ pub fn download_update(
 
         const MAX_BYTES: u64 = 512 * 1024 * 1024;
         let total = resp.content_length().unwrap_or(0);
-        if total > MAX_BYTES { return Err(CoinWatchError::UpdateDownload("Artifact exceeds 512 MiB limit".into())); }
+        if total > MAX_BYTES {
+            return Err(CoinWatchError::UpdateDownload(
+                "Artifact exceeds 512 MiB limit".into(),
+            ));
+        }
         {
             let mut p = progress.lock().unwrap();
             p.total = total;
         }
 
         // Stream response body to file while computing SHA256
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
             .map_err(|e| CoinWatchError::Io(format!("Failed to create file: {e}")))?;
 
         let mut hasher = Sha256::new();
@@ -118,8 +129,13 @@ pub fn download_update(
 
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| CoinWatchError::UpdateDownload(format!("Download error: {e}")))?;
-            if downloaded + chunk.len() as u64 > MAX_BYTES { return Err(CoinWatchError::UpdateDownload("Artifact exceeds 512 MiB limit".into())); }
+            let chunk = chunk
+                .map_err(|e| CoinWatchError::UpdateDownload(format!("Download error: {e}")))?;
+            if downloaded + chunk.len() as u64 > MAX_BYTES {
+                return Err(CoinWatchError::UpdateDownload(
+                    "Artifact exceeds 512 MiB limit".into(),
+                ));
+            }
             file.write_all(&chunk)
                 .map_err(|e| CoinWatchError::Io(format!("Write error: {e}")))?;
             hasher.update(&chunk);
@@ -136,7 +152,11 @@ pub fn download_update(
             p.fraction = fraction;
         }
 
-        if downloaded == 0 || (total != 0 && downloaded != total) { return Err(CoinWatchError::UpdateDownload("Truncated or empty artifact".into())); }
+        if downloaded == 0 || (total != 0 && downloaded != total) {
+            return Err(CoinWatchError::UpdateDownload(
+                "Truncated or empty artifact".into(),
+            ));
+        }
         file.sync_all()
             .map_err(|e| CoinWatchError::Io(format!("Sync error: {e}")))?;
         drop(file);
@@ -147,7 +167,10 @@ pub fn download_update(
 
         let expected_lower = expected_checksum.to_lowercase();
         if actual_hash != expected_lower {
-            return Err(CoinWatchError::ChecksumMismatch { expected: expected_lower, actual: actual_hash });
+            return Err(CoinWatchError::ChecksumMismatch {
+                expected: expected_lower,
+                actual: actual_hash,
+            });
         }
 
         #[cfg(unix)]
@@ -160,7 +183,8 @@ pub fn download_update(
             }
         }
 
-        std::fs::rename(&temp, &dest).map_err(|e| CoinWatchError::Io(format!("Atomic staging failed: {e}")))?;
+        std::fs::rename(&temp, &dest)
+            .map_err(|e| CoinWatchError::Io(format!("Atomic staging failed: {e}")))?;
         std::fs::write(checksum_path(&dest), &expected_lower)
             .map_err(|e| CoinWatchError::Io(format!("Checksum sidecar failed: {e}")))?;
 
@@ -178,7 +202,9 @@ pub fn download_update(
 
         Ok(dest)
     });
-    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
     result
 }
 
@@ -190,12 +216,17 @@ pub fn checksum_path(path: &std::path::Path) -> PathBuf {
 
 /// Verify the SHA256 checksum of an existing file on disk.
 pub fn verify_checksum(path: &std::path::Path, expected: &str) -> Result<()> {
-    let mut file = std::fs::File::open(path).map_err(|e| CoinWatchError::Io(format!("Read error: {e}")))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| CoinWatchError::Io(format!("Read error: {e}")))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
-        let n = file.read(&mut buffer).map_err(|e| CoinWatchError::Io(format!("Read error: {e}")))?;
-        if n == 0 { break; }
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| CoinWatchError::Io(format!("Read error: {e}")))?;
+        if n == 0 {
+            break;
+        }
         hasher.update(&buffer[..n]);
     }
     let actual = format!("{:x}", hasher.finalize());

@@ -84,10 +84,16 @@ fn get_base_url() -> String {
     }
 
     if let Some(base_dir) = dirs::config_dir() {
-        for filename in &["cloud_settings.json", "guest_settings.json", "local_settings.json"] {
+        for filename in &[
+            "cloud_settings.json",
+            "guest_settings.json",
+            "local_settings.json",
+        ] {
             let path = base_dir.join("finter").join(filename);
             if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(settings) = serde_json::from_str::<crate::data::models::SettingsData>(&content) {
+                if let Ok(settings) =
+                    serde_json::from_str::<crate::data::models::SettingsData>(&content)
+                {
                     if let Some(origin) = settings
                         .server_url
                         .as_deref()
@@ -376,7 +382,11 @@ impl ApiClient {
             // Fallback for servers without /api/account-summary
             if status == reqwest::StatusCode::NOT_FOUND {
                 if let Ok(Some(sub)) = self.get_subscription() {
-                    let user_email = self.session.read().ok().and_then(|s| s.as_ref().map(|x| x.email.clone()));
+                    let user_email = self
+                        .session
+                        .read()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|x| x.email.clone()));
                     let summary = serde_json::json!({
                         "user": {
                             "id": sub.user_id,
@@ -396,14 +406,19 @@ impl ApiClient {
             }
 
             let detail = if body.trim_start().starts_with('<') {
-                format!("Endpoint {} not supported on server ({status})", self.url("/api/account-summary"))
+                format!(
+                    "Endpoint {} not supported on server ({status})",
+                    self.url("/api/account-summary")
+                )
             } else {
                 serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|value| value["error"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| body.chars().take(240).collect())
             };
-            return Err(CoinWatchError::Auth(format!("Account summary request failed ({status}): {detail}")));
+            return Err(CoinWatchError::Auth(format!(
+                "Account summary request failed ({status}): {detail}"
+            )));
         }
 
         let value = serde_json::from_str::<serde_json::Value>(&body)
@@ -411,11 +426,19 @@ impl ApiClient {
 
         // Synchronize CreditStore with the credits info in account summary
         if let Some(credits) = value.get("credits") {
-            let balance = credits.get("balance")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            let balance = credits
+                .get("balance")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0);
-            let free_remaining = credits.get("monthly_free_remaining")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            let free_remaining = credits
+                .get("monthly_free_remaining")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0);
             let base = self.base_url();
             if balance <= 0 && free_remaining <= 0 {
@@ -443,7 +466,10 @@ impl ApiClient {
             .header("Origin", base.clone())
             .header("Referer", format!("{}/", base));
         if let Some(token) = self.access_token().or_else(|| {
-            session_store::load_session().ok().flatten().map(|s| s.access_token)
+            session_store::load_session()
+                .ok()
+                .flatten()
+                .map(|s| s.access_token)
         }) {
             req = req.bearer_auth(token);
         }
@@ -460,7 +486,10 @@ impl ApiClient {
             .header("Origin", base.clone())
             .header("Referer", format!("{}/", base));
         if let Some(token) = self.access_token().or_else(|| {
-            session_store::load_session().ok().flatten().map(|s| s.access_token)
+            session_store::load_session()
+                .ok()
+                .flatten()
+                .map(|s| s.access_token)
         }) {
             req = req.bearer_auth(token);
         }
@@ -477,7 +506,10 @@ impl ApiClient {
             .header("Origin", base.clone())
             .header("Referer", format!("{}/", base));
         if let Some(token) = self.access_token().or_else(|| {
-            session_store::load_session().ok().flatten().map(|s| s.access_token)
+            session_store::load_session()
+                .ok()
+                .flatten()
+                .map(|s| s.access_token)
         }) {
             req = req.bearer_auth(token);
         }
@@ -494,7 +526,10 @@ impl ApiClient {
             .header("Origin", base.clone())
             .header("Referer", format!("{}/", base));
         if let Some(token) = self.access_token().or_else(|| {
-            session_store::load_session().ok().flatten().map(|s| s.access_token)
+            session_store::load_session()
+                .ok()
+                .flatten()
+                .map(|s| s.access_token)
         }) {
             req = req.bearer_auth(token);
         }
@@ -511,9 +546,12 @@ pub async fn parse_api_response<T: serde::de::DeserializeOwned>(
     let body = response.text().await.map_err(CoinWatchError::Network)?;
 
     // Check for 402 or credit exhaustion in error responses
-    if status == 402 || body.contains("insufficient_credits") || body.contains("Not enough credits") {
+    if status == 402 || body.contains("insufficient_credits") || body.contains("Not enough credits")
+    {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-            let message = value.get("message").and_then(|v| v.as_str())
+            let message = value
+                .get("message")
+                .and_then(|v| v.as_str())
                 .or_else(|| value.get("error").and_then(|v| v.as_str()))
                 .unwrap_or("Not enough credits")
                 .to_string();
@@ -536,16 +574,14 @@ pub async fn parse_api_response<T: serde::de::DeserializeOwned>(
 
     if status == 402 {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-            let message = value.get("message").and_then(|v| v.as_str()).unwrap_or("Not enough credits").to_string();
+            let message = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Not enough credits")
+                .to_string();
             let balance = value.get("balance").and_then(|v| v.as_i64()).unwrap_or(0);
             let required = value.get("required").and_then(|v| v.as_i64()).unwrap_or(0);
-            crate::data::credits::CreditStore::record(
-                "API",
-                &message,
-                balance,
-                required,
-                None,
-            );
+            crate::data::credits::CreditStore::record("API", &message, balance, required, None);
             return Err(CoinWatchError::InsufficientCredits {
                 message,
                 balance,
@@ -577,7 +613,9 @@ pub async fn parse_api_response<T: serde::de::DeserializeOwned>(
             // (some endpoints return raw arrays).
             serde_json::from_str::<T>(&body).map_err(|e| {
                 if status >= 400 {
-                    let msg = if body.trim_start().starts_with("<!doctype") || body.trim_start().starts_with("<html") {
+                    let msg = if body.trim_start().starts_with("<!doctype")
+                        || body.trim_start().starts_with("<html")
+                    {
                         format!("HTTP {status}")
                     } else {
                         body

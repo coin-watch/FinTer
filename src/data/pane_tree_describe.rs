@@ -105,7 +105,10 @@ impl PaneNode {
         if let Some(exact) = splits.iter().find(|id| id.as_str() == raw) {
             return Some(exact.clone());
         }
-        let numeric = raw.trim_start_matches('#').trim_start_matches("split").trim();
+        let numeric = raw
+            .trim_start_matches('#')
+            .trim_start_matches("split")
+            .trim();
         if let Ok(index) = numeric.parse::<usize>() {
             if index >= 1 && index <= splits.len() {
                 return Some(splits[index - 1].clone());
@@ -193,12 +196,30 @@ mod tests {
     #[test]
     fn resolves_by_id_index_type_and_prefix() {
         let tree = sample();
-        assert_eq!(tree.resolve_pane_reference("pane-ticker").as_deref(), Some("pane-ticker"));
-        assert_eq!(tree.resolve_pane_reference("#2").as_deref(), Some("pane-ticker"));
-        assert_eq!(tree.resolve_pane_reference("2").as_deref(), Some("pane-ticker"));
-        assert_eq!(tree.resolve_pane_reference("pane 3").as_deref(), Some("pane-newsfeed"));
-        assert_eq!(tree.resolve_pane_reference("newsfeed").as_deref(), Some("pane-newsfeed"));
-        assert_eq!(tree.resolve_pane_reference("pane-ch").as_deref(), Some("pane-chart"));
+        assert_eq!(
+            tree.resolve_pane_reference("pane-ticker").as_deref(),
+            Some("pane-ticker")
+        );
+        assert_eq!(
+            tree.resolve_pane_reference("#2").as_deref(),
+            Some("pane-ticker")
+        );
+        assert_eq!(
+            tree.resolve_pane_reference("2").as_deref(),
+            Some("pane-ticker")
+        );
+        assert_eq!(
+            tree.resolve_pane_reference("pane 3").as_deref(),
+            Some("pane-newsfeed")
+        );
+        assert_eq!(
+            tree.resolve_pane_reference("newsfeed").as_deref(),
+            Some("pane-newsfeed")
+        );
+        assert_eq!(
+            tree.resolve_pane_reference("pane-ch").as_deref(),
+            Some("pane-chart")
+        );
         assert_eq!(tree.resolve_pane_reference("nope"), None);
         assert_eq!(tree.resolve_pane_reference(""), None);
     }
@@ -207,8 +228,14 @@ mod tests {
     fn resolves_splits() {
         let tree = sample();
         assert_eq!(tree.split_ids(), vec!["split-root", "split-right"]);
-        assert_eq!(tree.resolve_split_reference("split-right").as_deref(), Some("split-right"));
-        assert_eq!(tree.resolve_split_reference("#2").as_deref(), Some("split-right"));
+        assert_eq!(
+            tree.resolve_split_reference("split-right").as_deref(),
+            Some("split-right")
+        );
+        assert_eq!(
+            tree.resolve_split_reference("#2").as_deref(),
+            Some("split-right")
+        );
         assert_eq!(tree.resolve_split_reference("#9"), None);
     }
 
@@ -217,7 +244,7 @@ mod tests {
     /// This covers the exact sequence the panel runs, minus the GPUI plumbing.
     #[test]
     fn reply_directives_resolve_and_mutate_a_real_tree() {
-        use crate::data::pane_control::{parse_ui_actions_in_text, ParsedUiAction};
+        use crate::data::pane_control::{ParsedUiAction, parse_ui_actions_in_text};
 
         let mut tree: PaneNode = serde_json::from_value(serde_json::json!({
             "kind": "split",

@@ -2512,7 +2512,8 @@ impl Theme {
         colors.danger_foreground = Some(hsla_to_hex(self.light.danger_foreground).into());
         colors.danger_hover = Some(hsla_to_hex(self.light.danger_hover).into());
         colors.description_list_label = Some(hsla_to_hex(self.light.description_list_label).into());
-        colors.description_list_label_foreground = Some(hsla_to_hex(self.light.description_list_label_foreground).into());
+        colors.description_list_label_foreground =
+            Some(hsla_to_hex(self.light.description_list_label_foreground).into());
         colors.drag_border = Some(hsla_to_hex(self.light.drag_border).into());
         colors.drop_target = Some(hsla_to_hex(self.light.drop_target).into());
         colors.foreground = Some(hsla_to_hex(self.light.foreground).into());
@@ -2550,11 +2551,13 @@ impl Theme {
         colors.selection = Some(hsla_to_hex(self.light.selection).into());
         colors.sidebar = Some(hsla_to_hex(self.light.sidebar).into());
         colors.sidebar_accent = Some(hsla_to_hex(self.light.sidebar_accent).into());
-        colors.sidebar_accent_foreground = Some(hsla_to_hex(self.light.sidebar_accent_foreground).into());
+        colors.sidebar_accent_foreground =
+            Some(hsla_to_hex(self.light.sidebar_accent_foreground).into());
         colors.sidebar_border = Some(hsla_to_hex(self.light.sidebar_border).into());
         colors.sidebar_foreground = Some(hsla_to_hex(self.light.sidebar_foreground).into());
         colors.sidebar_primary = Some(hsla_to_hex(self.light.sidebar_primary).into());
-        colors.sidebar_primary_foreground = Some(hsla_to_hex(self.light.sidebar_primary_foreground).into());
+        colors.sidebar_primary_foreground =
+            Some(hsla_to_hex(self.light.sidebar_primary_foreground).into());
         colors.skeleton = Some(hsla_to_hex(self.light.skeleton).into());
         colors.slider_bar = Some(hsla_to_hex(self.light.slider_bar).into());
         colors.slider_thumb = Some(hsla_to_hex(self.light.slider_thumb).into());
@@ -2623,7 +2626,8 @@ impl Theme {
         colors.danger_foreground = Some(hsla_to_hex(self.dark.danger_foreground).into());
         colors.danger_hover = Some(hsla_to_hex(self.dark.danger_hover).into());
         colors.description_list_label = Some(hsla_to_hex(self.dark.description_list_label).into());
-        colors.description_list_label_foreground = Some(hsla_to_hex(self.dark.description_list_label_foreground).into());
+        colors.description_list_label_foreground =
+            Some(hsla_to_hex(self.dark.description_list_label_foreground).into());
         colors.drag_border = Some(hsla_to_hex(self.dark.drag_border).into());
         colors.drop_target = Some(hsla_to_hex(self.dark.drop_target).into());
         colors.foreground = Some(hsla_to_hex(self.dark.foreground).into());
@@ -2661,11 +2665,13 @@ impl Theme {
         colors.selection = Some(hsla_to_hex(self.dark.selection).into());
         colors.sidebar = Some(hsla_to_hex(self.dark.sidebar).into());
         colors.sidebar_accent = Some(hsla_to_hex(self.dark.sidebar_accent).into());
-        colors.sidebar_accent_foreground = Some(hsla_to_hex(self.dark.sidebar_accent_foreground).into());
+        colors.sidebar_accent_foreground =
+            Some(hsla_to_hex(self.dark.sidebar_accent_foreground).into());
         colors.sidebar_border = Some(hsla_to_hex(self.dark.sidebar_border).into());
         colors.sidebar_foreground = Some(hsla_to_hex(self.dark.sidebar_foreground).into());
         colors.sidebar_primary = Some(hsla_to_hex(self.dark.sidebar_primary).into());
-        colors.sidebar_primary_foreground = Some(hsla_to_hex(self.dark.sidebar_primary_foreground).into());
+        colors.sidebar_primary_foreground =
+            Some(hsla_to_hex(self.dark.sidebar_primary_foreground).into());
         colors.skeleton = Some(hsla_to_hex(self.dark.skeleton).into());
         colors.slider_bar = Some(hsla_to_hex(self.dark.slider_bar).into());
         colors.slider_thumb = Some(hsla_to_hex(self.dark.slider_thumb).into());

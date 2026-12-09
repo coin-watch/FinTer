@@ -98,18 +98,14 @@ impl CreditStore {
         let store = Self::instance().lock().ok()?;
         let key = module.to_lowercase();
         // Match specific module name or alias
-        store
-            .module_errors
-            .get(&key)
-            .cloned()
-            .or_else(|| {
-                // If any market-data request ran out of credits, all CoinWatch market data modules are affected
-                if is_coinwatch_module(&key) || (key != "time" && key != "clock") {
-                    store.global_error.clone()
-                } else {
-                    None
-                }
-            })
+        store.module_errors.get(&key).cloned().or_else(|| {
+            // If any market-data request ran out of credits, all CoinWatch market data modules are affected
+            if is_coinwatch_module(&key) || (key != "time" && key != "clock") {
+                store.global_error.clone()
+            } else {
+                None
+            }
+        })
     }
 
     /// Clear credit errors (e.g. after user tops up or re-authenticates).
@@ -173,7 +169,13 @@ mod tests {
         assert!(!CreditStore::is_out_of_credits());
         assert!(CreditStore::global_error().is_none());
 
-        CreditStore::record("Chart", "Balance too low", 0, 10, Some("https://example.com"));
+        CreditStore::record(
+            "Chart",
+            "Balance too low",
+            0,
+            10,
+            Some("https://example.com"),
+        );
         assert!(CreditStore::is_out_of_credits());
 
         let err = CreditStore::global_error().expect("error should exist");

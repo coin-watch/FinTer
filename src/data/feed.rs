@@ -100,7 +100,11 @@ impl TickFeed {
 
     /// Return the newest tick without cloning the full ring buffer.
     pub fn latest(&self) -> Option<Arc<UnifiedTick>> {
-        self.inner.lock().expect("TickFeed mutex poisoned").back().cloned()
+        self.inner
+            .lock()
+            .expect("TickFeed mutex poisoned")
+            .back()
+            .cloned()
     }
 
     /// Number of ticks currently in the ring buffer.

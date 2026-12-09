@@ -14,22 +14,110 @@ use zeroize::Zeroizing;
 use crate::data::credential_crypto;
 
 pub const CCXT_EXCHANGES: &[&str] = &[
-    "alpaca", "apex", "aster", "backpack", "bequant", "bigone", "binance",
-    "binancecoinm", "binanceus", "binanceusdm", "bingx", "bit2c", "bitbank",
-    "bitbns", "bitfinex", "bitflyer", "bitget", "bithumb", "bitopro", "bitrue",
-    "bitso", "bitstamp", "bitteam", "bittrade", "bitvavo", "blockchaincom",
-    "blofin", "btcbox", "btcmarkets", "btcturk", "btse", "bullish", "bybit",
-    "bybiteu", "bybitid", "bydfi", "cex", "coinbase", "coinbaseexchange",
-    "coinbaseinternational", "coincheck", "coinmate", "coinone", "coinsph",
-    "coinspot", "cryptocom", "cryptomus", "deepcoin", "delta", "deribit",
-    "derive", "digifinex", "dydx", "extended", "fmfwio", "foxbit", "gate",
-    "gateeu", "gemini", "grvt", "hashkey", "hibachi", "hitbtc", "hollaex",
-    "htx", "hyperliquid", "independentreserve", "indodax", "kraken",
-    "krakenfutures", "kucoin", "kucoinfutures", "latoken", "lbank", "lighter",
-    "luno", "mercado", "mexc", "mod", "modetrade", "mudrex", "myokx", "nado",
-    "ndax", "okx", "okxus", "onetrading", "p2b", "pacifica", "paradex",
-    "paymium", "phemex", "poloniex", "polymarket", "revolutx", "tokocrypto",
-    "toobit", "upbit", "weex", "whitebit", "woo", "woofipro", "xt", "zaif",
+    "alpaca",
+    "apex",
+    "aster",
+    "backpack",
+    "bequant",
+    "bigone",
+    "binance",
+    "binancecoinm",
+    "binanceus",
+    "binanceusdm",
+    "bingx",
+    "bit2c",
+    "bitbank",
+    "bitbns",
+    "bitfinex",
+    "bitflyer",
+    "bitget",
+    "bithumb",
+    "bitopro",
+    "bitrue",
+    "bitso",
+    "bitstamp",
+    "bitteam",
+    "bittrade",
+    "bitvavo",
+    "blockchaincom",
+    "blofin",
+    "btcbox",
+    "btcmarkets",
+    "btcturk",
+    "btse",
+    "bullish",
+    "bybit",
+    "bybiteu",
+    "bybitid",
+    "bydfi",
+    "cex",
+    "coinbase",
+    "coinbaseexchange",
+    "coinbaseinternational",
+    "coincheck",
+    "coinmate",
+    "coinone",
+    "coinsph",
+    "coinspot",
+    "cryptocom",
+    "cryptomus",
+    "deepcoin",
+    "delta",
+    "deribit",
+    "derive",
+    "digifinex",
+    "dydx",
+    "extended",
+    "fmfwio",
+    "foxbit",
+    "gate",
+    "gateeu",
+    "gemini",
+    "grvt",
+    "hashkey",
+    "hibachi",
+    "hitbtc",
+    "hollaex",
+    "htx",
+    "hyperliquid",
+    "independentreserve",
+    "indodax",
+    "kraken",
+    "krakenfutures",
+    "kucoin",
+    "kucoinfutures",
+    "latoken",
+    "lbank",
+    "lighter",
+    "luno",
+    "mercado",
+    "mexc",
+    "mod",
+    "modetrade",
+    "mudrex",
+    "myokx",
+    "nado",
+    "ndax",
+    "okx",
+    "okxus",
+    "onetrading",
+    "p2b",
+    "pacifica",
+    "paradex",
+    "paymium",
+    "phemex",
+    "poloniex",
+    "polymarket",
+    "revolutx",
+    "tokocrypto",
+    "toobit",
+    "upbit",
+    "weex",
+    "whitebit",
+    "woo",
+    "woofipro",
+    "xt",
+    "zaif",
     "zebpay",
 ];
 
@@ -272,7 +360,9 @@ pub fn get_credentials_for_exchange(exchange: &str) -> Vec<ExchangeCredential> {
 }
 
 pub fn has_credential(exchange: &str) -> bool {
-    get_credential(exchange).map(|c| !c.api_key.trim().is_empty()).unwrap_or(false)
+    get_credential(exchange)
+        .map(|c| !c.api_key.trim().is_empty())
+        .unwrap_or(false)
 }
 
 pub fn save_exchange_credential(mut cred: ExchangeCredential) -> Result<()> {
@@ -316,7 +406,9 @@ pub fn supported_api_exchanges() -> Vec<(SharedString, SharedString)> {
 
     let exchanges: Vec<String> = if logged_in {
         let registry = crate::data::gateway_registry::GatewayRegistry::global();
-        registry.api_loaded_exchanges().unwrap_or_else(|| registry.exchanges())
+        registry
+            .api_loaded_exchanges()
+            .unwrap_or_else(|| registry.exchanges())
     } else {
         CCXT_EXCHANGES.iter().map(|ex| (*ex).to_string()).collect()
     };
@@ -331,7 +423,12 @@ pub fn supported_api_exchanges() -> Vec<(SharedString, SharedString)> {
     set.into_iter()
         // Only offer venues that this build can actually use for live API calls.
         .filter(|ex| crate::data::exchange_balance::is_exchange_available(ex))
-        .map(|ex| (SharedString::from(ex.clone()), SharedString::from(ex.to_uppercase())))
+        .map(|ex| {
+            (
+                SharedString::from(ex.clone()),
+                SharedString::from(ex.to_uppercase()),
+            )
+        })
         .collect()
 }
 
@@ -411,11 +508,12 @@ mod tests {
 
     #[test]
     fn test_encrypted_envelope_is_not_plaintext() {
-        let envelope =
-            br#"{"version":1,"alg":"AES-256-GCM","nonce":"AAAA","ciphertext":"AAAA"}"#;
+        let envelope = br#"{"version":1,"alg":"AES-256-GCM","nonce":"AAAA","ciphertext":"AAAA"}"#;
         assert!(credential_crypto::is_encrypted(envelope));
         assert!(parse_plaintext(envelope).is_none());
-        assert!(!credential_crypto::is_encrypted(br#"[{"exchange":"binance"}]"#));
+        assert!(!credential_crypto::is_encrypted(
+            br#"[{"exchange":"binance"}]"#
+        ));
     }
 
     #[test]

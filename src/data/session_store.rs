@@ -214,7 +214,9 @@ mod tests {
         ));
 
         file_save_at(&path, &session).expect("file_save");
-        let loaded = file_load_at(&path).expect("file_load").expect("should be Some");
+        let loaded = file_load_at(&path)
+            .expect("file_load")
+            .expect("should be Some");
         assert_eq!(loaded.user_id, "u-test");
         assert_eq!(loaded.email, "test@example.com");
         assert_eq!(loaded.name, Some("Test User".into()));
