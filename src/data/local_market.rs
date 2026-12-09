@@ -189,6 +189,26 @@ impl MarketSource {
         }
     }
 
+    /// Decide the source for one request, knowing whether the relay is down.
+    ///
+    /// The CoinWatch realtime relay can stop serving market data (HTTP 503
+    /// `realtime_relay_disabled`) while the backend origin stays configured. When it
+    /// does, [`crate::data::bridge`] sets a sticky process-wide flag and asks this
+    /// instead of [`MarketSource::resolve`]: an [`MarketSource::Auto`] build then
+    /// reads the venue through ccxt, which is exactly what a build with no backend
+    /// already does. Only `Auto` degrades — `gateway` is an explicit request that
+    /// keeps meaning gateway, and a declared feed never depended on the relay.
+    pub fn resolve_with_relay(
+        &self,
+        backend_configured: bool,
+        relay_unavailable: bool,
+    ) -> MarketRoute<'_> {
+        match self {
+            MarketSource::Auto if relay_unavailable => MarketRoute::Local,
+            other => other.resolve(backend_configured),
+        }
+    }
+
     /// Serde-ish name used in logs and diagnostics.
     pub fn as_str(&self) -> String {
         match self {
@@ -262,8 +282,16 @@ pub fn configured_source() -> &'static MarketSource {
 /// decides from its own [`crate::data::bridge::BridgeConfig`], which carries the
 /// gateway URL it should talk to — see `BridgeConfig::market_route` — so a config
 /// that names its own gateway never falls back to venue polling.
+///
+/// The relay cutoff is folded in here too: once the CoinWatch realtime relay says it
+/// no longer serves market data, an `Auto` build is a venue-backed build for every
+/// consumer, so the catalog also comes from `load_markets` and nothing reports a
+/// backend problem for a source that is working.
 pub fn route() -> MarketRoute<'static> {
-    configured_source().resolve(crate::data::client::is_api_url_configured())
+    configured_source().resolve_with_relay(
+        crate::data::client::is_api_url_configured(),
+        crate::data::bridge::relay_unavailable(),
+    )
 }
 
 /// True when a configured backend is what is *supposed* to serve market data.
@@ -1401,6 +1429,43 @@ mod tests {
         assert_eq!(feed.resolve(false), MarketRoute::Feed("my-feed"));
         // The label survives a round trip through the logs' vocabulary.
         assert_eq!(feed.as_str(), "feed:my-feed");
+    }
+
+    #[test]
+    fn a_relay_cutoff_only_downgrades_auto() {
+        let feed = MarketSource::Feed("my-feed".to_string());
+        // Auto: a configured origin means the gateway, unless the relay said no — then
+        // the venue answers, which is what a backend-less build already does.
+        assert_eq!(
+            MarketSource::Auto.resolve_with_relay(true, false),
+            MarketRoute::Gateway
+        );
+        assert_eq!(
+            MarketSource::Auto.resolve_with_relay(true, true),
+            MarketRoute::Local
+        );
+        assert_eq!(
+            MarketSource::Auto.resolve_with_relay(false, true),
+            MarketRoute::Local
+        );
+        // Explicit sources are untouched: `gateway` keeps meaning gateway (the user
+        // asked for it) and a feed never depended on the relay.
+        assert_eq!(
+            MarketSource::Gateway.resolve_with_relay(true, true),
+            MarketRoute::Gateway
+        );
+        assert_eq!(
+            MarketSource::Gateway.resolve_with_relay(false, true),
+            MarketRoute::Gateway
+        );
+        assert_eq!(
+            feed.resolve_with_relay(true, true),
+            MarketRoute::Feed("my-feed")
+        );
+        assert_eq!(
+            MarketSource::Local.resolve_with_relay(true, true),
+            MarketRoute::Local
+        );
     }
 
     #[test]

@@ -4,6 +4,40 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## A switched-off relay degrades to the venue instead of leaving the panes empty
+
+CoinWatch can stop relaying realtime market data while the backend origin stays
+configured. `BridgeConfig::market_route` picked the gateway whenever a pane had an
+origin, so a signed-in build kept reconnecting to a relay that answers HTTP `503`
+`{"error":"realtime_relay_disabled"}` and every market pane stayed empty.
+
+The gateway transport now recognises the cutoff and degrades in place:
+
+- **WebSocket:** a handshake refused with `503`, `410` or `404` is treated as "relay
+  unavailable" whatever the body says (the status comes from tungstenite's stored
+  handshake response).
+- **REST:** `fetch_ohlcv_history` and `fetch_ticker_snapshot` treat those statuses, or a
+  body carrying `"error":"realtime_relay_disabled"`, the same way and answer that one
+  request from the venue, so the chart and ticker fill instead of erroring.
+- **Sticky, process-wide:** the first detection sets an `AtomicBool` that only a
+  restart clears. `market_route()` then returns `Local` for an `auto` source, so panes
+  created later never touch the relay; an explicit `FINTER_MARKET_SOURCE=gateway` still
+  means gateway, and a declared feed is untouched. A build with no origin already
+  routed local and behaves exactly as before.
+- **One warning, one handover:** the first pane to notice logs a single `warn` saying
+  market data fell back to the venue through ccxt and why; the others log at `debug`.
+  Each bridge hands its own broadcast senders and replay caches to
+  `local_feed::supervise` once and never reconnects to the relay — nothing downstream
+  can tell the source changed, because it is the same channels and the same caches.
+
+What a reviewer should know: the gateway transport, the ccxt path and the wire shapes
+are unchanged; only the route decision gained the flag. `CreditStore` is untouched on
+the fallback, since the venue request is not a CoinWatch request.
+
+Not verified: a real `503` from the deployed relay (CI has no network and the tests
+are pure classification/routing checks), and the GPUI panes were not visually
+inspected while the handover happens.
+
 ## A feed is a market-data source of its own, not a missing backend
 
 Feed mode inherited two gateway-era assumptions. With no backend configured, the

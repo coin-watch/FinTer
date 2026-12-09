@@ -77,6 +77,120 @@ enum TickerCacheState {
 
 static TICKER_REQUEST_CACHE: OnceLock<Mutex<HashMap<String, TickerCacheState>>> = OnceLock::new();
 
+// ---------------------------------------------------------------------------
+// Relay cutoff
+// ---------------------------------------------------------------------------
+
+/// HTTP statuses that mean "this relay no longer serves market data".
+///
+/// `503` is what CoinWatch answers with once the realtime relay is disabled, `410`
+/// would say the endpoint is gone for good and `404` covers a deployment that dropped
+/// the routes entirely. The body is irrelevant — a relay may explain itself, or not.
+const RELAY_CUTOFF_STATUSES: [u16; 3] = [503, 410, 404];
+
+/// Body field and value a disabled relay answers with.
+const RELAY_CUTOFF_ERROR: &str = "realtime_relay_disabled";
+
+/// Set once, process-wide, when the relay reports that it is unavailable.
+///
+/// Sticky for the life of the process: market data never bounces back to a relay that
+/// already said no. Every pane created afterwards routes by the same answer, so one
+/// detection covers the whole window (see [`BridgeConfig::market_route`]).
+static RELAY_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once the relay has reported that it no longer serves market data.
+pub(crate) fn relay_unavailable() -> bool {
+    RELAY_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Claim the cutoff, returning `true` only for the caller that claimed it first.
+///
+/// Taking the flag as a parameter keeps the rule testable with a local `AtomicBool`
+/// and keeps the "log exactly once" decision honest: several bridges can detect the
+/// same cutoff concurrently, and only one of them wins while all of them fall back.
+fn claim_relay_cutoff(flag: &std::sync::atomic::AtomicBool) -> bool {
+    !flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Claim the process-wide cutoff flag; `true` for the first caller only.
+fn mark_relay_unavailable() -> bool {
+    claim_relay_cutoff(&RELAY_UNAVAILABLE)
+}
+
+/// True when this HTTP status is a relay cutoff.
+pub(crate) fn relay_unavailable_status(status: u16) -> bool {
+    RELAY_CUTOFF_STATUSES.contains(&status)
+}
+
+/// True when a response body says the relay was disabled on purpose.
+pub(crate) fn relay_unavailable_body(body: &serde_json::Value) -> bool {
+    body.get("error").and_then(|value| value.as_str()) == Some(RELAY_CUTOFF_ERROR)
+}
+
+/// Say once, process-wide, why market data is moving to the venue.
+///
+/// The first detection logs at `warn`; later ones are `debug` so a window with eight
+/// panes does not print the same explanation eight times.
+fn report_relay_cutoff(detail: &str) {
+    if mark_relay_unavailable() {
+        warn!(
+            "{detail} — market data falls back to the venue through ccxt; the CoinWatch \
+             realtime relay is no longer serving it"
+        );
+    } else {
+        debug!("{detail} — falling back to the venue through ccxt (already reported)");
+    }
+}
+
+/// Marker error: the relay answered that it does not serve market data.
+///
+/// Carried as an error so a WebSocket failure keeps one exit path, then recognised by
+/// [`supervision_loop`] to hand the pane over to the venue instead of reconnecting.
+#[derive(Debug)]
+struct RelayCutoff {
+    status: Option<u16>,
+}
+
+impl std::fmt::Display for RelayCutoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(f, "gateway: relay answered HTTP {status}"),
+            None => write!(f, "gateway: relay reported {:?}", RELAY_CUTOFF_ERROR),
+        }
+    }
+}
+
+impl std::error::Error for RelayCutoff {}
+
+/// HTTP status of a failed WebSocket handshake, when the server answered one.
+fn handshake_status(err: &tokio_tungstenite::tungstenite::Error) -> Option<u16> {
+    match err {
+        // tungstenite keeps the handshake response when the server refused it, which
+        // is the only place the relay's status code is visible.
+        tokio_tungstenite::tungstenite::Error::Http(response) => Some(response.status().as_u16()),
+        _ => None,
+    }
+}
+
+/// Serve one candle window from the venue after the relay refused.
+///
+/// Shared by every gateway REST site so the "log once, answer from ccxt" rule lives in
+/// one place: the chart keeps filling instead of showing an error for a source that
+/// simply stopped existing.
+async fn candles_after_relay_cutoff(
+    config: &BridgeConfig,
+    until: Option<i64>,
+    detail: &str,
+) -> anyhow::Result<Vec<OhlcvCandle>> {
+    report_relay_cutoff(detail);
+    let venue = local_market::Venue::new(
+        &config.exchange,
+        &config.symbol,
+        crate::data::local_feed::product_for(config),
+    );
+    local_market::candles(venue, &config.timeframe, config.ohlcv_limit, until).await
+}
+
 /// One ticker snapshot for a pane, in the gateway's response shape.
 ///
 /// Dispatches on the resolved source: locally the snapshot is built from a ccxt
@@ -169,9 +283,17 @@ pub async fn fetch_ticker_snapshot(
             req = req.bearer_auth(t);
         }
 
+        let mut cutoff = false;
         let fetch_res = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 let val = resp.json::<serde_json::Value>().await.ok();
+                if let Some(ref v) = val
+                    && relay_unavailable_body(v)
+                {
+                    // A relay that answers 200 with the cutoff body is still a relay
+                    // that has no market data for this pane.
+                    cutoff = true;
+                }
                 if let Some(ref v) = val {
                     if v.get("error").and_then(|e| e.as_str()) == Some("insufficient_credits") {
                         let msg = v
@@ -194,6 +316,9 @@ pub async fn fetch_ticker_snapshot(
             Ok(resp) => {
                 let status = resp.status();
                 let val: serde_json::Value = resp.json().await.unwrap_or_default();
+                if relay_unavailable_status(status.as_u16()) || relay_unavailable_body(&val) {
+                    cutoff = true;
+                }
                 if status.as_u16() == 402
                     || val.get("error").and_then(|v| v.as_str()) == Some("insufficient_credits")
                 {
@@ -223,6 +348,29 @@ pub async fn fetch_ticker_snapshot(
                 None
             }
         };
+
+        if cutoff {
+            // The relay is gone: answer from the venue and release everyone waiting on
+            // this cache slot with that same answer, so no pane stays dark.
+            report_relay_cutoff(&format!(
+                "gateway: ticker snapshot for {module} ({}) was refused",
+                config.rest_base_url
+            ));
+            let degraded = fetch_local_ticker_snapshot(config, module).await;
+            {
+                let mut guard = cache.lock().unwrap();
+                if let Some(ref val) = degraded {
+                    guard.insert(
+                        cache_key.clone(),
+                        TickerCacheState::Ready(Instant::now(), val.clone()),
+                    );
+                } else {
+                    guard.remove(&cache_key);
+                }
+            }
+            let _ = tx.send(degraded.clone());
+            return degraded;
+        }
 
         {
             let mut guard = cache.lock().unwrap();
@@ -333,8 +481,23 @@ impl BridgeConfig {
     ///
     /// Resolved per request rather than stored, so a pane created before the user
     /// configured a backend picks the gateway up on the next poll.
+    ///
+    /// A relay that answered "no market data" is folded in here (see
+    /// [`relay_unavailable`]): an `Auto` build then reads the venue through ccxt for
+    /// the rest of the process, while an explicit `gateway` source keeps meaning
+    /// gateway and a declared feed is untouched.
     pub fn market_route(&self) -> MarketRoute<'_> {
-        self.source.resolve(!self.rest_base_url.trim().is_empty())
+        self.market_route_with(relay_unavailable())
+    }
+
+    /// [`BridgeConfig::market_route`] with the relay state injected.
+    ///
+    /// The process-wide cutoff flag is sticky and the test harness runs in parallel, so
+    /// no test may set it; taking it as a parameter keeps the routing rule (and only
+    /// the routing rule) testable.
+    pub(crate) fn market_route_with(&self, relay_unavailable: bool) -> MarketRoute<'_> {
+        self.source
+            .resolve_with_relay(!self.rest_base_url.trim().is_empty(), relay_unavailable)
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.
@@ -715,6 +878,28 @@ async fn supervision_loop(
         .await
         {
             Ok(_) => info!("gateway: WebSocket closed cleanly"),
+            Err(err) if err.downcast_ref::<RelayCutoff>().is_some() => {
+                // Degrade in place: hand this pane's channels and replay caches to the
+                // venue poller and never reconnect. The sticky flag keeps every later
+                // pane (and this one, if it is rebuilt) on the venue for the rest of
+                // the process.
+                report_relay_cutoff(&err.to_string());
+                crate::data::local_feed::supervise(
+                    crate::data::local_feed::PollContext {
+                        config,
+                        tick_tx,
+                        trade_tx,
+                        ob_tx,
+                        ohlcv_tx,
+                        history: history_cache,
+                        last_tick: last_tick_cache,
+                        last_book: last_ob_cache,
+                    },
+                    cancel_token,
+                )
+                .await;
+                return;
+            }
             Err(e) => error!("gateway: WebSocket error: {e}"),
         }
         history_fetched = true;
@@ -1047,7 +1232,22 @@ async fn connect_and_stream(
     if url.trim().is_empty() {
         anyhow::bail!("No API service URL configured");
     }
-    let (ws_stream, _) = connect_async(&url).await?;
+    let (ws_stream, _) = match connect_async(&url).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            return match handshake_status(&err) {
+                // The server answered the handshake, so this is not a transport
+                // failure: it refused to serve market data. Report it as a cutoff so
+                // the supervisor moves this pane to the venue instead of retrying.
+                Some(status) if relay_unavailable_status(status) => {
+                    Err(anyhow::Error::new(RelayCutoff {
+                        status: Some(status),
+                    }))
+                }
+                _ => Err(err.into()),
+            };
+        }
+    };
     info!("gateway: WebSocket connected to {url}");
 
     let (mut write, mut read) = ws_stream.split();
@@ -2130,6 +2330,16 @@ pub async fn fetch_ohlcv_history(
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("Market data request failed");
+        if relay_unavailable_status(status.as_u16()) || relay_unavailable_body(&error) {
+            // Not a metered failure and not worth a retry against the same origin: the
+            // relay says it does not serve market data any more.
+            return candles_after_relay_cutoff(
+                config,
+                until,
+                &format!("gateway: OHLCV history answered HTTP {status}"),
+            )
+            .await;
+        }
         if status.as_u16() == 402
             || error.get("error").and_then(|v| v.as_str()) == Some("insufficient_credits")
         {
@@ -2154,6 +2364,14 @@ pub async fn fetch_ohlcv_history(
     }
 
     let value: serde_json::Value = response.json().await?;
+    if relay_unavailable_body(&value) {
+        return candles_after_relay_cutoff(
+            config,
+            until,
+            "gateway: OHLCV history returned the relay cutoff body",
+        )
+        .await;
+    }
     if value.get("error").and_then(|v| v.as_str()) == Some("insufficient_credits") {
         let message = value
             .get("message")
@@ -2438,6 +2656,88 @@ mod tests {
         ] {
             assert_eq!(requirement["market_type"], "spot");
         }
+    }
+
+    #[test]
+    fn relay_cutoff_statuses_and_bodies_are_recognised() {
+        // What a disabled relay answers with, plus the "gone for good" statuses.
+        for status in [503, 410, 404] {
+            assert!(relay_unavailable_status(status), "{status} is a cutoff");
+        }
+        // Ordinary failures must keep their own handling: 402 is metered, 401 has a
+        // session refresh, 5xx/429 are worth retrying against the gateway.
+        for status in [200, 201, 204, 301, 400, 401, 402, 403, 429, 500, 502, 504] {
+            assert!(
+                !relay_unavailable_status(status),
+                "{status} is not a cutoff"
+            );
+        }
+
+        assert!(relay_unavailable_body(&serde_json::json!({
+            "error": "realtime_relay_disabled"
+        })));
+        // The documented field/value pair only: a message that merely mentions it, a
+        // different error code, or a bare string are not the cutoff signal.
+        assert!(!relay_unavailable_body(&serde_json::json!({
+            "error": "insufficient_credits"
+        })));
+        assert!(!relay_unavailable_body(&serde_json::json!({
+            "message": "realtime_relay_disabled"
+        })));
+        assert!(!relay_unavailable_body(&serde_json::json!({
+            "error": { "code": "realtime_relay_disabled" }
+        })));
+        assert!(!relay_unavailable_body(&serde_json::json!(
+            "realtime_relay_disabled"
+        )));
+        assert!(!relay_unavailable_body(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn the_relay_cutoff_is_claimed_exactly_once() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            claim_relay_cutoff(&flag),
+            "the first detection owns the one warning"
+        );
+        assert!(
+            !claim_relay_cutoff(&flag),
+            "a second pane detecting the same cutoff is a no-op: no repeat warning, no \
+             second handoff decision"
+        );
+        assert!(
+            flag.load(std::sync::atomic::Ordering::SeqCst),
+            "the flag is sticky, so every later pane routes by it"
+        );
+        // Ten more panes noticing the same cutoff still see "already claimed".
+        for _ in 0..10 {
+            assert!(!claim_relay_cutoff(&flag));
+        }
+    }
+
+    #[test]
+    fn market_route_degrades_to_the_venue_only_while_the_relay_is_down() {
+        let mut config = base_cfg();
+        config.rest_base_url = "https://staging.coinwat.ch".to_string();
+
+        // Auto: the configured origin only wins while the relay answers.
+        config.source = MarketSource::Auto;
+        assert_eq!(config.market_route_with(false), MarketRoute::Gateway);
+        assert_eq!(config.market_route_with(true), MarketRoute::Local);
+
+        // An explicit gateway keeps meaning gateway: the user asked for it.
+        config.source = MarketSource::Gateway;
+        assert_eq!(config.market_route_with(true), MarketRoute::Gateway);
+
+        // A declared feed never depended on the relay.
+        config.source = MarketSource::Feed("my-feed".to_string());
+        assert_eq!(config.market_route_with(true), MarketRoute::Feed("my-feed"));
+
+        // The earlier guarantee still holds: with no origin, Auto is already local.
+        config.source = MarketSource::Auto;
+        config.rest_base_url.clear();
+        assert_eq!(config.market_route_with(false), MarketRoute::Local);
+        assert_eq!(config.market_route_with(true), MarketRoute::Local);
     }
 
     #[test]

@@ -152,6 +152,8 @@ FinTer runs in **Guest Mode** without a backend: it persists your layouts and se
 
 Unknown values fall back to `auto`, so a typo cannot disable market data.
 
+If the gateway answers that its realtime relay is switched off — HTTP `503` (body `{"error":"realtime_relay_disabled"}`), `410` or `404` on `/ws` or on `/api/v1/ohlcv` and `/api/v1/ticker` — an `auto` build falls back to the venue through ccxt for the rest of the session and logs why once. Panes keep rendering live data: the bridge hands its own channels to the same poller `local` mode uses, and panes created later route local from the start. An explicit `gateway` keeps talking to the gateway, and a declared feed is unaffected.
+
 Point it at a different backend in **Settings → Network & Server**, or set the environment variable before launch:
 
 ```sh
