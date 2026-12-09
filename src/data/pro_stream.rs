@@ -469,11 +469,11 @@ pub(crate) async fn supervise(ctx: PollContext, cancel: CancellationToken) {
     let compiled = crate::data::exchange_balance::is_exchange_available(&exchange);
     let channels = local_feed::channels_for(&ctx.config);
 
-    if transport == Transport::Rest || !compiled || channels.is_empty() {
-        if channels.is_empty() {
-            // Nothing wanted: no task, no log line about a source that serves nothing.
-            return;
-        }
+    if channels.is_empty() {
+        // Nothing wanted: no task, no log line about a source that serves nothing.
+        return;
+    }
+    if transport == Transport::Rest || !compiled {
         debug!(
             "local market: websocket unavailable for {} — polling instead",
             ctx.label()
@@ -491,15 +491,15 @@ pub(crate) async fn supervise(ctx: PollContext, cancel: CancellationToken) {
             .collect::<Vec<_>>()
     );
 
+    // One task per channel: `serve_channel` decides between the socket and the poller
+    // for its own channel, so a channel this venue cannot stream reliably never delays
+    // or disturbs the three that can.
     let mut tasks: JoinSet<()> = JoinSet::new();
     for channel in channels {
         let ctx = ctx.clone();
         let cancel = cancel.clone();
         tasks.spawn(async move { serve_channel(ctx, channel, cancel).await });
     }
-    // Start-up plan: a channel this venue cannot stream reliably goes to its poller
-    // immediately, while every other channel keeps its socket. The decision is made
-    // per channel inside `serve_channel`.
 
     cancel.cancelled().await;
     tasks.abort_all();
