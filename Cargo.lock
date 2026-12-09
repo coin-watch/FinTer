@@ -1000,6 +1000,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccxt-pro"
+version = "4.5.90"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "628e2c26cce63e0b44172fe6034811efdd5c5732fbfe610fb9e8dce744e003e3"
+dependencies = [
+ "async-trait",
+ "ccxt-base",
+ "futures",
+ "indexmap",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2134,6 +2146,7 @@ dependencies = [
  "anyhow",
  "base64",
  "ccxt",
+ "ccxt-pro",
  "chrono",
  "chrono-tz",
  "dirs 5.0.1",

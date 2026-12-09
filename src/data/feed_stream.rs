@@ -732,7 +732,12 @@ impl FeedState {
     }
 }
 
-fn publish_tick(ctx: &PollContext, tick: UnifiedTick) {
+/// Publish a tick to a pane's channels, cache and trade desk.
+///
+/// Shared by every push source (`pro_stream`'s sockets use it too) so a tick that
+/// arrives over a socket and one that arrives in a custom-feed frame land exactly the
+/// same way: replay cache, mark price, broadcast.
+pub(crate) fn publish_tick(ctx: &PollContext, tick: UnifiedTick) {
     let tick = Arc::new(tick);
     if let Ok(mut cache) = ctx.last_tick.lock() {
         *cache = Some(Arc::clone(&tick));
@@ -743,7 +748,8 @@ fn publish_tick(ctx: &PollContext, tick: UnifiedTick) {
     let _ = ctx.tick_tx.send(tick);
 }
 
-fn publish_book(ctx: &PollContext, book: OrderBook) {
+/// Publish a book snapshot (cache, mid-price rule, broadcast).
+pub(crate) fn publish_book(ctx: &PollContext, book: OrderBook) {
     let book = Arc::new(book);
     if let Ok(mut cache) = ctx.last_book.lock() {
         *cache = Some(Arc::clone(&book));
@@ -759,7 +765,8 @@ fn publish_book(ctx: &PollContext, book: OrderBook) {
     }
 }
 
-fn publish_candles(ctx: &PollContext, candles: Vec<OhlcvCandle>) {
+/// Publish candles: merge into the chart's replay cache and broadcast the batch.
+pub(crate) fn publish_candles(ctx: &PollContext, candles: Vec<OhlcvCandle>) {
     // Merge into the replay cache so a chart pane that attaches later still gets the
     // history the feed already delivered.
     if let Ok(mut cache) = ctx.history.lock() {

@@ -139,20 +139,22 @@ cargo clippy -- -D warnings
 
 FinTer runs in **Guest Mode** without a backend: it persists your layouts and settings locally and shows clear empty states when market data is unavailable. Once you sign in, the native client defaults to the hosted CoinWatch staging backend (`https://staging.coinwat.ch`) for account, profile, and settings data. Layouts are always local files.
 
-**Market data does not need a backend.** Chart candles, tickers, the trade tape, order-book depth and the symbol catalog are read straight from the venue through the ccxt adapter compiled into this build, with no account and no API key. This is REST polling (the ccxt crates here have no WebSocket `watch_*` surface), so freshness is bounded by the poll intervals in `src/data/local_feed.rs`: ticker 4 s, order book 2 s, trades 2 s, forming candle 4 s. Polling is unauthenticated and **not metered** — no CoinWatch credits are spent on market data in local mode. News and market-cap panes still require the backend.
+**Market data does not need a backend.** Tickers, the trade tape, order-book depth and chart candles are subscribed straight from the venue over its WebSocket through `ccxt-pro` (`src/data/pro_stream.rs`), with no account and no API key. Nine venues ship with a socket adapter: Binance spot, Binance USDⓈ-M, Binance COIN-M, Bybit, OKX, Kraken, Kraken Futures, Bitget and Hyperliquid. Chart *history* and the symbol *catalog* stay REST (`fetch_ohlcv` paging and `load_markets`) because a socket carries only the forming candle and symbol lists were never pushed — the chart bootstrap is a REST request even when every later update arrives on the socket. Venues without a socket adapter, or a build that has none compiled, poll REST instead at the cadences in `src/data/local_feed.rs`: ticker 4 s, order book 2 s, trades 2 s, forming candle 4 s. Nothing here is authenticated and **nothing is metered** — no CoinWatch credits are spent on market data. News and market-cap panes still require the backend.
+
+If a socket cannot be created, or one channel fails three times in a row, that pane hands its channels to the REST pollers automatically (one warning, then data keeps flowing); it never upgrades back.
 
 `FINTER_MARKET_SOURCE` selects the source:
 
 | Value | Behaviour |
 | --- | --- |
-| `auto` (default) | Use the gateway when the pane has one to talk to (a configured API origin), otherwise read from the venue through ccxt. A guest install with no backend therefore renders live market data instead of an empty state. |
-| `local` | Always read market data from the venue through ccxt, even when a backend is configured. |
+| `auto` (default) | Read market data from the venue through ccxt: WebSocket where this build has a socket adapter for the venue, REST polling otherwise. A configured backend does **not** change this — CoinWatch stopped relaying realtime market data, so the gateway is no longer preferred. |
+| `local` | The same venue source as `auto`, spelled explicitly. |
 | `gateway` | Always use the CoinWatch gateway (`/ws` + `/api/v1/ohlcv`, `/api/v1/ticker`, `/api/v1/symbols`), the historical behaviour. This is the only source for news and market-cap data. |
 | `feed` / `feed:<id>` | Read market data from a custom feed declared in `feeds.json` — see [Custom data feeds](#custom-data-feeds). A bare `feed` uses the file's `default` entry. |
 
-Unknown values fall back to `auto`, so a typo cannot disable market data.
+Unknown values fall back to `auto`, so a typo cannot disable market data. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
 
-If the gateway answers that its realtime relay is switched off — HTTP `503` (body `{"error":"realtime_relay_disabled"}`), `410` or `404` on `/ws` or on `/api/v1/ohlcv` and `/api/v1/ticker` — an `auto` build falls back to the venue through ccxt for the rest of the session and logs why once. Panes keep rendering live data: the bridge hands its own channels to the same poller `local` mode uses, and panes created later route local from the start. An explicit `gateway` keeps talking to the gateway, and a declared feed is unaffected.
+If a *forced* gateway answers that its realtime relay is switched off — HTTP `503` (body `{"error":"realtime_relay_disabled"}`), `410` or `404` on `/ws` or on `/api/v1/ohlcv` and `/api/v1/ticker` — that pane falls back to the venue for the rest of the session and logs why once, whether or not it can use a socket. Panes created later route to the venue from the start. A declared feed is unaffected.
 
 Point it at a different backend in **Settings → Network & Server**, or set the environment variable before launch:
 
@@ -167,7 +169,8 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_API_URL` | Backend API origin for account features and defaults. |
 | `FINTER_REST_URL` | REST market gateway; defaults to the API origin. |
 | `FINTER_WS_URL` | Optional WebSocket override; defaults to `wss://<api-origin>/ws`. |
-| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default), `local` (ccxt REST polling straight from the venue), `gateway` (CoinWatch) or `feed:<id>` (a custom feed). See above. |
+| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default, the venue through ccxt), `local` (the same, spelled out), `gateway` (CoinWatch) or `feed:<id>` (a custom feed). See above. |
+| `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`. Forced REST still polls the venue, it just does not subscribe. |
 | `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
 | `FINTER_LOCAL_TICKER_MS` | Local ticker poll interval in ms (default 4000, clamped to 250–300000). |
 | `FINTER_LOCAL_ORDERBOOK_MS` | Local order-book poll interval in ms (default 2000). |

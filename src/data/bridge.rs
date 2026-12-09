@@ -472,32 +472,16 @@ impl BridgeConfig {
 
     /// Where this bridge's market data comes from.
     ///
-    /// Decided from *this config's* gateway URL, never from ambient process state:
-    /// [`BridgeConfig::default_dev`] fills `rest_base_url` from
-    /// [`crate::data::client::service_base_url`], so a production pane routes exactly
-    /// where the app's backend setting says, while a config that names its own
-    /// gateway (`FINTER_REST_URL`, a saved layout, or a test fixture) routes there
-    /// instead of silently polling the venue.
+    /// [`MarketSource::Auto`] — the default — is the venue through ccxt (socket where
+    /// this build has one, REST otherwise), whether or not a backend origin is
+    /// configured: CoinWatch stopped relaying realtime market data, so a configured
+    /// origin is no longer a reason to prefer it. `FINTER_MARKET_SOURCE=gateway`
+    /// still selects the gateway, `feed:<id>` a declared feed.
     ///
-    /// Resolved per request rather than stored, so a pane created before the user
-    /// configured a backend picks the gateway up on the next poll.
-    ///
-    /// A relay that answered "no market data" is folded in here (see
-    /// [`relay_unavailable`]): an `Auto` build then reads the venue through ccxt for
-    /// the rest of the process, while an explicit `gateway` source keeps meaning
-    /// gateway and a declared feed is untouched.
+    /// Resolved per request rather than stored, so a pane that outlives a settings
+    /// change follows it on the next poll.
     pub fn market_route(&self) -> MarketRoute<'_> {
-        self.market_route_with(relay_unavailable())
-    }
-
-    /// [`BridgeConfig::market_route`] with the relay state injected.
-    ///
-    /// The process-wide cutoff flag is sticky and the test harness runs in parallel, so
-    /// no test may set it; taking it as a parameter keeps the routing rule (and only
-    /// the routing rule) testable.
-    pub(crate) fn market_route_with(&self, relay_unavailable: bool) -> MarketRoute<'_> {
-        self.source
-            .resolve_with_relay(!self.rest_base_url.trim().is_empty(), relay_unavailable)
+        self.source.resolve()
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.
@@ -680,8 +664,11 @@ impl Bridge {
             match dispatch {
                 Dispatch::Local => {
                     // Same channels, same caches, same flags — only the transport
-                    // differs, so every consumer stays source-agnostic.
-                    crate::data::local_feed::supervise(
+                    // differs, so every consumer stays source-agnostic. The provider
+                    // itself picks the venue socket when this build has one and falls
+                    // back to the REST pollers, so `FINTER_MARKET_TRANSPORT` is honoured
+                    // in one place.
+                    crate::data::pro_stream::supervise(
                         crate::data::local_feed::PollContext {
                             config,
                             tick_tx,
@@ -884,7 +871,7 @@ async fn supervision_loop(
                 // pane (and this one, if it is rebuilt) on the venue for the rest of
                 // the process.
                 report_relay_cutoff(&err.to_string());
-                crate::data::local_feed::supervise(
+                crate::data::pro_stream::supervise(
                     crate::data::local_feed::PollContext {
                         config,
                         tick_tx,
@@ -2579,17 +2566,15 @@ mod tests {
     }
 
     #[test]
-    fn auto_source_follows_the_config_gateway_url() {
-        // A pane whose config carries a gateway URL reads that gateway. Nothing about
-        // the machine running the test can change this answer.
+    fn auto_source_ignores_the_config_gateway_url() {
+        // `auto` is the venue, even for a pane that carries a gateway URL: a configured
+        // backend is no longer a reason to prefer a relay over a venue ccxt can reach.
         let mut cfg = BridgeConfig::default_dev("binance", "BTC/USDT");
         cfg.source = MarketSource::Auto;
         cfg.rest_base_url = "https://coinwat.ch".to_string();
-        assert_eq!(cfg.market_route(), MarketRoute::Gateway);
+        assert_eq!(cfg.market_route(), MarketRoute::Local);
 
-        // A pane with no gateway URL reads the venue directly. This is the guest
-        // case: `default_dev` fills `rest_base_url` from the backend setting, so an
-        // install with no endpoint lands here without any extra flag.
+        // And of course with no gateway URL either.
         cfg.rest_base_url = String::new();
         assert_eq!(cfg.market_route(), MarketRoute::Local);
         cfg.rest_base_url = "   ".to_string();
@@ -2716,28 +2701,26 @@ mod tests {
     }
 
     #[test]
-    fn market_route_degrades_to_the_venue_only_while_the_relay_is_down() {
+    fn auto_reads_the_venue_whatever_the_backend_says() {
         let mut config = base_cfg();
         config.rest_base_url = "https://staging.coinwat.ch".to_string();
 
-        // Auto: the configured origin only wins while the relay answers.
+        // Auto means the venue: a configured origin is not a reason to prefer a relay
+        // that may have stopped serving market data.
         config.source = MarketSource::Auto;
-        assert_eq!(config.market_route_with(false), MarketRoute::Gateway);
-        assert_eq!(config.market_route_with(true), MarketRoute::Local);
+        assert_eq!(config.market_route(), MarketRoute::Local);
 
-        // An explicit gateway keeps meaning gateway: the user asked for it.
-        config.source = MarketSource::Gateway;
-        assert_eq!(config.market_route_with(true), MarketRoute::Gateway);
-
-        // A declared feed never depended on the relay.
-        config.source = MarketSource::Feed("my-feed".to_string());
-        assert_eq!(config.market_route_with(true), MarketRoute::Feed("my-feed"));
-
-        // The earlier guarantee still holds: with no origin, Auto is already local.
-        config.source = MarketSource::Auto;
+        // The same answer with no origin at all: nothing changed for guests.
         config.rest_base_url.clear();
-        assert_eq!(config.market_route_with(false), MarketRoute::Local);
-        assert_eq!(config.market_route_with(true), MarketRoute::Local);
+        assert_eq!(config.market_route(), MarketRoute::Local);
+
+        // An explicit gateway still means gateway: the user asked for it.
+        config.source = MarketSource::Gateway;
+        assert_eq!(config.market_route(), MarketRoute::Gateway);
+
+        // A declared feed is untouched by any of this.
+        config.source = MarketSource::Feed("my-feed".to_string());
+        assert_eq!(config.market_route(), MarketRoute::Feed("my-feed"));
     }
 
     #[test]

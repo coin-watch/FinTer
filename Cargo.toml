@@ -23,22 +23,26 @@ minimal = [
     "exchange-binance",
     "exchange-binanceusdm",
 ]
-exchange-binance = ["ccxt/binance"]
-exchange-binanceusdm = ["ccxt/binanceusdm"]
-exchange-binancecoinm = ["ccxt/binancecoinm"]
-exchange-bitget = ["ccxt/bitget"]
-exchange-bybit = ["ccxt/bybit"]
-exchange-hyperliquid = ["ccxt/hyperliquid"]
-exchange-okx = ["ccxt/okx"]
-exchange-kucoin = ["ccxt/kucoin"]
-exchange-kucoinfutures = ["ccxt/kucoinfutures"]
-exchange-kraken = ["ccxt/kraken"]
-exchange-krakenfutures = ["ccxt/krakenfutures"]
-exchange-coinbaseexchange = ["ccxt/coinbaseexchange"]
-exchange-mexc = ["ccxt/mexc"]
-exchange-htx = ["ccxt/htx"]
-exchange-bitfinex = ["ccxt/bitfinex"]
-exchange-gemini = ["ccxt/gemini"]
+# Each venue enables the REST adapter in `ccxt` and the WebSocket (`watch_*`)
+# adapter in `ccxt-pro`. Splitting the socket venues into their own crate is
+# upstream's way of keeping one rustc invocation under a memory ceiling; both
+# crates share `ccxt-base`, so the unified types are literally the same types.
+exchange-binance = ["ccxt/binance", "ccxt-pro/binance"]
+exchange-binanceusdm = ["ccxt/binanceusdm", "ccxt-pro/binanceusdm"]
+exchange-binancecoinm = ["ccxt/binancecoinm", "ccxt-pro/binancecoinm"]
+exchange-bitget = ["ccxt/bitget", "ccxt-pro/bitget"]
+exchange-bybit = ["ccxt/bybit", "ccxt-pro/bybit"]
+exchange-hyperliquid = ["ccxt/hyperliquid", "ccxt-pro/hyperliquid"]
+exchange-okx = ["ccxt/okx", "ccxt-pro/okx"]
+exchange-kucoin = ["ccxt/kucoin", "ccxt-pro/kucoin"]
+exchange-kucoinfutures = ["ccxt/kucoinfutures", "ccxt-pro/kucoinfutures"]
+exchange-kraken = ["ccxt/kraken", "ccxt-pro/kraken"]
+exchange-krakenfutures = ["ccxt/krakenfutures", "ccxt-pro/krakenfutures"]
+exchange-coinbaseexchange = ["ccxt/coinbaseexchange", "ccxt-pro/coinbaseexchange"]
+exchange-mexc = ["ccxt/mexc", "ccxt-pro/mexc"]
+exchange-htx = ["ccxt/htx", "ccxt-pro/htx"]
+exchange-bitfinex = ["ccxt/bitfinex", "ccxt-pro/bitfinex"]
+exchange-gemini = ["ccxt/gemini", "ccxt-pro/gemini"]
 
 [dependencies]
 gpui = "0.2.2"
@@ -81,6 +85,10 @@ rodio = { version = "0.19", default-features = false, features = ["wav"] }
 # Venues are enabled through the app's `exchange-*` features above, so a
 # minimal build does not compile every ccxt exchange implementation.
 ccxt = { version = "4.5.90", default-features = false }
+# WebSocket (`watch_*`) venues, split out of `ccxt` upstream. Same `ccxt-base`
+# types as the REST side, so no conversion layer is needed. Venues are enabled
+# through the app's `exchange-*` features above.
+ccxt-pro = { version = "4.5.88", default-features = false }
 
 [patch.crates-io]
 gpui = { path = "gpui-patched" }
@@ -92,6 +100,9 @@ gpui-component = { path = "gpui-component-patched" }
 debug = false
 
 [profile.dev.package.ccxt-base]
+debug = false
+
+[profile.dev.package.ccxt-pro]
 debug = false
 
 [profile.dev.package.ccxt-common]

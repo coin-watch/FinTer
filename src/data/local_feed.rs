@@ -159,7 +159,8 @@ impl PollContext {
         )
     }
 
-    fn label(&self) -> String {
+    /// Pane label for log lines: `BINANCE BTC/USDT (1m)`.
+    pub(crate) fn label(&self) -> String {
         format!(
             "{} {} ({})",
             self.config.exchange.to_uppercase(),

@@ -31,6 +31,7 @@ pub mod pane_tree;
 pub mod pane_tree_describe;
 pub mod pane_tree_ops;
 pub mod price_format;
+pub mod pro_stream;
 pub mod product_menu;
 pub mod products;
 pub mod session_store;

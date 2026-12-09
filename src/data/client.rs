@@ -169,6 +169,13 @@ pub fn tokio_runtime() -> &'static tokio::runtime::Runtime {
     TOKIO_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            // Tokio's default worker stack is 2 MiB. The generated `ccxt` /
+            // `ccxt-pro` transports nest their async state deep enough to overflow
+            // that while a `watch_*` stream is live (measured: abort on the first
+            // socket subscription), and a worker that aborts takes every pane with
+            // it. 8 MiB per worker costs 16 MiB of address space and keeps the
+            // socket path on the same runtime as everything else.
+            .thread_stack_size(8 * 1024 * 1024)
             .enable_all()
             .build()
             .expect("failed to create Tokio runtime for HTTP")

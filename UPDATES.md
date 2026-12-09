@@ -4,6 +4,68 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Live market data is subscribed over the venue's socket, and ccxt is the default source
+
+Two gaps in the previous change. Market data was only polled: the `ccxt` crate has no
+`watch_*` surface at all, the socket venues live in a separate crate (`ccxt-pro`), and
+the build never depended on it. And `auto` still preferred a configured CoinWatch
+origin, so a signed-in build only reached ccxt after the relay refused.
+
+- **`ccxt-pro 4.5.88`** is now a dependency, enabled per venue through the same
+  `exchange-*` features (`exchange-binance` → `ccxt-pro/binance`). Both crates share
+  `ccxt-base 4.5.90`, so the unified `Ticker` / `OrderBook` / `Trade` / `OHLCV` types
+  used by the socket path are literally the same types the REST path maps — no
+  conversion layer, no duplicate definitions.
+- **`src/data/pro_stream.rs`** is the socket provider. Per channel it loops
+  `watch_ticker` / `watch_order_book` / `watch_trades` / `watch_ohlcv` — each call
+  resolves with the next update, so the loop *is* the stream — and fills the bridge's
+  existing broadcast senders, replay caches and `TradeStore` mark price through the
+  same publish helpers the custom-feed provider uses. Trades are de-duplicated by
+  `trade_id` with the same bounded identity set the pollers use. One cached client per
+  (venue, account type, channel): the typed `watch_*` methods take `&mut self` and wait
+  for the next update, so sharing one client between four loops would serialise them.
+  Cancellation is the bridge's existing token.
+- **Falling back is normal.** A venue with no socket adapter in this build, a client
+  that cannot be created, or a channel that fails three times in a row (bounded, with
+  backoff, one warning) hands the whole pane to the REST pollers in
+  `src/data/local_feed.rs`. There is no upgrade path back. `FINTER_MARKET_TRANSPORT=rest`
+  forces polling; `ws` asks for the socket and keeps REST where the build has none.
+- **`auto` is now the venue, always.** `MarketSource::resolve` no longer takes "is a
+  backend configured?": `auto` and `local` both mean ccxt (socket when available, REST
+  otherwise), whatever the backend settings say. `FINTER_MARKET_SOURCE=gateway` still
+  selects the gateway, `feed:<id>` a declared feed, and the relay-cutoff handoff stays
+  as a safety net for a forced gateway. One consequence: a signed-in build now builds
+  its symbol catalog from `load_markets` instead of `/api/v1/symbols`, and its
+  empty-state predicates treat the venue as the source.
+- **Chart history and the catalog stay REST** (`fetch_ohlcv` paging, `load_markets`):
+  a socket carries only the forming candle.
+
+Two things the live probe changed in the code:
+
+- **Worker stack size.** Tokio's default 2 MiB worker stack overflows inside the
+  generated `watch_*` state machines — measured as an immediate abort of the worker on
+  the first socket subscription. `client::tokio_runtime()` now builds its workers with
+  8 MiB stacks.
+- **Order-book depth is applied locally.** Asking Binance for a limited book subscribes
+  to its truncated-depth stream, and ccxt validates a checksum computed over the full
+  book against those few levels, so every subscription died with `ChecksumError`. The
+  provider asks for the venue's default book and truncates to `orderbook_depth` before
+  publishing.
+
+Measured cost of the new crate (`cargo check`, 9 venues, warm `ccxt-base`): `ccxt`
+alone recompiles in 41.9 s with an 861 MiB peak rustc RSS; `ccxt-pro` for the same nine
+venues takes 61.9 s total (≈50 s of it `ccxt-pro`) with a 1206 MiB peak. Every catalog
+venue therefore gets a socket; nothing was left on REST-only for memory reasons.
+
+What a reviewer should know: the gateway, custom-feed and REST paths are untouched,
+the wire structs are unchanged, and nothing on the socket path is metered or
+authenticated. Verified live against Binance spot (`BTC/USDT`): the four channels
+delivered 11 ticks, 60 trades, 7 books and 8 candle batches in 25 s over the socket,
+and `FINTER_MARKET_TRANSPORT=rest` delivered 6 ticks, 301 trades, 12 books and 6 candle
+batches over the same 25 s window. Not verified: every other venue's socket adapter,
+a live 503 from the CoinWatch relay, and the GPUI panes themselves.
+
+
 ## A switched-off relay degrades to the venue instead of leaving the panes empty
 
 CoinWatch can stop relaying realtime market data while the backend origin stays
