@@ -88,6 +88,35 @@ pub async fn fetch_ticker_snapshot(
     config: &BridgeConfig,
     module: &str,
 ) -> Option<serde_json::Value> {
+    if let MarketRoute::Feed(id) = config.market_route() {
+        let registry = crate::data::feed_sources::registry();
+        let Some(spec) = registry.resolve(id) else {
+            warn!(
+                "feed {id} is not declared in {}; no ticker snapshot for {module}",
+                crate::data::feed_sources::config_path().display()
+            );
+            return None;
+        };
+        // Not metered: a declared feed is the operator's own endpoint, not CoinWatch,
+        // so `CreditStore` is deliberately not touched on this path.
+        return crate::data::feed_stream::fetch_ticker(spec, config)
+            .await
+            .map(|tick| {
+                serde_json::json!({
+                    "exchange": tick.exchange,
+                    "symbol": tick.symbol,
+                    "last": tick.price,
+                    "price": tick.price,
+                    "open": tick.open_24h,
+                    "high": tick.high_24h,
+                    "low": tick.low_24h,
+                    "changePercent": tick.change_24h_percent,
+                    "quoteVolume": tick.quote_volume_24h,
+                    "timestamp": tick.timestamp_ms,
+                    "source": "feed",
+                })
+            });
+    }
     if config.market_route() == MarketRoute::Local {
         return fetch_local_ticker_snapshot(config, module).await;
     }
@@ -304,7 +333,7 @@ impl BridgeConfig {
     ///
     /// Resolved per request rather than stored, so a pane created before the user
     /// configured a backend picks the gateway up on the next poll.
-    pub fn market_route(&self) -> MarketRoute {
+    pub fn market_route(&self) -> MarketRoute<'_> {
         self.source.resolve(!self.rest_base_url.trim().is_empty())
     }
 
@@ -432,6 +461,28 @@ impl Drop for Bridge {
     }
 }
 
+/// Owned form of [`MarketRoute`].
+///
+/// [`Bridge::start`] moves `config` into the supervision task, so the borrowed route
+/// cannot be carried along; resolving it once here also freezes the choice for the
+/// lifetime of the bridge, which is what a stream needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Dispatch {
+    Local,
+    Gateway,
+    Feed(String),
+}
+
+impl Dispatch {
+    fn for_config(config: &BridgeConfig) -> Self {
+        match config.market_route() {
+            MarketRoute::Local => Dispatch::Local,
+            MarketRoute::Gateway => Dispatch::Gateway,
+            MarketRoute::Feed(id) => Dispatch::Feed(id.to_string()),
+        }
+    }
+}
+
 impl Bridge {
     /// Start the market-data supervision loop for `config`.
     ///
@@ -461,10 +512,10 @@ impl Bridge {
         let tick_cache = Arc::clone(&last_tick);
         let ob_cache = Arc::clone(&last_orderbook);
 
-        let route = config.market_route();
+        let dispatch = Dispatch::for_config(&config);
         let supervisor = tokio_runtime().spawn(async move {
-            match route {
-                MarketRoute::Local => {
+            match dispatch {
+                Dispatch::Local => {
                     // Same channels, same caches, same flags — only the transport
                     // differs, so every consumer stays source-agnostic.
                     crate::data::local_feed::supervise(
@@ -482,7 +533,37 @@ impl Bridge {
                     )
                     .await;
                 }
-                MarketRoute::Gateway => {
+                Dispatch::Feed(id) => {
+                    // A declared feed speaks FinTer's own frame contract, so it fills
+                    // the same channels as the other two sources.
+                    match crate::data::feed_sources::registry().resolve(&id) {
+                        Some(spec) => {
+                            crate::data::feed_stream::supervise(
+                                crate::data::local_feed::PollContext {
+                                    config,
+                                    tick_tx,
+                                    trade_tx,
+                                    ob_tx,
+                                    ohlcv_tx,
+                                    history: history_cache,
+                                    last_tick: tick_cache,
+                                    last_book: ob_cache,
+                                },
+                                spec.clone(),
+                                token,
+                            )
+                            .await;
+                        }
+                        None => {
+                            warn!(
+                                "market data source is feed:{id} but the feed file does not \
+                                 declare it ({}); no market data will arrive",
+                                crate::data::feed_sources::config_path().display()
+                            );
+                        }
+                    }
+                }
+                Dispatch::Gateway => {
                     supervision_loop(
                         config,
                         tick_tx,
@@ -1676,7 +1757,7 @@ fn message_matches_config(
 }
 
 /// Lowercase a symbol and strip the separators exchanges disagree about.
-fn normalize_symbol_key(symbol: &str) -> String {
+pub(crate) fn normalize_symbol_key(symbol: &str) -> String {
     symbol
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1971,6 +2052,18 @@ pub async fn fetch_ohlcv_history(
     config: &BridgeConfig,
     until: Option<i64>,
 ) -> anyhow::Result<Vec<OhlcvCandle>> {
+    if let MarketRoute::Feed(id) = config.market_route() {
+        // A feed's history comes from its own `rest.ohlcv` template. When it has none
+        // the error names both ways out, because the chart shows this text verbatim.
+        let registry = crate::data::feed_sources::registry();
+        let Some(spec) = registry.resolve(id) else {
+            anyhow::bail!(
+                "feed {id} is not declared in {}",
+                crate::data::feed_sources::config_path().display()
+            );
+        };
+        return crate::data::feed_stream::fetch_history(spec, config, until).await;
+    }
     if config.market_route() == MarketRoute::Local {
         // No backend, so no metered REST snapshot and no response cache: paging
         // `fetch_ohlcv` is the cheapest way to get exactly the window asked for.
@@ -2345,6 +2438,52 @@ mod tests {
         ] {
             assert_eq!(requirement["market_type"], "spot");
         }
+    }
+
+    #[test]
+    fn a_feed_source_dispatches_to_the_declared_feed() {
+        let mut config = base_cfg();
+        config.source = MarketSource::Feed("my-feed".to_string());
+        assert_eq!(
+            Dispatch::for_config(&config),
+            Dispatch::Feed("my-feed".to_string())
+        );
+
+        // A bare `feed` keeps the empty id here; `FeedRegistry::resolve` turns it into
+        // the file's default, so the dispatch must not invent one.
+        config.source = MarketSource::Feed(String::new());
+        assert_eq!(Dispatch::for_config(&config), Dispatch::Feed(String::new()));
+
+        // An unknown id is still a feed route: it must never fall through to a venue
+        // or the gateway, because the operator asked for their feed.
+        config.source = MarketSource::Feed("nope".to_string());
+        assert_eq!(
+            Dispatch::for_config(&config),
+            Dispatch::Feed("nope".to_string())
+        );
+        assert_eq!(
+            config.market_route(),
+            MarketRoute::Feed("nope"),
+            "the borrowed route agrees with the owned one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_feed_without_a_history_template_reports_what_to_configure() {
+        // Pure: no template means the error is returned before any request is made.
+        let spec = crate::data::feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"socket-only","kind":"ws","url":"wss://feed.example/stream",
+                 "channels":["ticker","trades"]}]}"#,
+        );
+        let spec = spec.get("socket-only").expect("feed");
+        let config = base_cfg();
+        let err = crate::data::feed_stream::fetch_history(spec, &config, None)
+            .await
+            .expect_err("no history endpoint");
+        let message = err.to_string();
+        assert!(message.contains("socket-only"), "{message}");
+        assert!(message.contains("rest.ohlcv"), "{message}");
+        assert!(message.contains("FINTER_MARKET_SOURCE=local"), "{message}");
     }
 
     #[tokio::test]

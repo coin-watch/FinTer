@@ -148,6 +148,7 @@ FinTer runs in **Guest Mode** without a backend: it persists your layouts and se
 | `auto` (default) | Use the gateway when the pane has one to talk to (a configured API origin), otherwise read from the venue through ccxt. A guest install with no backend therefore renders live market data instead of an empty state. |
 | `local` | Always read market data from the venue through ccxt, even when a backend is configured. |
 | `gateway` | Always use the CoinWatch gateway (`/ws` + `/api/v1/ohlcv`, `/api/v1/ticker`, `/api/v1/symbols`), the historical behaviour. This is the only source for news and market-cap data. |
+| `feed` / `feed:<id>` | Read market data from a custom feed declared in `feeds.json` — see [Custom data feeds](#custom-data-feeds). A bare `feed` uses the file's `default` entry. |
 
 Unknown values fall back to `auto`, so a typo cannot disable market data.
 
@@ -164,7 +165,8 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_API_URL` | Backend API origin for account features and defaults. |
 | `FINTER_REST_URL` | REST market gateway; defaults to the API origin. |
 | `FINTER_WS_URL` | Optional WebSocket override; defaults to `wss://<api-origin>/ws`. |
-| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default), `local` (ccxt REST polling straight from the venue) or `gateway` (CoinWatch). See above. |
+| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default), `local` (ccxt REST polling straight from the venue), `gateway` (CoinWatch) or `feed:<id>` (a custom feed). See above. |
+| `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
 | `FINTER_LOCAL_TICKER_MS` | Local ticker poll interval in ms (default 4000, clamped to 250–300000). |
 | `FINTER_LOCAL_ORDERBOOK_MS` | Local order-book poll interval in ms (default 2000). |
 | `FINTER_LOCAL_TRADES_MS` | Local trade-tape poll interval in ms (default 2000). |
@@ -177,6 +179,145 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_VERSION_URL` | HTTPS update metadata; unset disables update checks. CI sets it per channel, and users can switch channels in Settings → Updates. |
 | `FINTER_BUILD_ID` | Build identifier used to detect same-version channel updates. |
 | `FINTER_CHART_V2` | Set (any value) to render the experimental scene-based chart engine. Unset by default; the legacy renderer keeps drawings, alerts, positions, orders, and indicators. |
+
+## Custom data feeds
+
+FinTer can take market data from **any** endpoint that speaks FinTer's own feed shape — an aggregator, a strategy runner, a recorded replay, a bridge to a venue the ccxt build does not cover. The ccxt and CoinWatch paths are untouched: a feed is a third source behind the same seam (`src/data/bridge.rs` → `src/data/feed_stream.rs`), so the chart, ticker, tape, order book and watchlist work without knowing where the numbers came from.
+
+Declare feeds in `feeds.json` — `~/.config/finter/feeds.json`, or the path in `FINTER_FEEDS_FILE`:
+
+```json
+{
+  "default": "my-feed",
+  "feeds": [
+    {
+      "id": "my-feed",
+      "label": "My Aggregator",
+      "kind": "ws",
+      "url": "wss://feed.example/stream",
+      "channels": ["ticker", "trades", "orderbook", "ohlcv"],
+      "headers": { "Authorization": "Bearer ..." },
+      "poll_ms": 2000,
+      "rest": {
+        "ticker": "https://feed.example/ticker?ex={exchange}&sym={symbol}",
+        "ohlcv": "https://feed.example/candles?ex={exchange}&sym={symbol}&tf={timeframe}&n={limit}"
+      }
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Slug (`a–z`, `0–9`, `-`), unique, non-empty. Selected with `FINTER_MARKET_SOURCE=feed:<id>`. |
+| `label` | Optional display name; defaults to the id. |
+| `kind` | `ws` (a socket) or `rest` (polled HTTP). |
+| `url` | `ws`/`wss` for a `ws` feed, `http`/`https` for a `rest` feed. Anything else is refused. |
+| `channels` | Non-empty subset of `ticker`, `trades`, `orderbook`, `ohlcv`. Unknown names are logged and dropped. A pane only subscribes to the channels it needs. |
+| `headers` | Optional request/handshake headers. **Values are secrets**: they are never logged and never appear in `Debug` output. |
+| `poll_ms` | Optional cadence for every channel, clamped to 250–300000 ms. Unset keeps the local cadences (ticker 4 s, trades 2 s, order book 2 s, forming candle 4 s). |
+| `rest` | Optional HTTP endpoints per channel (`ticker`, `trades`, `orderbook`, `ohlcv`), used by `rest` feeds and by the chart's history bootstrap on any feed. Templates may interpolate `{exchange}`, `{symbol}`, `{timeframe}` and `{limit}` (URL-encoded). |
+
+A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`; an id that the file does not declare leaves the panes empty with a warning instead of falling back to a venue, because the operator asked for that feed.
+
+### Transport
+
+A `ws` feed receives a handshake and then one subscription per channel the pane needs:
+
+```json
+{"op":"hello","client":"finter","version":"0.2.0"}
+{"op":"sub","channel":"orderbook","exchange":"binance","symbol":"BTC/USDT","timeframe":"1m","limit":20}
+```
+
+It may answer `{"op":"hello"}`, `{"op":"ack"}` and `{"op":"pong"}`, or `{"op":"error","message":"..."}`. If a sequenced stream skips a number, FinTer drops deltas until the next snapshot and asks for `{"op":"resync","channel":"orderbook"}`. A socket that never answers is reported as a warning after 30 s, and reconnects use the same bounded backoff as the local pollers.
+
+A `rest` feed polled on its cadence. The response may be the envelope below or the bare body for that channel. `fetch_ohlcv_history` uses `rest.ohlcv`; when a feed has no such template the chart shows *"feed &lt;id&gt; has no ohlcv history endpoint — configure rest.ohlcv or use FINTER_MARKET_SOURCE=local"*.
+
+### Frame contract
+
+Envelope — `type` is accepted for `op`, and `snapshot`/`delta` for `data`:
+
+```json
+{"op":"data","channel":"ticker|trades|orderbook|kline","data":<body or [bodies]>}
+```
+
+A body is one of the shapes the panes already consume:
+
+```json
+// ticker / trades — UnifiedTick
+{"exchange":"binance","symbol":"BTC/USDT","price":47000.5,"amount":0.12,"side":"buy",
+ "timestamp_ms":1796739000000,"trade_id":"12345","change_24h_percent":1.2,
+ "quote_volume_24h":500000.0,"open_24h":46500.0,"high_24h":47200.0,"low_24h":46100.0}
+
+// orderbook — OrderBook
+{"exchange":"binance","symbol":"BTC/USDT",
+ "bids":[{"price":47000.0,"quantity":1.5}],"asks":[{"price":47001.0,"quantity":2.0}],
+ "timestamp_ms":1796739000000,"nonce":42}
+
+// ohlcv / kline — OhlcvCandle, timestamp in ms or ISO-8601, object or array
+{"timestamp":1796739000000,"open":46900.0,"high":47100.0,"low":46850.0,"close":47000.5,"volume":12.5}
+```
+
+Only `exchange`, `symbol`, `price`, `amount`, `side`, `timestamp_ms` are required on a tick; `side` is `buy|sell|unknown`; the 24 h fields and `trade_id` are optional. A body that omits `exchange`/`symbol` is labelled from the pane's own subscription instead of being dropped, and a body for another pair on a multiplexed feed is ignored.
+
+- `snapshot` (or the default for an unqualified body) **replaces** state, `delta` **merges** it: order-book levels upsert by price and a quantity of `0` deletes the level.
+- Trades are de-duplicated by `trade_id`, so re-reading an overlapping window never reprints a fill.
+- Numbers are untrusted: non-finite or non-positive prices, negative quantities and unparseable candles are dropped, books are capped at 1000 levels per side, and a frame above 1 MiB is refused.
+
+### Minimal working example
+
+Any socket that emits the three shapes will drive every pane. With Python's `websockets` package:
+
+```python
+# python3 feed.py  (pip install websockets)  ->  FINTER_MARKET_SOURCE=feed:demo
+import asyncio, json, time, websockets
+
+async def feed(ws):
+    # Drain the handshake and the subscriptions, then push every shape once a second.
+    await ws.recv()
+    trade = 0
+    while True:
+        now = int(time.time() * 1000)
+        trade += 1
+        await ws.send(json.dumps({"op": "data", "channel": "ticker", "data": {
+            "price": 47000.5, "amount": 0.0, "side": "unknown",
+            "change_24h_percent": 1.2, "quote_volume_24h": 500000.0,
+            "open_24h": 46500.0, "high_24h": 47200.0, "low_24h": 46100.0}}))
+        await ws.send(json.dumps({"op": "data", "channel": "trades", "data": [
+            {"price": 47000.5, "amount": 0.12, "side": "buy",
+             "timestamp_ms": now, "trade_id": str(trade)}]}))
+        await ws.send(json.dumps({"op": "snapshot", "channel": "orderbook", "data": {
+            "bids": [{"price": 47000.0, "quantity": 1.5}],
+            "asks": [{"price": 47001.0, "quantity": 2.0}]}}))
+        await ws.send(json.dumps({"op": "data", "channel": "ohlcv", "data": {
+            "timestamp": now - now % 60000, "open": 46900.0, "high": 47100.0,
+            "low": 46850.0, "close": 47000.5, "volume": 12.5}}))
+        await asyncio.sleep(1)
+
+async def main():
+    async with websockets.serve(feed, "127.0.0.1", 8765):
+        await asyncio.Future()
+
+asyncio.run(main())
+```
+
+```json
+{"default":"demo","feeds":[{"id":"demo","kind":"ws","url":"ws://127.0.0.1:8765",
+  "channels":["ticker","trades","orderbook","ohlcv"]}]}
+```
+
+```
+FINTER_MARKET_SOURCE=feed:demo cargo run
+```
+
+A `rest` feed needs nothing but an HTTP server: answer `GET /ticker` with the tick body (or the envelope) and point `rest.ticker` at it.
+
+### Security notes
+
+- **Header values are secrets.** They are not logged, not shown in `Debug`, and not sent anywhere except the feed they are declared for. Prefer a token file or a short-lived credential over a long-lived one.
+- **A feed is trusted input, untrusted data.** Anything on the socket or the endpoint is validated and clamped before it reaches a pane: finite positive prices, non-negative sizes, capped books, capped frame sizes, and unknown channels dropped. A malicious feed can therefore mislead you about prices but cannot crash the terminal, allocate without bound, or write anything to disk.
+- **Feeds are not proxied.** FinTer connects straight to the URL you declare; nothing about the feed is uploaded, and no feed is contacted unless it is the selected source.
+- Layouts, sessions and API keys are unaffected: a feed only produces market data.
 
 <details>
 <summary><strong>Authentication, storage &amp; data separation</strong></summary>

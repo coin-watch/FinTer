@@ -12,6 +12,8 @@ pub mod error;
 pub mod exchange_balance;
 pub mod exchanges;
 pub mod feed;
+pub mod feed_sources;
+pub mod feed_stream;
 pub mod file_control;
 pub mod gateway_registry;
 pub mod indicators;

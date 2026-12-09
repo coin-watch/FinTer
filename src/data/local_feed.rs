@@ -102,7 +102,7 @@ const MAX_TRACKED_TRADES: usize = 8_192;
 /// A requested value is honoured but squeezed into `[MIN_POLL_MS, MAX_POLL_MS]`:
 /// asking for 10 ms means "as fast as allowed", not "disable the guard". Zero and
 /// garbage keep the default.
-fn clamp_poll_ms(requested: Option<u64>, default_ms: u64) -> u64 {
+pub(crate) fn clamp_poll_ms(requested: Option<u64>, default_ms: u64) -> u64 {
     match requested {
         Some(ms) if ms > 0 => ms.clamp(MIN_POLL_MS, MAX_POLL_MS),
         _ => default_ms.clamp(MIN_POLL_MS, MAX_POLL_MS),
@@ -118,13 +118,13 @@ fn poll_interval(env_key: &str, default_ms: u64) -> Duration {
 }
 
 /// Wait for `interval`, stretched while polls keep failing.
-fn backoff(base: Duration, attempts: u32) -> Duration {
+pub(crate) fn backoff(base: Duration, attempts: u32) -> Duration {
     let factor = attempts.clamp(1, MAX_BACKOFF_FACTOR);
     base.saturating_mul(factor)
 }
 
 /// Sleep, or return `None` when the bridge is dropped first.
-async fn wait_or_cancel(cancel: &CancellationToken, wait: Duration) -> Option<()> {
+pub(crate) async fn wait_or_cancel(cancel: &CancellationToken, wait: Duration) -> Option<()> {
     tokio::select! {
         _ = cancel.cancelled() => None,
         _ = tokio::time::sleep(wait) => Some(()),

@@ -50,6 +50,59 @@ from a throwaway example (deleted before the commit), which is how the venue pag
 capping described above was found. The GPUI panes themselves were not visually
 verified in that environment.
 
+## Any endpoint that speaks FinTer's feed shape is now a market-data source
+
+The market-data seam used to have two sources: the CoinWatch gateway and ccxt
+polling. It now accepts a third — a declared *custom feed* that speaks FinTer's own
+frame contract, so an aggregator, a strategy runner or a recorded replay can drive
+every pane without FinTer knowing what is behind it. The ccxt and gateway paths are
+unchanged.
+
+Declare feeds in `~/.config/finter/feeds.json` (or `FINTER_FEEDS_FILE`) and select
+one with `FINTER_MARKET_SOURCE=feed:<id>`; a bare `feed` uses the file's `default`.
+`src/data/feed_sources.rs` validates the declaration (slug ids, unique, `ws`/`rest`
+kind, matching URL scheme, non-empty channel subset, clamped `poll_ms`, REST
+templates that may interpolate `{exchange}`, `{symbol}`, `{timeframe}` and
+`{limit}`), skipping a bad entry with a logged reason instead of failing. A missing
+or unparseable file means no feeds, logged once. Header values are secrets: they are
+excluded from every log line and from `Debug` output.
+
+`src/data/feed_stream.rs` runs the provider. A `ws` feed gets
+`{"op":"hello","client":"finter","version":..}` and one
+`{"op":"sub","channel":..,"exchange":..,"symbol":..,"timeframe":..,"limit":..}` per
+channel the pane needs, reconnects with the local pollers' bounded backoff, warns
+after 30 s of silence, and cancels through the bridge's existing `CancellationToken`.
+A `rest` feed polls each configured channel template on its own cadence. Either way
+the frames are the shapes the panes already consume — `UnifiedTick`, `OrderBook`,
+`OhlcvCandle` — behind the documented envelope, and they fill the same broadcast
+senders, so nothing downstream changed. Sequenced frames are gap-checked with the
+gateway's rule: a gap drops deltas until the next snapshot and sends
+`{"op":"resync","channel":..}`. Snapshots replace, deltas merge, trades de-duplicate
+by `trade_id`, and a body that omits `exchange`/`symbol` is labelled from the pane's
+subscription instead of being dropped.
+
+What a reviewer should know:
+
+- **Untrusted numbers.** Every price and size from a feed is validated: non-finite
+  or non-positive prices, negative quantities and unparseable candles are dropped,
+  books are capped at 1000 levels per side, frames above 1 MiB are refused, and
+  unknown channels are ignored. A hostile feed can mislead you about prices; it
+  cannot panic the terminal or allocate without bound.
+- **Feeds are not metered.** Like the ccxt path, a feed makes no CoinWatch request,
+  so `CreditStore` is never touched for market data.
+- **History needs a template.** `fetch_ohlcv_history` uses the feed's `rest.ohlcv`;
+  without one the chart shows *"feed &lt;id&gt; has no ohlcv history endpoint —
+  configure rest.ohlcv or use FINTER_MARKET_SOURCE=local"* rather than a spinner.
+- **The catalog is unchanged.** A feed is a transport, not a market list, so the
+  symbol pickers keep their existing sources: ccxt `load_markets` in local mode, the
+  gateway's `/api/v1/symbols` when a backend is configured, and the built-in
+  fallback lists otherwise.
+
+Live third-party feeds are not exercised by CI: the tests are pure functions over
+literal frames and declarations, with `FINTER_FEEDS_FILE` pointed at a temporary
+path so no test touches the real config directory. The GPUI panes were not visually
+verified against a live feed.
+
 ## The crosshair tag covers rail labels instead of deleting them
 
 With the crosshair active, price labels and badges on the right Y-axis rail

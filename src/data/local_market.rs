@@ -112,7 +112,7 @@ const REQUEST_TIMEOUT_MS: i64 = 10_000;
 /// "has a gateway" means is decided by the caller: a market pane asks
 /// [`crate::data::bridge::BridgeConfig::market_route`], which reads its own config,
 /// while catalog and UI code use [`route`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MarketSource {
     /// Use the gateway when a backend URL is configured, ccxt otherwise.
     #[default]
@@ -123,6 +123,12 @@ pub enum MarketSource {
     /// behaviour). Still the only source for data ccxt cannot serve, e.g. the
     /// news and market-cap endpoints.
     Gateway,
+    /// Read market data from a declared custom feed
+    /// ([`crate::data::feed_sources`]), by id.
+    ///
+    /// An empty id means "the file's `default` entry"; [`configured_source`]
+    /// resolves it once at startup so the rest of the app never has to.
+    Feed(String),
 }
 
 /// Where one market-data request is served from.
@@ -131,32 +137,50 @@ pub enum MarketSource {
 /// than re-deriving the rule, so a forced source keeps meaning the same thing
 /// everywhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MarketRoute {
+pub enum MarketRoute<'a> {
     /// ccxt REST polling (see [`super::local_feed`]).
     Local,
     /// CoinWatch REST/WebSocket.
     Gateway,
+    /// A declared custom feed, by id (see [`super::feed_sources`]).
+    ///
+    /// Borrowed rather than owned so deciding a route allocates nothing: the
+    /// empty-state predicates ask for it on render paths.
+    Feed(&'a str),
 }
 
 impl MarketSource {
     /// Parse a [`SOURCE_ENV`] value.
     ///
-    /// Case-insensitive; anything unrecognised (including an empty value) means
+    /// Case-insensitive. `feed:<id>` selects a declared custom feed and a bare
+    /// `feed` selects the file's `default` entry (see [`configured_source`]).
+    /// Anything unrecognised (including an empty value) means
     /// [`MarketSource::Auto`] so a typo cannot silently disable market data.
     pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let raw = raw.trim();
+        let lowered = raw.to_ascii_lowercase();
+        match lowered.as_str() {
             "local" => MarketSource::Local,
             "gateway" => MarketSource::Gateway,
-            _ => MarketSource::Auto,
+            "" | "auto" => MarketSource::Auto,
+            "feed" => MarketSource::Feed(String::new()),
+            other => match other.strip_prefix("feed:") {
+                // Feed ids are slugs (`[a-z0-9-]`), so lower-casing cannot lose
+                // information the validator would have accepted.
+                Some(id) => MarketSource::Feed(id.trim().to_string()),
+                None => MarketSource::Auto,
+            },
         }
     }
 
     /// Serde-ish name used in logs and diagnostics.
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> String {
         match self {
-            MarketSource::Auto => "auto",
-            MarketSource::Local => "local",
-            MarketSource::Gateway => "gateway",
+            MarketSource::Auto => "auto".to_string(),
+            MarketSource::Local => "local".to_string(),
+            MarketSource::Gateway => "gateway".to_string(),
+            MarketSource::Feed(id) if id.is_empty() => "feed".to_string(),
+            MarketSource::Feed(id) => format!("feed:{id}"),
         }
     }
 
@@ -167,10 +191,11 @@ impl MarketSource {
     /// [`crate::data::client::is_api_url_configured`] where there is no pane. Taking
     /// it as a parameter keeps the decision a pure function: no test has to fake
     /// environment variables or settings files to pin the rule down.
-    pub fn resolve(self, backend_configured: bool) -> MarketRoute {
+    pub fn resolve(&self, backend_configured: bool) -> MarketRoute<'_> {
         match self {
             MarketSource::Local => MarketRoute::Local,
             MarketSource::Gateway => MarketRoute::Gateway,
+            MarketSource::Feed(id) => MarketRoute::Feed(id.as_str()),
             MarketSource::Auto => {
                 if backend_configured {
                     MarketRoute::Gateway
@@ -185,12 +210,28 @@ impl MarketSource {
 /// Process-wide source, parsed once from [`SOURCE_ENV`].
 ///
 /// Cached because it is read on render paths (`market_data_available`) and
-/// `std::env::var` allocates.
-pub fn configured_source() -> MarketSource {
+/// `std::env::var` allocates; returned by reference for the same reason. A bare
+/// `feed` value is resolved here, once, against the feed file's `default` entry,
+/// so a per-request decision never touches the file.
+pub fn configured_source() -> &'static MarketSource {
     static SOURCE: OnceLock<MarketSource> = OnceLock::new();
-    *SOURCE.get_or_init(|| {
+    SOURCE.get_or_init(|| {
         let raw = std::env::var(SOURCE_ENV).unwrap_or_default();
-        let source = MarketSource::parse(&raw);
+        let mut source = MarketSource::parse(&raw);
+        if let MarketSource::Feed(id) = &source
+            && id.is_empty()
+        {
+            source = match super::feed_sources::registry().default_id() {
+                Some(default) => MarketSource::Feed(default.to_string()),
+                None => {
+                    tracing::warn!(
+                        "market data source is `feed` but no feed file declares a `default`; \
+                         using auto"
+                    );
+                    MarketSource::Auto
+                }
+            };
+        }
         if !raw.trim().is_empty() {
             tracing::info!("market data source forced to {}", source.as_str());
         }
@@ -205,13 +246,13 @@ pub fn configured_source() -> MarketSource {
 /// decides from its own [`crate::data::bridge::BridgeConfig`], which carries the
 /// gateway URL it should talk to — see `BridgeConfig::market_route` — so a config
 /// that names its own gateway never falls back to venue polling.
-pub fn route() -> MarketRoute {
+pub fn route() -> MarketRoute<'static> {
     configured_source().resolve(crate::data::client::is_api_url_configured())
 }
 
-/// True when market data is served by ccxt rather than the gateway.
+/// True when market data is served by ccxt rather than the gateway or a feed.
 pub fn is_local() -> bool {
-    route() == MarketRoute::Local
+    matches!(route(), MarketRoute::Local)
 }
 
 /// True when the market panes have somewhere to get data from.
@@ -223,6 +264,9 @@ pub fn is_local() -> bool {
 pub fn market_data_available() -> bool {
     match route() {
         MarketRoute::Local => true,
+        // A declared feed is a source in its own right: the pane renders its data
+        // or the feed's own actionable error, never a "configure the backend" hint.
+        MarketRoute::Feed(_) => true,
         MarketRoute::Gateway => crate::data::client::is_api_url_configured(),
     }
 }
@@ -1284,9 +1328,27 @@ mod tests {
         assert_eq!(MarketSource::parse("  LOCAL "), MarketSource::Local);
         assert_eq!(MarketSource::parse("Gateway"), MarketSource::Gateway);
         assert_eq!(MarketSource::parse("auto"), MarketSource::Auto);
+        // A declared feed, by id or by the file's default.
+        assert_eq!(
+            MarketSource::parse("feed:My-Feed"),
+            MarketSource::Feed("my-feed".to_string())
+        );
+        assert_eq!(
+            MarketSource::parse("feed"),
+            MarketSource::Feed(String::new())
+        );
         // Anything unknown must not disable market data.
         assert_eq!(MarketSource::parse("ccxt"), MarketSource::Auto);
         assert_eq!(MarketSource::parse(""), MarketSource::Auto);
+    }
+
+    #[test]
+    fn a_feed_source_routes_to_that_feed_whatever_the_backend_says() {
+        let feed = MarketSource::Feed("my-feed".to_string());
+        assert_eq!(feed.resolve(true), MarketRoute::Feed("my-feed"));
+        assert_eq!(feed.resolve(false), MarketRoute::Feed("my-feed"));
+        // The label survives a round trip through the logs' vocabulary.
+        assert_eq!(feed.as_str(), "feed:my-feed");
     }
 
     #[test]
