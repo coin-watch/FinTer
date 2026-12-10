@@ -56,7 +56,7 @@ Studies route to the main chart or to their own resizable sub-pane.
 
 ### Order book & trade tape
 
-The **Depth of Market** pane renders the live order book, and the **Time & Sales** pane streams executed trades. Both are standalone panes backed by the gateway's `orderbook` and `trades` subscriptions, with reconnect and staleness handling; neither depends on the chart.
+The **Depth of Market** pane renders the live order book, and the **Time & Sales** pane streams executed trades. Both are standalone panes backed by the active market source's `orderbook` and `trades` channels — the venue's own stream, or a [declared feed](#custom-data-feeds) — with reconnect and staleness handling; neither depends on the chart.
 
 ### Exchanges and products
 
@@ -137,9 +137,13 @@ cargo clippy -- -D warnings
 
 ## Connect a backend (optional)
 
-FinTer runs in **Guest Mode** without a backend: it persists your layouts and settings locally and shows clear empty states when market data is unavailable. Once you sign in, the native client defaults to the hosted CoinWatch staging backend (`https://staging.coinwat.ch`) for account, profile, and settings data. Layouts are always local files.
+FinTer runs in **Guest Mode** without a backend: it persists your layouts and settings locally and shows clear empty states when market data is unavailable. Once you sign in, the native client defaults to the hosted CoinWatch staging backend (`https://staging.coinwat.ch`) for account, profile, settings, cloud layout sync, credits, alerts, news and market cap. Layouts are always local files.
 
-**Market data does not need a backend.** Tickers, the trade tape, order-book depth and chart candles are subscribed straight from the venue over its WebSocket through `ccxt-pro` (`src/data/pro_stream.rs`), with no account and no API key. Nine venues ship with a socket adapter: Binance spot, Binance USDⓈ-M, Binance COIN-M, Bybit, OKX, Kraken, Kraken Futures, Bitget and Hyperliquid. Chart *history* and the symbol *catalog* stay REST (`fetch_ohlcv` paging and `load_markets`) because a socket carries only the forming candle and symbol lists were never pushed — the chart bootstrap is a REST request even when every later update arrives on the socket. Venues without a socket adapter, or a build that has none compiled, poll REST instead at the cadences in `src/data/local_feed.rs`: ticker 4 s, order book 2 s, trades 2 s, forming candle 4 s. Nothing here is authenticated and **nothing is metered** — no CoinWatch credits are spent on market data. News and market-cap panes still require the backend.
+**That backend serves no market data, by design.** Prices, candles, depth and the tape come from a venue through ccxt or from a feed you declare — never through a CoinWatch relay, and never through a proxy that meters you. The backend URL cannot become a market-data source in the settings page either: it has no such control.
+
+**The backend is not a market-data source, and never was one after the relay was retired.** It serves the *account* side only: sign-in, cloud sync of account and settings, credits, alerts, news and market cap. Market data — candles, tickers, order books, trade tape, the symbol catalog — comes from the venue or from a [custom feed you declare](#custom-data-feeds), and no setting, URL or account ever points it at the backend. Signing out, deleting the URL or running a build with no backend at all changes nothing about the price of `BTC/USDT`.
+
+**Market data never touches the backend.** Tickers, the trade tape, order-book depth and chart candles are subscribed straight from the venue over its WebSocket through `ccxt-pro` (`src/data/pro_stream.rs`), with no account and no API key. Nine venues ship with a socket adapter: Binance spot, Binance USDⓈ-M, Binance COIN-M, Bybit, OKX, Kraken, Kraken Futures, Bitget and Hyperliquid. Chart *history* and the symbol *catalog* stay REST (`fetch_ohlcv` paging and `load_markets`) because a socket carries only the forming candle and symbol lists were never pushed — the chart bootstrap is a REST request even when every later update arrives on the socket. Venues without a socket adapter, or a build that has none compiled, poll REST instead at the cadences in `src/data/local_feed.rs`: ticker 4 s, order book 2 s, trades 2 s, forming candle 4 s. Nothing here is authenticated and **nothing is metered**: no credits are spent, because no backend is in the path. News and market-cap panes are the exception — they are content, not market data, and still require the backend.
 
 **One upstream per market, every pane a subscriber.** All panes on the same exchange, symbol and product share a single realtime stream (`src/data/stream_hub.rs`): one socket subscription or one REST poll per channel, one broadcast, identical frames to every pane, and one writer of the mark price. A pane that asks for a channel later joins the running stream, and a channel stops when its last pane leaves (after a short linger, so a layout rebuild does not reconnect). Candle streams are per timeframe — a 1m chart and a 5m chart are different data — and the chart's REST history page is fetched once and reused for identical requests.
 
@@ -149,10 +153,11 @@ Each of the four channels is supervised on its own. If a socket cannot be create
 
 | Value | Behaviour |
 | --- | --- |
-| `auto` (default) | Read market data from the venue through ccxt: WebSocket where this build has a socket adapter for the venue, REST polling otherwise. A configured backend does **not** change this — CoinWatch stopped relaying realtime market data, so the gateway is no longer preferred. |
+| `auto` (default) | Read market data from the venue through ccxt: WebSocket where this build has a socket adapter for the venue, REST polling otherwise. |
 | `local` | The same venue source as `auto`, spelled explicitly. |
-| `gateway` | Always use the CoinWatch gateway (`/ws` + `/api/v1/ohlcv`, `/api/v1/ticker`, `/api/v1/symbols`), the historical behaviour. This is the only source for news and market-cap data. |
 | `feed` / `feed:<id>` | Read market data from a custom feed declared in `feeds.json` — see [Custom data feeds](#custom-data-feeds). A bare `feed` uses the file's `default` entry. |
+
+The retired `gateway` value is not a source any more: a stored or exported `"gateway"` (and `FINTER_MARKET_SOURCE=gateway`) folds onto the venue with one log line, so an upgrade leaves no pane empty and no request goes to a CoinWatch relay.
 
 Unknown values fall back to `auto`, so a typo cannot disable market data. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
 
@@ -160,18 +165,15 @@ Unknown values fall back to `auto`, so a typo cannot disable market data. `FINTE
 
 The same choices are available in the app, and **local ccxt is the out-of-the-box default**: a fresh install reads market data from the venues with no backend, no account and no API key.
 
-- **The status block** answers "what is serving my market data right now?" in one glance: the active source as a headline (`Local ccxt`, `CoinWatch gateway`, `Custom feed · <id>`), a badge for where that choice came from (`Default`, `Settings`, `Forced`), the transport on the line under it (`WebSocket · venue via ccxt`), and one footnote. An environment override adds one line here — `Forced by FINTER_MARKET_SOURCE=gateway — the stored source is ignored` — instead of repeating itself under every control. When the stored choice is an external source, the same block offers **Use venue default**, so going back to local ccxt never requires deleting anything.
-- **Transport** offers `WebSocket` and `REST polling` for local ccxt; a custom feed declares its own. `FINTER_MARKET_TRANSPORT` pinning one is stated in the status block.
-- **Data sources** is one list holding the CoinWatch backend and any number of custom feeds side by side — everything in it was added by you, and the venue source is the default behind it. With nothing added it shows one line saying market data already comes from the venue, and the same section states once, under the list, that a source must speak FinTer's [documented frame contract](#custom-data-feeds).
-- **The CoinWatch backend** is one optional row, shown while an API Server URL is stored. It names the URL in monospace (editable in place with *Edit URL*), its non-market role (`Sign-in · credits · alerts · news`), and — when it is also the active market source — that it is serving market data too. **Use for market data** selects it; **Forget backend** clears the stored URL, and when the backend was the source serving market data, the choice moves back to `Local ccxt` in the same write and says so. The origin is stored in the existing `serverUrl` setting, so it still syncs with the web settings record and every account feature keeps reading it.
-- **Feeds** come from `feeds.json`, one row each: label, transport badge, URL in monospace, id, channels, cadence, and any header names as `Authorization: <redacted>` — a header value is never rendered. Each row has **Use**, **Edit** and **Remove**. Removing the feed that is currently selected puts the source back on `Local ccxt` and says so.
-- **Add data source** is an action in that section's header, and the form opens under the rows, inside the same section: a fixed label column, a type choice (`CoinWatch backend`, `WebSocket feed`, `REST feed`), then the fields for that type. The backend takes a URL (absolute `http(s)`) and a "read market data through it" toggle. A feed takes a label, URL, channel chips, an optional poll interval and optional header rows, plus an **Advanced** section with per-channel URL overrides (`ticker`, `trades`, `orderbook`, `ohlcv`) — leave a field empty and the single URL is the template for that channel, exactly as before. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor.
-- **Editing** a feed reopens the same form prefilled. The transport is fixed while editing (a different transport is a different source), header values stay `<redacted>` and are carried over untouched unless you remove one, and the save rewrites that entry in place: the id never changes, other feeds are untouched, and keys FinTer does not own survive. Every write is validated with the same rules the registry applies, so a bad form reports its first error inline instead of writing a bad file.
-- **Backend Service** is gone as a separate group: the API Server URL is the backend row, and it is still for sign-in, cloud sync, credits, alerts and news. Market data only comes through it when the row is added and selected.
+- **The status block** answers "what is serving my market data right now?" in one glance: the active source as a headline (`Local ccxt` or `Custom feed · <id>`), a badge for where that choice came from (`Default`, `Settings`, `Forced`), the transport on the line under it (`WebSocket · venue via ccxt`), and one footnote. An environment override adds one line here — `Forced by FINTER_MARKET_SOURCE=feed:desk — the stored source is ignored` — instead of repeating itself under every control. When the stored choice is a feed, the same block offers **Use venue default**, so going back to local ccxt never requires deleting anything.
+- **Transport** offers `WebSocket` and `REST polling` for local ccxt; a feed declares its own. `FINTER_MARKET_TRANSPORT` pinning one is stated in the status block.
+- **Data sources** is one list holding every feed declared in `feeds.json` — everything in it was added by you, and the venue source is the default behind it. With nothing added it shows one line saying market data already comes from the venue, and the same section states once, under the list, what a feed has to speak (link to [Custom data feeds](#custom-data-feeds)).
+- **Feeds** are one row each: label, transport badge, URL in monospace, id, format, channels, cadence, and any header names as `Authorization: <redacted>` — a header value is never rendered. Each row has **Use**, **Edit** and **Remove**. Removing the feed that is currently selected puts the source back on `Local ccxt` and says so.
+- **Add data source** is an action in that section's header, and the form opens under the rows, inside the same section: a fixed label column, a type choice (`WebSocket feed`, `REST feed`), then a label, URL, channel chips, an optional poll interval and optional header rows, plus an **Advanced** section with the **Format** (`native`, `ccxt`, `polygon`, `databento`, `mapped`), a **Vendor symbol** template, the per-channel URL overrides (`ticker`, `trades`, `orderbook`, `ohlcv`) and, for `mapped`, the decoder **Mapping** document. Leave an override empty and the single URL is the template for that channel. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor.
+- **Editing** a feed reopens the same form prefilled. The transport is fixed while editing (a different transport is a different source), header values stay `<redacted>` and are carried over untouched unless you remove one, and the save rewrites that entry in place: the id never changes, other feeds are untouched, keys FinTer does not own survive, and a format the form does not know is written back unchanged.
+- **Account backend** is its own group, not a market source: the API origin (`serverUrl`) with `Edit URL`, `Save`, `Cancel` and `Forget`, described in one line as sign-in, cloud sync, credits, alerts and news. It serves no market data, so it has no "use for market data" choice to make and no effect on a pane.
 
-The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. The stored choice is applied **at startup, before the first pane is built** — a saved feed or gateway is what the chart subscribes to on the next launch, not only after the Settings page has been opened — and a change in the page is applied immediately, so the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `gateway` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns.
-
-If a *forced* gateway answers that its realtime relay is switched off — HTTP `503` (body `{"error":"realtime_relay_disabled"}`), `410` or `404` on `/ws` or on `/api/v1/ohlcv` and `/api/v1/ticker` — that pane falls back to the venue for the rest of the session and logs why once, whether or not it can use a socket. Panes created later route to the venue from the start. A declared feed is unaffected.
+The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. The stored choice is applied **at startup, before the first pane is built** — a saved feed is what the chart subscribes to on the next launch, not only after the Settings page has been opened — and a change in the page is applied immediately, so the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns. A stored or exported `gateway` from an older build is folded onto the venue once, with a log line, so an upgrade never leaves panes empty.
 
 Point it at a different backend in **Settings → Network & Server**, or set the environment variable before launch:
 
@@ -184,9 +186,9 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | Variable | Purpose |
 | --- | --- |
 | `FINTER_API_URL` | Backend API origin for account features and defaults. |
-| `FINTER_REST_URL` | REST market gateway; defaults to the API origin. |
-| `FINTER_WS_URL` | Optional WebSocket override; defaults to `wss://<api-origin>/ws`. |
-| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default, the venue through ccxt), `local` (the same, spelled out), `gateway` (CoinWatch) or `feed:<id>` (a custom feed). Overrides the same setting in the app. See above. |
+| `FINTER_REST_URL` | Origin used for the backend's REST calls when it differs from `FINTER_API_URL`; it is account/content only and is never read for market data. |
+| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default, the venue through ccxt), `local` (the same, spelled out) or `feed:<id>` / `feed` (a custom feed in `feeds.json`). Overrides the same setting in the app. See above. |
+
 | `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`. Forced REST still polls the venue, it just does not subscribe. Overrides the same setting in the app. |
 | `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
 | `FINTER_LOCAL_TICKER_MS` | Local ticker poll interval in ms (default 4000, clamped to 250–300000). |
@@ -204,9 +206,9 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 
 ## Custom data feeds
 
-FinTer can take market data from **any** endpoint that speaks FinTer's own feed shape — an aggregator, a strategy runner, a recorded replay, a bridge to a venue the ccxt build does not cover. The ccxt and CoinWatch paths are untouched: a feed is a third source behind the same seam (`src/data/bridge.rs` → `src/data/feed_stream.rs`), so the chart, ticker, tape, order book and watchlist work without knowing where the numbers came from.
+FinTer can take market data from **any** endpoint: one that emits FinTer's own frames, or a Polygon, Databento or ccxt-compatible endpoint that emits its vendor's payloads. A normalization layer (`src/data/normalize/`) turns every payload into the four canonical shapes the panes consume, so a feed is a source behind the same seam as the venue (`src/data/bridge.rs` → `src/data/feed_stream.rs`) and the chart, ticker, tape, order book and watchlist never learn which vendor answered.
 
-A feed is a transport, not a market list: the symbol catalog still comes from the venue's `load_markets` (as in `local` mode) or from the gateway when one is configured, with the built-in fallback lists only when a venue cannot be reached. Nothing is metered and no gateway request is made while a feed serves the panes.
+A feed is a transport, not a market list: the symbol catalog still comes from the venue's `load_markets`, with the built-in fallback lists only when a venue cannot be reached. Nothing is metered and no backend request is made while a feed serves the panes. Nothing outside `src/data/normalize/` reads a vendor's field names: the transports own reconnection, sequencing and snapshot-versus-delta, and the decoders own units, validation and symbol/timeframe translation.
 
 Declare feeds in `feeds.json` — `~/.config/finter/feeds.json`, or the path in `FINTER_FEEDS_FILE`:
 
@@ -241,14 +243,109 @@ Declare feeds in `feeds.json` — `~/.config/finter/feeds.json`, or the path in 
 | `headers` | Optional request/handshake headers. **Values are secrets**: they are never logged and never appear in `Debug` output. |
 | `poll_ms` | Optional cadence for every channel, clamped to 250–300000 ms. Unset keeps the local cadences (ticker 4 s, trades 2 s, order book 2 s, forming candle 4 s). |
 | `rest` | Optional HTTP endpoints per channel (`ticker`, `trades`, `orderbook`, `ohlcv`), used by `rest` feeds and by the chart's history bootstrap on any feed. Templates may interpolate `{exchange}`, `{symbol}`, `{timeframe}` and `{limit}` (URL-encoded). |
+| `format` | Payload dialect: `native` (default), `ccxt`, `polygon`, `databento` or `mapped`. An unknown value skips that entry with the reason in the log — a typo never silently becomes `native`. |
+| `symbol` | Vendor-symbol template, e.g. `X:{symbol}` for Polygon crypto. Unset means the pane's own symbol, except `polygon`, which implies its `X:` crypto namespace. Accepts `{exchange}`, `{symbol}` and `{apikey}`. |
+| `timeframe` | Optional map from FinTer's timeframe to the vendor's (`{"1m":"1min","1h":"1hour"}`). Unset passes it through unchanged. |
+| `mapping` | Decoder paths for `format:"mapped"` only: `envelope`, `rows`, `open`/`high`/`low`/`close`/`volume`, `timestamp`, `price`/`amount`/`side`/`trade_id`, `bids`/`asks`, `level_price`/`level_quantity`. Dot paths, array indexes allowed (`"data.1.bids"`). Ignored with a warning on any other format. |
+| `dataset` | Optional vendor dataset a subscribe frame must name (Databento's `GLBX.MDP3`). |
+| `apikey` (header) | A header named `apikey` is treated as a credential: it authenticates in-band vendors (Polygon's `auth` frame), expands `{apikey}` in server-side templates, and is still never logged or printed. |
 
 The settings page writes this same file: **Add data source → REST feed** with the **Advanced** section open is the `rest` block below, one endpoint per channel, and editing a feed updates that entry in place. A file edited by hand stays readable to the app, and the app keeps every key it does not own.
 
 A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`; an id that the file does not declare leaves the panes empty with a warning instead of falling back to a venue, because the operator asked for that feed.
 
+### Feed formats
+
+`format` says what the endpoint emits. Every format is decoded into the same canonical shapes, so the four panes are identical whatever you pick.
+
+| Format | Payloads it reads |
+| --- | --- |
+| `native` (default) | FinTer's own envelope and bodies — the [frame contract](#frame-contract) below. Every `feeds.json` written before formats existed keeps this behaviour. |
+| `ccxt` | ccxt unified JSON: OHLCV rows `[[ts,o,h,l,c,v], ...]`, `{bids:[[price,size]], asks:[...]}`, ticker and trade objects. |
+| `polygon` | Polygon.io: REST aggregates and snapshots, and `XT` (crypto trade), `T` (trade), `A`/`AM` (aggregate) and `Q` (quote) socket messages. |
+| `databento` | DBN-JSON records: `ohlcv-1m` (and any other `ohlcv-*` bar), `trades` (`side` `A`/`B`/`N`), `mbp-10` (ten book levels). |
+| `mapped` | Anything else, described by the `mapping` document — a new vendor is an edit to `feeds.json`, not a build. |
+
+The contract every format is held to, because the panes are:
+
+- **timestamps are epoch milliseconds.** Nanoseconds, microseconds, seconds and ISO-8601 are accepted where a vendor sends them and converted once, at the edge.
+- **prices and sizes are `f64`**, parsed from JSON numbers *or* numeric strings (Databento's `pretty_px`, any vendor that quotes in strings). A price must be finite and positive, a size finite and non-negative, and a trade with size `0` is not a print and never reaches the tape.
+- **sides** are `buy` / `sell` / `unknown`, from words or from `B`/`S`/`A`/`N` / `b`/`s`.
+- **a book is best-first on both sides**, capped at 1000 levels per side; a level with quantity `0` deletes the level in a delta.
+- **a malformed item is dropped, never defaulted**: one bad record cannot move a price, and a frame above 1 MiB is refused.
+- **a vendor's control frame is silence, not an error**: a Polygon `status`, an `LULD`/`NOI` message or a subscription ack carries no data and is not reported as a failure, while a data frame that decodes to nothing is logged as a feed problem.
+- **subscription frames come from the format**: a `native` feed receives `hello` and `{"op":"sub",...}`, a `polygon` feed its `{"action":"auth"}` then `{"action":"subscribe"}`, a `databento` feed its `subscribe` with the `dataset`, and a `ccxt`/`mapped` feed nothing it did not ask for.
+
+Polygon crypto over the socket — the `apikey` header authenticates the socket and expands into REST templates:
+
+```json
+{
+  "default": "polygon",
+  "feeds": [
+    {
+      "id": "polygon",
+      "label": "Polygon crypto",
+      "kind": "ws",
+      "format": "polygon",
+      "url": "wss://socket.polygon.io/crypto",
+      "symbol": "X:{symbol}",
+      "channels": ["ticker", "trades", "orderbook", "ohlcv"],
+      "headers": { "apikey": "<your key>" }
+    }
+  ]
+}
+```
+
+Databento live records — the `dataset` names what the subscribe frame asks for, and the `Authorization` header rides the handshake:
+
+```json
+{
+  "id": "dbn",
+  "kind": "ws",
+  "format": "databento",
+  "url": "wss://live.databento.com",
+  "dataset": "GLBX.MDP3",
+  "symbol": "{symbol}",
+  "channels": ["ohlcv", "trades", "orderbook"],
+  "headers": { "Authorization": "Basic <base64 api key>" }
+}
+```
+
+A ccxt-compatible endpoint, and a vendor nobody has written a decoder for:
+
+```json
+{
+  "id": "ccxt-proxy",
+  "kind": "rest",
+  "format": "ccxt",
+  "url": "https://proxy.example",
+  "channels": ["ohlcv", "orderbook"],
+  "rest": {
+    "ohlcv": "https://proxy.example/ohlcv?symbol={symbol}&tf={timeframe}&n={limit}",
+    "orderbook": "https://proxy.example/book?symbol={symbol}&n={limit}"
+  }
+},
+{
+  "id": "venue-x",
+  "kind": "rest",
+  "format": "mapped",
+  "url": "https://venue-x.example/depth?pair={symbol}",
+  "channels": ["orderbook"],
+  "mapping": {
+    "envelope": "result",
+    "bids": "buy",
+    "asks": "sell",
+    "level_price": "p",
+    "level_quantity": "q"
+  }
+}
+```
+
+Two limits worth knowing. Polygon's REST range endpoint takes a `from`/`to` window that the template variables do not carry, so chart *history* is best served by its socket aggregates, a `mapped` window endpoint, or the venue's own ccxt history. And a `mapped` feed is only as good as its paths: an empty mapping is refused by the registry rather than silently decoded into an empty pane.
+
 ### Transport
 
-A `ws` feed receives a handshake and then one subscription per channel the pane needs:
+A `native` `ws` feed receives a handshake and then one subscription per channel the pane needs (any other format sends its own frames — see [Feed formats](#feed-formats)):
 
 ```json
 {"op":"hello","client":"finter","version":"0.2.0"}

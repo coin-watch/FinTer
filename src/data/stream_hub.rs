@@ -34,9 +34,9 @@
 //! # What is deliberately not shared
 //!
 //! Candle streams are keyed by timeframe within the entry: a 1m chart and a 5m chart
-//! are different data, not different views of the same data. The gateway and declared
-//! feed routes are untouched — they still own their bridge's senders, because each of
-//! those connections is already one stream per pane by design.
+//! are different data, not different views of the same data. The declared-feed route is
+//! untouched — it still owns its bridge's senders, because each of those connections is
+//! already one stream per pane by design.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1012,7 +1012,7 @@ mod tests {
         let mut a_prices = Vec::new();
         let mut b_prices = Vec::new();
         for price in [47_000.5, 47_001.0, 47_002.5] {
-            crate::data::feed_stream::publish_tick(&ctx, tick(price));
+            crate::data::normalize::publish_tick(&ctx, tick(price));
 
             let from_a = a_rx.recv().await.expect("a frame");
             let from_b = b_rx.recv().await.expect("b frame");

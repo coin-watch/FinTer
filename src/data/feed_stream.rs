@@ -1,28 +1,26 @@
-//! Custom-feed provider: any socket or REST endpoint that speaks FinTer's feed
-//! shape ([`crate::data::feed_sources`] holds the declarations).
+//! Custom-feed provider: any socket or REST endpoint, in any vendor's shape.
 //!
-//! This is the third source behind the market bridge. The gateway pushes its own v2
-//! protocol and ccxt polls venues; a custom feed speaks *FinTer's* shapes directly —
-//! the serde shapes the panes already consume — so an aggregator, a strategy runner
-//! or a recorded replay can drive every pane without FinTer knowing what it is.
+//! This is the other source behind the market bridge. ccxt talks to a venue and a
+//! *custom feed* is whatever an operator declares in
+//! [`crate::data::feed_sources`]. Where it used to accept only FinTer's own frames,
+//! it now hands every payload to [`crate::data::normalize`], so a Polygon aggregate, a
+//! Databento record, a ccxt row array and a config-only `mapped` body all become the
+//! same canonical types — and the panes never learn which vendor answered.
 //!
-//! # What is shared with the other sources
+//! # What this module owns, and what it does not
 //!
-//! The provider fills the bridge's existing broadcast senders and caches through
-//! [`PollContext`], exactly like [`crate::data::local_feed`]: ticks mark the trade
-//! desk's price, trades go to the tape, books seed the mid only when no mark price
-//! exists, and candles land in the chart's replay cache. Nothing downstream knows a
-//! feed produced them.
+//! Owned here: the transports (WebSocket and REST), reconnection with bounded backoff,
+//! the silence watchdog, frame-size limits, sequence tracking with resync, and the
+//! snapshot-versus-merge semantics of a book. Owned by [`crate::data::normalize`]:
+//! what a payload means, which numbers are usable, and how a value is published.
 //!
-//! # Trust boundary
+//! That split is deliberate. A vendor format cannot change when a pane reconnects or
+//! how a delta merges, and a transport change cannot alter how a Polygon trade is
+//! decoded.
 //!
-//! A feed is *trusted input from the operator* and *untrusted data*. Every number is
-//! validated before it reaches a pane: prices must be finite and positive, sizes
-//! finite and non-negative, books are capped per side, per-frame item counts are
-//! capped, frames larger than [`MAX_FRAME_BYTES`] are refused, and every rejected
-//! item is counted so a malformed feed degrades to a warning instead of a bad chart.
+//! # Frames
 //!
-//! # Frame contract
+//! A native feed still speaks the documented envelope:
 //!
 //! ```text
 //! {"op":"data","channel":"ticker|trades|orderbook|ohlcv","data":<body or [bodies]>}
@@ -30,16 +28,20 @@
 //!
 //! `type` is accepted for `op`; `snapshot` and `delta` are accepted for `data` and
 //! select replace-versus-merge semantics. `hello`, `ack`, `pong` and
-//! `{"op":"error","message":..}` are control frames. Bodies are the wire shapes from
-//! `README.md` (§ Custom data feeds). A body that omits `exchange`/`symbol` is
-//! labelled from the pane's [`BridgeConfig`] rather than dropped.
+//! `{"op":"error","message":..}` are control frames. A body that omits
+//! `exchange`/`symbol` is labelled from the pane's [`BridgeConfig`] rather than
+//! dropped.
+//!
+//! Any other format is decoded per frame (a socket interleaves its subscriptions, so
+//! the frame itself says which channel it belongs to), and the frames *we* send come
+//! from [`normalize::subscription_frames`]: a vendor feed never receives FinTer's
+//! `{"op":"sub"}`.
 //!
 //! Sequenced frames are gap-checked with the gateway's rule: a delta whose `seq`
 //! skips a number drops the stream until the next snapshot and asks the feed to
 //! `resync`, so the panes see a consistent book instead of a stitched one.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -55,7 +57,10 @@ use crate::data::bridge::BridgeConfig;
 use crate::data::feed_sources::{self, FeedChannel, FeedKind, FeedSpec};
 use crate::data::local_feed::{self, PollContext};
 use crate::data::models::OhlcvCandle;
-use crate::data::orderbook::{OrderBook, PriceLevel};
+use crate::data::normalize::{
+    self, DecodeCtx, MarketEvent, PayloadFormat, native, sanitize, units,
+};
+use crate::data::orderbook::OrderBook;
 use crate::data::tick::UnifiedTick;
 
 // ---------------------------------------------------------------------------
@@ -65,18 +70,10 @@ use crate::data::tick::UnifiedTick;
 /// Largest frame accepted from a feed (1 MiB).
 ///
 /// A book snapshot at full depth is tens of kilobytes; anything at this size is
-/// either a mistake or an attempt to make the client allocate.
+/// either a mistake or an attempt to make the client allocate. The *data* caps
+/// (levels per side, items per frame) live in [`normalize::sanitize`], where every
+/// format is held to them.
 pub(crate) const MAX_FRAME_BYTES: usize = 1024 * 1024;
-
-/// Levels kept per book side.
-pub(crate) const MAX_LEVELS_PER_SIDE: usize = 1_000;
-
-/// Items accepted from one frame, per channel.
-pub(crate) const MAX_TICKS_PER_FRAME: usize = 500;
-pub(crate) const MAX_CANDLES_PER_FRAME: usize = 5_000;
-
-/// Live candles kept in the replay cache (matches `CandleFeed`'s buffer size).
-const MAX_CACHED_CANDLES: usize = 10_000;
 
 /// Trade ids remembered to keep the tape exact.
 const MAX_TRACKED_TRADES: usize = 8_192;
@@ -91,140 +88,12 @@ const WATCHDOG_TICK: Duration = Duration::from_secs(5);
 // Frames
 // ---------------------------------------------------------------------------
 
-/// A control frame a feed may send at any time.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ControlFrame {
-    Hello,
-    Ack,
-    Pong,
-    Error(String),
-}
-
-/// One data frame: where it belongs, how it should be applied, and its body.
-#[derive(Debug)]
-pub(crate) struct FeedData {
-    pub channel: FeedChannel,
-    pub seq: Option<u64>,
-    /// `true` replaces state, `false` merges into it.
-    pub snapshot: bool,
-    pub body: Value,
-}
-
-/// A parsed feed frame.
-#[derive(Debug)]
-pub(crate) enum FeedFrame {
-    Control(ControlFrame),
-    Data(FeedData),
-}
-
-/// Parse one decoded JSON frame.
+/// Parse frame text into a JSON value, refusing oversized payloads.
 ///
-/// Returns `None` for frames this client does not understand — an unknown `op`, a
-/// data frame whose channel is neither declared nor inferable, or a body-less data
-/// frame. A feed is allowed to grow new frame types without breaking FinTer.
-pub(crate) fn parse_frame(value: &Value) -> Option<FeedFrame> {
-    let object = value.as_object()?;
-    let op = object
-        .get("op")
-        .or_else(|| object.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-
-    match op.as_str() {
-        "hello" => return Some(FeedFrame::Control(ControlFrame::Hello)),
-        "ack" => return Some(FeedFrame::Control(ControlFrame::Ack)),
-        "pong" => return Some(FeedFrame::Control(ControlFrame::Pong)),
-        "error" => {
-            let message = object
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("no message")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect::<String>();
-            return Some(FeedFrame::Control(ControlFrame::Error(message)));
-        }
-        // Data, either spelled out or implied by the body key.
-        "" | "data" | "snapshot" | "delta" | "update" => {}
-        _ => {
-            debug!("feed: ignoring unknown op `{}`", op);
-            return None;
-        }
-    }
-
-    let declared_channel = object
-        .get("channel")
-        .and_then(Value::as_str)
-        .map(|channel| (channel.to_string(), FeedChannel::parse(channel)));
-    let body = object
-        .get("snapshot")
-        .or_else(|| object.get("delta"))
-        .or_else(|| object.get("data"))
-        .or_else(|| object.get("payload"))?;
-    if body.is_null() {
-        return None;
-    }
-
-    // Replace versus merge. An unqualified `data` body is a *complete* value: the
-    // documented shapes are whole ticks, whole books and whole candles. Incremental
-    // updates must say `delta`, which keeps a book from accumulating levels that were
-    // never meant to survive. A `snapshot` marker wins if a frame carries both.
-    let snapshot_marked = op == "snapshot" || object.contains_key("snapshot");
-    let delta_marked = op == "delta" || op == "update" || object.contains_key("delta");
-    let snapshot = snapshot_marked || !delta_marked;
-    let seq = object.get("seq").and_then(Value::as_u64);
-
-    let channel = match declared_channel {
-        // A channel the app does not know is dropped rather than guessed: the contract
-        // says exactly four, and rendering a stray one would invent state.
-        Some((name, None)) => {
-            debug!("feed: dropping unknown channel `{name}`");
-            return None;
-        }
-        Some((_, channel)) => channel?,
-        None => infer_channel(body)?,
-    };
-
-    Some(FeedFrame::Data(FeedData {
-        channel,
-        seq,
-        snapshot,
-        body: body.clone(),
-    }))
-}
-
-/// Infer a channel from a body that did not declare one.
-///
-/// Best effort, and deliberately narrow: books and candles are recognisable by their
-/// required fields, and everything else with a `price` is a tick. A tape feed must
-/// say `"channel":"trades"` — a tick and a trade are the same shape, so guessing
-/// would route fills to the wrong pane.
-fn infer_channel(body: &Value) -> Option<FeedChannel> {
-    let probe = body
-        .as_array()
-        .and_then(|items| items.first())
-        .unwrap_or(body);
-    let object = probe.as_object()?;
-    if object.contains_key("bids") || object.contains_key("asks") {
-        Some(FeedChannel::Orderbook)
-    } else if object.contains_key("open")
-        || object.contains_key("high")
-        || object.contains_key("close")
-        || object.contains_key("volume")
-    {
-        Some(FeedChannel::Ohlcv)
-    } else if object.contains_key("price") || object.contains_key("timestamp_ms") {
-        Some(FeedChannel::Ticker)
-    } else {
-        None
-    }
-}
-
-/// Parse frame text, refusing oversized payloads.
-pub(crate) fn parse_frame_text(text: &str) -> Option<FeedFrame> {
+/// The size limit is a transport concern (a 1 MiB frame is a mistake or an attempt to
+/// make the client allocate), so it stays here; what the frame *means* is the
+/// [`normalize`] layer's business.
+fn frame_value(text: &str) -> Option<Value> {
     if text.len() > MAX_FRAME_BYTES {
         warn!(
             "feed: dropping a {} byte frame (limit {MAX_FRAME_BYTES})",
@@ -233,7 +102,7 @@ pub(crate) fn parse_frame_text(text: &str) -> Option<FeedFrame> {
         return None;
     }
     match serde_json::from_str::<Value>(text) {
-        Ok(value) => parse_frame(&value),
+        Ok(value) => Some(value),
         Err(err) => {
             warn!("feed: frame is not JSON: {err}");
             None
@@ -241,324 +110,56 @@ pub(crate) fn parse_frame_text(text: &str) -> Option<FeedFrame> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Body decoding (pure)
-// ---------------------------------------------------------------------------
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// Venues and feeds disagree about seconds; FinTer is always milliseconds.
-fn to_millis(raw: i64) -> i64 {
-    if raw > 0 && raw < 10_000_000_000 {
-        raw.saturating_mul(1_000)
-    } else {
-        raw
-    }
-}
-
-/// Clamp a feed timestamp into "plausible", falling back to now.
+/// The decode context for one pane reading one feed.
 ///
-/// A feed that stamps every tick with `0` (or with the year 3000) would otherwise
-/// break the tape's ordering, the 24-hour windows and the chart's last-bar clock.
-fn sane_timestamp(raw: i64) -> i64 {
-    let now = now_ms();
-    let millis = to_millis(raw);
-    if millis <= 0 || (millis as i128) > (now as i128) + 86_400_000 {
-        return now;
+/// Carries the vendor's symbol spelling, the feed's API key (never logged), its
+/// dataset and mapping, and the row limit the channel asked for. Every decoder gets
+/// the same context, which is why a format cannot invent its own notion of "now" or
+/// of the pane's identity.
+fn decode_ctx<'a>(
+    config: &'a BridgeConfig,
+    spec: &'a FeedSpec,
+    vendor_symbol: &'a str,
+    limit: u32,
+    now_ms: i64,
+) -> normalize::DecodeCtx<'a> {
+    let mut ctx = normalize::DecodeCtx::new(&config.exchange, &config.symbol, &config.timeframe)
+        .with_vendor_symbol(vendor_symbol)
+        .with_limit(limit)
+        .with_now(now_ms);
+    if let Some(mapping) = spec.mapping.as_ref() {
+        ctx = ctx.with_mapping(mapping);
     }
-    millis
+    if let Some(apikey) = spec.apikey() {
+        ctx = ctx.with_apikey(apikey);
+    }
+    if let Some(dataset) = spec.dataset.as_deref() {
+        ctx = ctx.with_dataset(dataset);
+    }
+    ctx
 }
 
-/// Fill the identity fields a feed may leave out.
-fn fill_identity(object: &mut serde_json::Map<String, Value>, config: &BridgeConfig) {
-    if !object.contains_key("exchange") {
-        object.insert(
-            "exchange".to_string(),
-            Value::String(config.exchange.clone()),
-        );
-    }
-    if !object.contains_key("symbol") {
-        object.insert("symbol".to_string(), Value::String(config.symbol.clone()));
-    }
-}
-
-/// Validate a decoded tick: finite positive price, finite non-negative size.
-fn sanitize_tick(mut tick: UnifiedTick) -> Option<UnifiedTick> {
-    if !tick.price.is_finite() || tick.price <= 0.0 {
-        return None;
-    }
-    if !tick.amount.is_finite() || tick.amount < 0.0 {
-        return None;
-    }
-    tick.timestamp_ms = sane_timestamp(tick.timestamp_ms);
-    tick.change_24h_percent = tick.change_24h_percent.filter(|value| value.is_finite());
-    tick.quote_volume_24h = tick
-        .quote_volume_24h
-        .filter(|value| value.is_finite() && *value >= 0.0);
-    tick.open_24h = tick
-        .open_24h
-        .filter(|value| value.is_finite() && *value > 0.0);
-    tick.high_24h = tick
-        .high_24h
-        .filter(|value| value.is_finite() && *value > 0.0);
-    tick.low_24h = tick
-        .low_24h
-        .filter(|value| value.is_finite() && *value > 0.0);
-    tick.trade_id = tick.trade_id.filter(|id| !id.trim().is_empty());
-    Some(tick)
-}
-
-/// Decode one tick body (a single object, or an array of them).
-pub(crate) fn decode_ticks(body: &Value, config: &BridgeConfig) -> Vec<UnifiedTick> {
-    let items: Vec<&Value> = match body {
-        Value::Array(items) => items.iter().take(MAX_TICKS_PER_FRAME).collect(),
-        other => vec![other],
-    };
-    let mut ticks = Vec::with_capacity(items.len());
-    for item in items {
-        if !item.is_object() {
-            continue;
-        }
-        let mut value = item.clone();
-        let Some(map) = value.as_object_mut() else {
-            continue;
-        };
-        fill_identity(map, config);
-        if !map.contains_key("side") {
-            map.insert("side".to_string(), Value::String("unknown".to_string()));
-        }
-        if !map.contains_key("timestamp_ms")
-            && let Some(alias) = map.get("timestamp").cloned()
-        {
-            map.insert("timestamp_ms".to_string(), alias);
-        }
-        if !map.contains_key("timestamp_ms") {
-            map.insert("timestamp_ms".to_string(), Value::from(now_ms()));
-        }
-        let Ok(tick) = serde_json::from_value::<UnifiedTick>(value) else {
-            debug!("feed: dropping a tick that does not match the wire shape");
-            continue;
-        };
-        if let Some(tick) = sanitize_tick(tick) {
-            ticks.push(tick);
-        }
-    }
-    ticks
-}
-
-/// Levels from one book side, validated.
+/// Frames a session sends to subscribe to `channel`, in this feed's own protocol.
 ///
-/// `allow_zero` keeps zero-quantity levels, which a delta uses to delete a price
-/// level. A malformed level is dropped, never defaulted.
-fn decode_levels(rows: Option<&Value>, allow_zero: bool) -> Vec<PriceLevel> {
-    let Some(rows) = rows.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .take(MAX_LEVELS_PER_SIDE)
-        .filter_map(|row| {
-            let price = row
-                .get("price")
-                .and_then(Value::as_f64)
-                .or_else(|| row.get("p").and_then(Value::as_f64))?;
-            let quantity = row
-                .get("quantity")
-                .and_then(Value::as_f64)
-                .or_else(|| row.get("amount").and_then(Value::as_f64))
-                .or_else(|| row.get("q").and_then(Value::as_f64))?;
-            if !price.is_finite() || price <= 0.0 || !quantity.is_finite() {
-                return None;
-            }
-            if quantity < 0.0 || (!allow_zero && quantity == 0.0) {
-                return None;
-            }
-            Some(PriceLevel::new(price, quantity))
-        })
-        .collect()
+/// A native feed gets FinTer's `{"op":"sub"}`; a vendor gets its protocol's frame and
+/// never sees ours. The greeting is native-only for the same reason.
+fn subscribe_frames(ctx: &PollContext, spec: &FeedSpec, channel: FeedChannel) -> Vec<Value> {
+    let config = &ctx.config;
+    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let limit = channel_limit(config, channel);
+    let now = units::now_ms();
+    let decode = decode_ctx(config, spec, &vendor_symbol, limit, now);
+    normalize::subscription_frames(spec.format, channel, &decode)
 }
 
-/// One decoded book body.
-#[derive(Debug, Clone)]
-pub(crate) struct BookUpdate {
-    pub bids: Vec<PriceLevel>,
-    pub asks: Vec<PriceLevel>,
-    pub timestamp_ms: i64,
-    pub nonce: Option<u64>,
-    pub exchange: String,
-    pub symbol: String,
-}
-
-/// True when a feed item belongs to the pane that subscribed.
-///
-/// A feed may multiplex many symbols onto one socket; publishing another pair's
-/// ticks would corrupt this pane's mark price and tape. Symbols are compared with
-/// the gateway's key ([`crate::data::bridge::normalize_symbol_key`]) so
-/// `BTC/USDT`, `BTC-USDT` and `BTCUSDT` are the same market, and a missing identity
-/// is accepted because the feed spoke to this subscription.
-pub(crate) fn matches_pane(config: &BridgeConfig, exchange: &str, symbol: &str) -> bool {
-    if !exchange.trim().is_empty() && !exchange.trim().eq_ignore_ascii_case(config.exchange.trim())
-    {
-        return false;
-    }
-    if symbol.trim().is_empty() {
-        return true;
-    }
-    crate::data::bridge::normalize_symbol_key(symbol)
-        == crate::data::bridge::normalize_symbol_key(&config.symbol)
-}
-
-/// Relabel a matched tick with the pane's own exchange/symbol spelling.
-///
-/// The frame's variant (`BTCUSDT`) matched the pane's key, but downstream keys
-/// (the trade desk's mark price, the tape's headers) are looked up by the config
-/// symbol, so publishing the pane's spelling keeps every lookup working.
-fn adopt_identity(mut tick: UnifiedTick, config: &BridgeConfig) -> UnifiedTick {
-    tick.exchange = config.exchange.clone();
-    tick.symbol = config.symbol.clone();
-    tick
-}
-
-/// Decode a book body, filling a missing identity from the pane's config.
-pub(crate) fn decode_book_update(
-    body: &Value,
-    config: &BridgeConfig,
-    allow_zero: bool,
-) -> Option<BookUpdate> {
-    let object = body.as_object()?;
-    if !object.contains_key("bids") && !object.contains_key("asks") {
-        return None;
-    }
-    let bids = decode_levels(object.get("bids"), allow_zero);
-    let asks = decode_levels(object.get("asks"), allow_zero);
-    if bids.is_empty() && asks.is_empty() {
-        return None;
-    }
-    let exchange = object
-        .get("exchange")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| config.exchange.clone());
-    let symbol = object
-        .get("symbol")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| config.symbol.clone());
-    let timestamp_ms = object
-        .get("timestamp_ms")
-        .and_then(Value::as_i64)
-        .map(sane_timestamp)
-        .unwrap_or_else(now_ms);
-    let nonce = object.get("nonce").and_then(Value::as_u64);
-    Some(BookUpdate {
-        bids,
-        asks,
-        timestamp_ms,
-        nonce,
-        exchange,
-        symbol,
-    })
-}
-
-/// Sort a side best-first and cap it.
-fn sort_side(side: &mut Vec<PriceLevel>, descending: bool) {
-    side.sort_by(|a, b| {
-        if descending {
-            b.price.total_cmp(&a.price)
-        } else {
-            a.price.total_cmp(&b.price)
-        }
-    });
-    side.truncate(MAX_LEVELS_PER_SIDE);
-}
-
-/// Apply delta levels to a side: quantity `0` deletes, anything else upserts.
-pub(crate) fn merge_levels(side: &mut Vec<PriceLevel>, updates: &[PriceLevel]) {
-    for update in updates {
-        match side.iter().position(|level| level.price == update.price) {
-            Some(index) if update.quantity <= 0.0 => {
-                side.remove(index);
-            }
-            Some(index) => side[index].quantity = update.quantity,
-            None if update.quantity > 0.0 => side.push(update.clone()),
-            None => {}
-        }
-    }
-}
-
-/// Build a full book from a snapshot update.
-fn book_from_update(update: &BookUpdate) -> OrderBook {
-    let mut bids = update.bids.clone();
-    let mut asks = update.asks.clone();
-    sort_side(&mut bids, true);
-    sort_side(&mut asks, false);
-    let mut book = OrderBook::new(
-        update.exchange.clone(),
-        update.symbol.clone(),
-        bids,
-        asks,
-        update.timestamp_ms,
-    );
-    book.nonce = update.nonce;
-    book
-}
-
-/// Apply a delta to a stored book.
-fn apply_book_delta(book: &mut OrderBook, update: &BookUpdate) {
-    merge_levels(&mut book.bids, &update.bids);
-    merge_levels(&mut book.asks, &update.asks);
-    sort_side(&mut book.bids, true);
-    sort_side(&mut book.asks, false);
-    book.timestamp_ms = update.timestamp_ms;
-    if update.nonce.is_some() {
-        book.nonce = update.nonce;
-    }
-}
-
-/// Decode candle bodies: a single object, an array, or OHLCV row arrays.
-pub(crate) fn decode_candles(body: &Value) -> Vec<OhlcvCandle> {
-    let items: Vec<&Value> = match body {
-        Value::Array(items) => items.iter().take(MAX_CANDLES_PER_FRAME).collect(),
-        other => vec![other],
-    };
-    let mut candles = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(candle) = sanitize_candle(item) else {
-            continue;
-        };
-        candles.push(candle);
-    }
-    // Oldest first: the chart's merge assumes it and the pager's `until` filter does
-    // too.
-    candles.sort_by_key(|candle| candle.timestamp);
-    candles
-}
-
-/// Parse and validate one candle: finite positive prices, non-negative volume.
-fn sanitize_candle(item: &Value) -> Option<OhlcvCandle> {
-    let candle: OhlcvCandle = serde_json::from_value(item.clone()).ok()?;
-    let prices = [candle.open, candle.high, candle.low, candle.close];
-    if prices
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        return None;
-    }
-    if !candle.volume.is_finite() || candle.volume < 0.0 {
-        return None;
-    }
-    let timestamp = to_millis(candle.timestamp);
-    if timestamp <= 0 {
-        return None;
-    }
-    Some(OhlcvCandle {
-        timestamp,
-        ..candle
-    })
+/// Re-subscribe after a sequence gap, in the feed's own protocol.
+fn resubscribe_frames(ctx: &PollContext, spec: &FeedSpec, channel: FeedChannel) -> Vec<Value> {
+    let config = &ctx.config;
+    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let limit = channel_limit(config, channel);
+    let now = units::now_ms();
+    let decode = decode_ctx(config, spec, &vendor_symbol, limit, now);
+    normalize::resync_frames(spec.format, channel, &decode)
 }
 
 // ---------------------------------------------------------------------------
@@ -590,19 +191,28 @@ impl FeedState {
     /// Everything it touches is bounded: one book per channel, one sequence number per
     /// channel, and a trade-id set that is rebuilt (never emptied) once it grows past
     /// [`MAX_TRACKED_TRADES`], so a long session cannot reprint the tape.
-    pub(crate) fn handle(&mut self, frame: FeedFrame, ctx: &PollContext) -> Option<FeedChannel> {
+    /// Apply one native frame, returning the channel a `resync` must be requested for.
+    ///
+    /// Everything it touches is bounded: one book per channel, one sequence number per
+    /// channel, and a trade-id set that is rebuilt (never emptied) once it grows past
+    /// [`MAX_TRACKED_TRADES`], so a long session cannot reprint the tape.
+    pub(crate) fn handle(
+        &mut self,
+        frame: native::FeedFrame,
+        ctx: &PollContext,
+    ) -> Option<FeedChannel> {
         let data = match frame {
-            FeedFrame::Control(ControlFrame::Error(message)) => {
+            native::FeedFrame::Control(native::ControlFrame::Error(message)) => {
                 warn!("feed {}: server reported an error: {message}", self.id);
                 return None;
             }
-            FeedFrame::Control(ControlFrame::Hello) => {
+            native::FeedFrame::Control(native::ControlFrame::Hello) => {
                 debug!("feed {}: hello", self.id);
                 return None;
             }
-            FeedFrame::Control(ControlFrame::Ack) => return None,
-            FeedFrame::Control(ControlFrame::Pong) => return None,
-            FeedFrame::Data(data) => data,
+            native::FeedFrame::Control(native::ControlFrame::Ack) => return None,
+            native::FeedFrame::Control(native::ControlFrame::Pong) => return None,
+            native::FeedFrame::Data(data) => data,
         };
 
         // Gap check, with the gateway's rule: a delta that skips a sequence number
@@ -639,85 +249,87 @@ impl FeedState {
             self.awaiting_snapshot.remove(&data.channel);
         }
 
+        // The pane's identity and clock, in the one shape every decoder takes.
+        let identity = DecodeCtx::new(
+            &ctx.config.exchange,
+            &ctx.config.symbol,
+            &ctx.config.timeframe,
+        );
+
         match data.channel {
             FeedChannel::Ticker => {
-                for tick in decode_ticks(&data.body, &ctx.config) {
-                    if !matches_pane(&ctx.config, &tick.exchange, &tick.symbol) {
+                for tick in native::ticks(&data.body, &identity) {
+                    if !normalize::matches_pane(&identity, &tick.exchange, &tick.symbol) {
                         continue;
                     }
-                    publish_tick(ctx, adopt_identity(tick, &ctx.config));
+                    normalize::publish_tick(ctx, normalize::adopt_identity(tick, &identity));
                 }
                 None
             }
             FeedChannel::Trades => {
-                let mut fresh: Vec<UnifiedTick> = Vec::new();
-                let mut batch_keys: Vec<String> = Vec::new();
-                for tick in decode_ticks(&data.body, &ctx.config) {
-                    if !matches_pane(&ctx.config, &tick.exchange, &tick.symbol) {
-                        continue;
-                    }
-                    let tick = adopt_identity(tick, &ctx.config);
-                    let key = local_feed::trade_key(&tick);
-                    if self.trade_keys.insert(key.clone()) {
-                        fresh.push(tick);
-                    }
-                    batch_keys.push(key);
-                }
-                if self.trade_keys.len() > MAX_TRACKED_TRADES {
-                    // Rebuild from this batch, never clear: the next frame overlaps it.
-                    self.trade_keys.clear();
-                    self.trade_keys.extend(batch_keys);
-                }
-                if !fresh.is_empty() {
-                    if let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock() {
-                        for tick in &fresh {
-                            store.set_mark_price(&tick.symbol, tick.price);
-                        }
-                    }
-                    for tick in fresh {
-                        let _ = ctx.trade_tx.send(Arc::new(tick));
-                    }
-                }
+                let ticks: Vec<MarketEvent> = native::ticks(&data.body, &identity)
+                    .into_iter()
+                    .filter(|tick| normalize::matches_pane(&identity, &tick.exchange, &tick.symbol))
+                    .map(|tick| MarketEvent::Trade(normalize::adopt_identity(tick, &identity)))
+                    .collect();
+                self.publish_events(ticks, ctx);
                 None
             }
             FeedChannel::Orderbook => {
-                let Some(update) = decode_book_update(&data.body, &ctx.config, !data.snapshot)
+                let Some(update) = native::book_update(&data.body, &identity, !data.snapshot)
                 else {
                     debug!("feed {}: dropping an unusable order book body", self.id);
                     return None;
                 };
-                if !matches_pane(&ctx.config, &update.exchange, &update.symbol) {
+                if !normalize::matches_pane(&identity, &update.exchange, &update.symbol) {
                     // Another pair's book on a multiplexed feed: not this pane's.
                     return None;
                 }
-                let update = BookUpdate {
+                let update = native::BookUpdate {
                     exchange: ctx.config.exchange.clone(),
                     symbol: ctx.config.symbol.clone(),
                     ..update
                 };
-                let book = if data.snapshot {
-                    book_from_update(&update)
+                // Snapshot replaces, delta merges into the book this stream built.
+                let (mut bids, mut asks) = if data.snapshot {
+                    (update.bids.clone(), update.asks.clone())
                 } else {
-                    let mut book = self.books.remove(&data.channel).unwrap_or_else(|| {
-                        book_from_update(&BookUpdate {
-                            bids: Vec::new(),
-                            asks: Vec::new(),
-                            ..update.clone()
-                        })
+                    let stored = self.books.remove(&data.channel).unwrap_or_else(|| {
+                        OrderBook::new(
+                            update.exchange.clone(),
+                            update.symbol.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                            update.timestamp_ms,
+                        )
                     });
-                    apply_book_delta(&mut book, &update);
-                    book
+                    (stored.bids, stored.asks)
                 };
-                if book.bids.is_empty() && book.asks.is_empty() {
+                if !data.snapshot {
+                    sanitize::merge_levels(&mut bids, &update.bids);
+                    sanitize::merge_levels(&mut asks, &update.asks);
+                }
+                if bids.is_empty() && asks.is_empty() {
                     debug!("feed {}: dropping an empty order book", self.id);
                     return None;
                 }
+                let Some(book) = sanitize::book(
+                    &update.exchange,
+                    &update.symbol,
+                    bids,
+                    asks,
+                    update.timestamp_ms,
+                    update.nonce,
+                ) else {
+                    debug!("feed {}: dropping an empty order book", self.id);
+                    return None;
+                };
                 self.books.insert(data.channel, book.clone());
-                publish_book(ctx, book);
+                normalize::publish_book(ctx, book);
                 None
             }
             FeedChannel::Ohlcv => {
-                let candles = decode_candles(&data.body);
+                let candles = native::candles(&data.body);
                 if candles.is_empty() {
                     debug!(
                         "feed {}: dropping a candle body with no usable candle",
@@ -725,61 +337,41 @@ impl FeedState {
                     );
                     return None;
                 }
-                publish_candles(ctx, candles);
+                normalize::publish_candles(ctx, candles);
                 None
             }
         }
     }
-}
 
-/// Publish a tick to a pane's channels, cache and trade desk.
-///
-/// Shared by every push source (`pro_stream`'s sockets use it too) so a tick that
-/// arrives over a socket and one that arrives in a custom-feed frame land exactly the
-/// same way: replay cache, mark price, broadcast.
-pub(crate) fn publish_tick(ctx: &PollContext, tick: UnifiedTick) {
-    let tick = Arc::new(tick);
-    if let Ok(mut cache) = ctx.last_tick.lock() {
-        *cache = Some(Arc::clone(&tick));
-    }
-    if let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock() {
-        store.set_mark_price(&tick.symbol, tick.price);
-    }
-    let _ = ctx.tick_tx.send(tick);
-}
-
-/// Publish a book snapshot (cache, mid-price rule, broadcast).
-pub(crate) fn publish_book(ctx: &PollContext, book: OrderBook) {
-    let book = Arc::new(book);
-    if let Ok(mut cache) = ctx.last_book.lock() {
-        *cache = Some(Arc::clone(&book));
-    }
-    if let Some(mid) = book.mid_price()
-        && let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock()
-        && store.get_mark_price(&book.symbol).is_none()
-    {
-        store.set_mark_price(&book.symbol, mid);
-    }
-    if ctx.ob_tx.receiver_count() > 0 {
-        let _ = ctx.ob_tx.send(book);
-    }
-}
-
-/// Publish candles: merge into the chart's replay cache and broadcast the batch.
-pub(crate) fn publish_candles(ctx: &PollContext, candles: Vec<OhlcvCandle>) {
-    // Merge into the replay cache so a chart pane that attaches later still gets the
-    // history the feed already delivered.
-    if let Ok(mut cache) = ctx.history.lock() {
-        let mut merged = cache.take().map(|arc| (*arc).clone()).unwrap_or_default();
-        crate::data::local_market::merge_candles(&mut merged, &candles);
-        if merged.len() > MAX_CACHED_CANDLES {
-            let excess = merged.len() - MAX_CACHED_CANDLES;
-            merged.drain(..excess);
+    /// Apply already-decoded events from a vendor format.
+    ///
+    /// The tape's de-duplication is the one piece of state a decoder cannot own (it
+    /// needs to have seen earlier frames), so it stays here and applies to every
+    /// format: a vendor that re-sends an overlapping window prints each fill once.
+    pub(crate) fn publish_events(&mut self, events: Vec<MarketEvent>, ctx: &PollContext) {
+        if events.is_empty() {
+            return;
         }
-        *cache = Some(Arc::new(merged));
-    }
-    if ctx.ohlcv_tx.receiver_count() > 0 {
-        let _ = ctx.ohlcv_tx.send(Arc::new(candles));
+        let mut fresh: Vec<MarketEvent> = Vec::with_capacity(events.len());
+        let mut batch_keys: Vec<String> = Vec::new();
+        for event in events {
+            match event {
+                MarketEvent::Trade(tick) => {
+                    let key = local_feed::trade_key(&tick);
+                    if self.trade_keys.insert(key.clone()) {
+                        fresh.push(MarketEvent::Trade(tick));
+                    }
+                    batch_keys.push(key);
+                }
+                other => fresh.push(other),
+            }
+        }
+        if self.trade_keys.len() > MAX_TRACKED_TRADES {
+            // Rebuild from this batch, never clear: the next frame overlaps it.
+            self.trade_keys.clear();
+            self.trade_keys.extend(batch_keys);
+        }
+        normalize::publish(fresh, ctx);
     }
 }
 
@@ -858,29 +450,6 @@ fn channel_limit(config: &BridgeConfig, channel: FeedChannel) -> u32 {
     }
 }
 
-fn subscription_frame(config: &BridgeConfig, channel: FeedChannel) -> Value {
-    serde_json::json!({
-        "op": "sub",
-        "channel": channel.as_str(),
-        "exchange": config.exchange,
-        "symbol": config.symbol,
-        "timeframe": config.timeframe,
-        "limit": channel_limit(config, channel),
-    })
-}
-
-fn resync_frame(channel: FeedChannel) -> Value {
-    serde_json::json!({"op": "resync", "channel": channel.as_str()})
-}
-
-fn hello_frame() -> Value {
-    serde_json::json!({
-        "op": "hello",
-        "client": "finter",
-        "version": env!("CARGO_PKG_VERSION"),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // WebSocket provider
 // ---------------------------------------------------------------------------
@@ -940,16 +509,19 @@ async fn ws_session(
     }
 
     let (mut socket, _) = connect_async(request).await?;
-    socket
-        .send(Message::Text(hello_frame().to_string()))
-        .await?;
-    for channel in subscriptions(&ctx.config, spec) {
+    // The greeting belongs to FinTer's own protocol: a vendor socket would see an
+    // `{"op":"hello"}` it never asked for, so only a native feed gets one.
+    if spec.format == PayloadFormat::Native {
         socket
-            .send(Message::Text(
-                subscription_frame(&ctx.config, channel).to_string(),
-            ))
+            .send(Message::Text(native::hello_frame().to_string()))
             .await?;
     }
+    for channel in subscriptions(&ctx.config, spec) {
+        for frame in subscribe_frames(ctx, spec, channel) {
+            socket.send(Message::Text(frame.to_string())).await?;
+        }
+    }
+    let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
 
     let mut state = FeedState::new(&spec.id);
     let mut last_frame = Instant::now();
@@ -976,11 +548,37 @@ async fn ws_session(
             message = socket.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     last_frame = Instant::now();
-                    let Some(frame) = parse_frame_text(&text) else { continue };
-                    if let Some(channel) = state.handle(frame, ctx) {
-                        let _ = socket
-                            .send(Message::Text(resync_frame(channel).to_string()))
-                            .await;
+                    let Some(value) = frame_value(&text) else { continue };
+                    let resync = if spec.format == PayloadFormat::Native {
+                        match native::parse_frame(&value) {
+                            Some(frame) => state.handle(frame, ctx),
+                            None => None,
+                        }
+                    } else {
+                        let decode = decode_ctx(
+                            &ctx.config,
+                            spec,
+                            &vendor_symbol,
+                            0,
+                            units::now_ms(),
+                        );
+                        match normalize::decode_ws(spec.format, &value, &decode) {
+                            Ok(events) => {
+                                state.publish_events(events, ctx);
+                                None
+                            }
+                            Err(err) => {
+                                // A frame this format cannot read is a feed problem,
+                                // not a transport one: name it once per frame.
+                                debug!("feed {}: {err}", spec.id);
+                                None
+                            }
+                        }
+                    };
+                    if let Some(channel) = resync {
+                        for frame in resubscribe_frames(ctx, spec, channel) {
+                            let _ = socket.send(Message::Text(frame.to_string())).await;
+                        }
                     }
                 }
                 Some(Ok(Message::Ping(payload))) => {
@@ -1052,6 +650,9 @@ async fn rest_channel_loop(
     let interval = spec.interval_for(channel);
     let mut state = FeedState::new(&spec.id);
     let mut attempts: u32 = 0;
+    let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
+    // The vendor's word for this window: `{"1m":"1"}` when the feed declares one.
+    let vendor_timeframe = spec.vendor_timeframe(&ctx.config.timeframe).to_string();
 
     loop {
         if cancel.is_cancelled() {
@@ -1060,18 +661,19 @@ async fn rest_channel_loop(
         let vars = feed_sources::TemplateVars {
             exchange: &ctx.config.exchange,
             symbol: &ctx.config.symbol,
-            timeframe: &ctx.config.timeframe,
+            timeframe: &vendor_timeframe,
             limit: channel_limit(&ctx.config, channel),
+            apikey: spec.apikey(),
         };
         let url = feed_sources::expand_template(&template, &vars);
         match fetch_json(&client, &spec, &url).await {
-            Ok(value) => {
+            Ok(value) if spec.format == PayloadFormat::Native => {
                 attempts = 0;
                 // Accept the envelope or a bare body; a bare body is the channel's
                 // shape, which is what most simple endpoints return.
-                let frames = match parse_frame(&value) {
+                let frames = match native::parse_frame(&value) {
                     Some(frame) => vec![frame],
-                    None => vec![FeedFrame::Data(FeedData {
+                    None => vec![native::FeedFrame::Data(native::FeedData {
                         channel,
                         seq: None,
                         snapshot: true,
@@ -1080,6 +682,24 @@ async fn rest_channel_loop(
                 };
                 for frame in frames {
                     state.handle(frame, &ctx);
+                }
+            }
+            Ok(value) => {
+                attempts = 0;
+                let decode = decode_ctx(
+                    &ctx.config,
+                    &spec,
+                    &vendor_symbol,
+                    channel_limit(&ctx.config, channel),
+                    units::now_ms(),
+                );
+                match normalize::decode_rest(spec.format, channel, &value, &decode) {
+                    Ok(events) => state.publish_events(events, &ctx),
+                    Err(err) => debug!(
+                        "feed {}: {} poll decoded nothing: {err}",
+                        spec.id,
+                        channel.as_str()
+                    ),
                 }
             }
             Err(err) => {
@@ -1128,6 +748,67 @@ async fn fetch_json(client: &reqwest::Client, spec: &FeedSpec, url: &str) -> any
 // History and snapshot entry points used by the bridge
 // ---------------------------------------------------------------------------
 
+/// Candles from one REST body, whatever format the feed speaks.
+fn decode_history(spec: &FeedSpec, config: &BridgeConfig, value: &Value) -> Vec<OhlcvCandle> {
+    if spec.format == PayloadFormat::Native {
+        // Native accepts the envelope or a bare body, exactly as before.
+        let body = match native::parse_frame(value) {
+            Some(native::FeedFrame::Data(data)) => data.body,
+            _ => value.clone(),
+        };
+        return native::candles(&body);
+    }
+    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let decode = decode_ctx(
+        config,
+        spec,
+        &vendor_symbol,
+        config.ohlcv_limit.clamp(1, 5_000),
+        units::now_ms(),
+    );
+    match normalize::decode_rest(spec.format, FeedChannel::Ohlcv, value, &decode) {
+        Ok(events) => events
+            .into_iter()
+            .find_map(|event| match event {
+                MarketEvent::Candles(candles) => Some(candles),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        Err(err) => {
+            debug!("feed {}: history did not decode: {err}", spec.id);
+            Vec::new()
+        }
+    }
+}
+
+/// One ticker tick from one REST body, whatever format the feed speaks.
+fn decode_snapshot_tick(
+    spec: &FeedSpec,
+    config: &BridgeConfig,
+    value: &Value,
+) -> Option<UnifiedTick> {
+    if spec.format == PayloadFormat::Native {
+        let body = match native::parse_frame(value) {
+            Some(native::FeedFrame::Data(data)) => data.body,
+            _ => value.clone(),
+        };
+        let identity = DecodeCtx::new(&config.exchange, &config.symbol, &config.timeframe);
+        return native::ticks(&body, &identity).into_iter().next();
+    }
+    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let decode = decode_ctx(config, spec, &vendor_symbol, 1, units::now_ms());
+    match normalize::decode_rest(spec.format, FeedChannel::Ticker, value, &decode) {
+        Ok(events) => events.into_iter().find_map(|event| match event {
+            MarketEvent::Ticker(tick) => Some(tick),
+            _ => None,
+        }),
+        Err(err) => {
+            debug!("feed {}: ticker snapshot did not decode: {err}", spec.id);
+            None
+        }
+    }
+}
+
 /// Candle history from a feed's `rest.ohlcv` template.
 ///
 /// A socket-only feed has no history endpoint; the error says exactly which knob to
@@ -1144,20 +825,18 @@ pub(crate) async fn fetch_history(
             spec.id
         );
     };
+    let vendor_timeframe = spec.vendor_timeframe(&config.timeframe).to_string();
     let vars = feed_sources::TemplateVars {
         exchange: &config.exchange,
         symbol: &config.symbol,
-        timeframe: &config.timeframe,
+        timeframe: &vendor_timeframe,
         limit: config.ohlcv_limit.clamp(1, 5_000),
+        apikey: spec.apikey(),
     };
     let url = feed_sources::expand_template(template, &vars);
     let client = reqwest::Client::new();
     let value = fetch_json(&client, spec, &url).await?;
-    let body = match parse_frame(&value) {
-        Some(FeedFrame::Data(data)) => data.body,
-        _ => value,
-    };
-    let mut candles = decode_candles(&body);
+    let mut candles = decode_history(spec, config, &value);
     if let Some(until) = until {
         candles.retain(|candle| candle.timestamp < until);
     }
@@ -1182,22 +861,18 @@ pub(crate) async fn fetch_ticker(spec: &FeedSpec, config: &BridgeConfig) -> Opti
         );
         return None;
     };
+    let vendor_timeframe = spec.vendor_timeframe(&config.timeframe).to_string();
     let vars = feed_sources::TemplateVars {
         exchange: &config.exchange,
         symbol: &config.symbol,
-        timeframe: &config.timeframe,
+        timeframe: &vendor_timeframe,
         limit: 1,
+        apikey: spec.apikey(),
     };
     let url = feed_sources::expand_template(template, &vars);
     let client = reqwest::Client::new();
     match fetch_json(&client, spec, &url).await {
-        Ok(value) => {
-            let body = match parse_frame(&value) {
-                Some(FeedFrame::Data(data)) => data.body,
-                _ => value,
-            };
-            decode_ticks(&body, config).into_iter().next()
-        }
+        Ok(value) => decode_snapshot_tick(spec, config, &value),
         Err(err) => {
             warn!("feed {}: ticker snapshot failed: {err}", spec.id);
             None
@@ -1214,13 +889,16 @@ mod tests {
     use super::*;
     use crate::data::bridge::BridgeConfig;
     use crate::data::tick::TradeSide;
+    use std::sync::Arc;
     use tokio::sync::broadcast;
 
     fn config() -> BridgeConfig {
         let mut config = BridgeConfig::default_dev("binance", "BTC/USDT");
-        // Pin every fixture to the gateway route so no test can drift into a live
-        // fetch if the default `Auto` resolution ever changes again.
-        config.source = crate::data::local_market::MarketSource::Gateway;
+        // Pin every fixture to the venue route: these tests decode and publish frames
+        // and never dispatch on the source, so pinning only keeps them independent of
+        // whatever `FINTER_MARKET_SOURCE` (or another test) left in the process-wide
+        // preference.
+        config.source = crate::data::local_market::MarketSource::Local;
         config
     }
 
@@ -1257,321 +935,8 @@ mod tests {
         }
     }
 
-    fn frame(json: &str) -> FeedFrame {
-        parse_frame(&serde_json::from_str(json).expect("json")).expect("frame")
-    }
-
-    // -- envelope ---------------------------------------------------------
-
-    #[test]
-    fn control_frames_parse() {
-        assert!(matches!(
-            frame(r#"{"op":"hello"}"#),
-            FeedFrame::Control(ControlFrame::Hello)
-        ));
-        assert!(matches!(
-            frame(r#"{"op":"ack"}"#),
-            FeedFrame::Control(ControlFrame::Ack)
-        ));
-        assert!(matches!(
-            frame(r#"{"op":"pong"}"#),
-            FeedFrame::Control(ControlFrame::Pong)
-        ));
-        match frame(r#"{"op":"error","message":"bad token"}"#) {
-            FeedFrame::Control(ControlFrame::Error(message)) => assert_eq!(message, "bad token"),
-            other => panic!("expected an error frame, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn type_is_accepted_in_place_of_op() {
-        let parsed = frame(r#"{"type":"data","channel":"ticker","data":{"price":47000.5}}"#);
-        match parsed {
-            FeedFrame::Data(data) => {
-                assert_eq!(data.channel, FeedChannel::Ticker);
-                assert!(data.snapshot, "an unqualified body is a complete value");
-            }
-            other => panic!("expected data, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn snapshot_and_delta_keys_select_the_semantics() {
-        let snapshot = frame(r#"{"op":"data","channel":"orderbook","snapshot":{"bids":[]}}"#);
-        let delta = frame(r#"{"op":"data","channel":"orderbook","delta":{"bids":[]}}"#);
-        match (snapshot, delta) {
-            (FeedFrame::Data(a), FeedFrame::Data(b)) => {
-                assert!(a.snapshot);
-                assert!(!b.snapshot);
-            }
-            other => panic!("expected two data frames, got {other:?}"),
-        }
-
-        // Gateway-style op names work too.
-        let op_snapshot = frame(r#"{"op":"snapshot","channel":"trades","data":[]}"#);
-        let op_delta = frame(r#"{"op":"delta","channel":"trades","data":[]}"#);
-        match (op_snapshot, op_delta) {
-            (FeedFrame::Data(a), FeedFrame::Data(b)) => {
-                assert!(a.snapshot);
-                assert!(!b.snapshot);
-            }
-            other => panic!("expected two data frames, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_channels_and_ops_are_dropped() {
-        assert!(
-            parse_frame(&serde_json::json!({"op":"data","channel":"news","data":{}})).is_none(),
-            "an unknown channel must not be guessed"
-        );
-        assert!(
-            parse_frame(&serde_json::json!({"op":"funding","data":{}})).is_none(),
-            "an unknown op must not be interpreted"
-        );
-        assert!(
-            parse_frame(&serde_json::json!({"op":"data","channel":"ticker"})).is_none(),
-            "a frame without a body is empty"
-        );
-    }
-
-    #[test]
-    fn a_channel_may_be_inferred_from_the_body() {
-        let book = parse_frame(&serde_json::json!({"op":"data","data":{"bids":[],"asks":[]}}));
-        let candles =
-            parse_frame(&serde_json::json!({"op":"data","data":[{"open":1.0,"high":1.0}]}));
-        let tick = parse_frame(&serde_json::json!({"op":"data","data":{"price":1.0}}));
-        match book {
-            Some(FeedFrame::Data(data)) => assert_eq!(data.channel, FeedChannel::Orderbook),
-            other => panic!("expected a book frame, got {other:?}"),
-        }
-        match candles {
-            Some(FeedFrame::Data(data)) => assert_eq!(data.channel, FeedChannel::Ohlcv),
-            other => panic!("expected a candle frame, got {other:?}"),
-        }
-        match tick {
-            Some(FeedFrame::Data(data)) => assert_eq!(data.channel, FeedChannel::Ticker),
-            other => panic!("expected a tick frame, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn oversized_and_invalid_frames_are_refused() {
-        let huge = "x".repeat(MAX_FRAME_BYTES + 1);
-        assert!(parse_frame_text(&huge).is_none());
-        assert!(parse_frame_text("not json").is_none());
-        assert!(parse_frame_text("[]").is_none());
-    }
-
-    // -- ticks ------------------------------------------------------------
-
-    #[test]
-    fn a_tick_body_matches_the_documented_shape() {
-        let body = serde_json::json!({
-            "exchange": "binance",
-            "symbol": "BTC/USDT",
-            "price": 47000.5,
-            "amount": 0.12,
-            "side": "buy",
-            "timestamp_ms": 1_796_739_000_000i64,
-            "trade_id": "12345",
-            "change_24h_percent": 1.2,
-            "quote_volume_24h": 500000.0,
-            "open_24h": 46500.0,
-            "high_24h": 47200.0,
-            "low_24h": 46100.0
-        });
-        let ticks = decode_ticks(&body, &config());
-        assert_eq!(ticks.len(), 1);
-        let tick = &ticks[0];
-        assert_eq!(tick.exchange, "binance");
-        assert_eq!(tick.symbol, "BTC/USDT");
-        assert_eq!(tick.price, 47000.5);
-        assert_eq!(tick.amount, 0.12);
-        assert_eq!(tick.side, TradeSide::Buy);
-        assert_eq!(tick.timestamp_ms, 1_796_739_000_000);
-        assert_eq!(tick.trade_id.as_deref(), Some("12345"));
-        assert_eq!(tick.change_24h_percent, Some(1.2));
-    }
-
-    #[test]
-    fn a_tick_without_identity_is_labelled_from_the_pane() {
-        let body = serde_json::json!({"price": 47000.5, "amount": 1.0});
-        let ticks = decode_ticks(&body, &config());
-        assert_eq!(ticks.len(), 1);
-        assert_eq!(ticks[0].exchange, "binance");
-        assert_eq!(ticks[0].symbol, "BTC/USDT");
-        assert_eq!(
-            ticks[0].side,
-            TradeSide::Unknown,
-            "a missing side is unknown"
-        );
-        assert!(ticks[0].timestamp_ms > 0, "a missing stamp becomes now");
-    }
-
-    #[test]
-    fn tick_numbers_are_validated() {
-        let config = config();
-        for body in [
-            serde_json::json!({"price": 0.0, "amount": 1.0}),
-            serde_json::json!({"price": -1.0, "amount": 1.0}),
-            serde_json::json!({"price": f64::NAN, "amount": 1.0}),
-            serde_json::json!({"price": 1.0, "amount": -0.5}),
-            serde_json::json!({"price": 1.0, "amount": f64::INFINITY}),
-            // No price at all.
-            serde_json::json!({"amount": 1.0}),
-        ] {
-            assert!(
-                decode_ticks(&body, &config).is_empty(),
-                "untrusted numbers must be refused: {body}"
-            );
-        }
-        // An absurd timestamp is clamped to now rather than trusted.
-        let tick = decode_ticks(
-            &serde_json::json!({"price": 1.0, "amount": 1.0, "timestamp_ms": -5}),
-            &config,
-        );
-        assert_eq!(tick.len(), 1);
-        assert!(tick[0].timestamp_ms > 0);
-    }
-
-    #[test]
-    fn arrays_of_ticks_are_capped() {
-        let body = Value::Array(
-            (0..MAX_TICKS_PER_FRAME + 50)
-                .map(|index| serde_json::json!({"price": 1.0 + index as f64, "amount": 1.0}))
-                .collect(),
-        );
-        assert_eq!(decode_ticks(&body, &config()).len(), MAX_TICKS_PER_FRAME);
-    }
-
-    // -- books ------------------------------------------------------------
-
-    #[test]
-    fn a_book_snapshot_is_sorted_and_validated() {
-        let body = serde_json::json!({
-            "bids": [
-                {"price": 100.0, "quantity": 1.0},
-                {"price": 0.0, "quantity": 1.0},
-                {"price": 102.0, "quantity": 2.0},
-                {"price": 101.0, "quantity": 0.0},
-                {"price": 99.0, "quantity": -1.0}
-            ],
-            "asks": [
-                {"price": 105.0, "quantity": 1.0},
-                {"price": 103.0, "quantity": 2.0}
-            ],
-            "timestamp_ms": 1_796_739_000_000i64,
-            "nonce": 42
-        });
-        let update = decode_book_update(&body, &config(), false).expect("update");
-        let book = book_from_update(&update);
-        assert_eq!(
-            book.bids
-                .iter()
-                .map(|level| level.price)
-                .collect::<Vec<_>>(),
-            vec![102.0, 100.0]
-        );
-        assert_eq!(
-            book.asks
-                .iter()
-                .map(|level| level.price)
-                .collect::<Vec<_>>(),
-            vec![103.0, 105.0]
-        );
-        assert_eq!(book.nonce, Some(42));
-        assert_eq!(book.best_bid(), Some(102.0));
-    }
-
-    #[test]
-    fn a_snapshot_replaces_and_a_delta_merges() {
-        let config = config();
-        let snapshot = decode_book_update(
-            &serde_json::json!({
-                "bids": [{"price": 100.0, "quantity": 1.0}, {"price": 99.0, "quantity": 1.0}],
-                "asks": [{"price": 101.0, "quantity": 1.0}]
-            }),
-            &config,
-            false,
-        )
-        .expect("snapshot");
-        let mut book = book_from_update(&snapshot);
-        let before = book.clone();
-
-        let delta = decode_book_update(
-            &serde_json::json!({
-                "bids": [{"price": 100.0, "quantity": 5.0}, {"price": 98.0, "quantity": 2.0}],
-                "asks": [{"price": 101.0, "quantity": 0.0}]
-            }),
-            &config,
-            true,
-        )
-        .expect("delta");
-        apply_book_delta(&mut book, &delta);
-
-        // 100.0 was updated in place, 98.0 added, 99.0 kept, 101.0 deleted.
-        assert_eq!(book.bids.len(), 3);
-        assert_eq!(book.bids[0].price, 100.0);
-        assert_eq!(book.bids[0].quantity, 5.0);
-        assert!(book.asks.is_empty(), "a zero quantity deletes a level");
-        // The snapshot itself was untouched.
-        assert_eq!(before.asks.len(), 1);
-    }
-
-    #[test]
-    fn book_levels_are_capped_per_side() {
-        let bids: Vec<Value> = (1..=(MAX_LEVELS_PER_SIDE as i32 + 100))
-            .map(|index| serde_json::json!({"price": index as f64, "quantity": 1.0}))
-            .collect();
-        let body = serde_json::json!({ "bids": bids, "asks": [] });
-        let update = decode_book_update(&body, &config(), false).expect("update");
-        assert_eq!(update.bids.len(), MAX_LEVELS_PER_SIDE);
-    }
-
-    // -- candles ----------------------------------------------------------
-
-    #[test]
-    fn candles_decode_from_an_object_and_an_array() {
-        let single = serde_json::json!({
-            "timestamp": 1_796_739_000_000i64,
-            "open": 100.0, "high": 110.0, "low": 90.0, "close": 105.0, "volume": 12.5
-        });
-        let many = serde_json::json!([
-            {"timestamp": 1_796_739_000_000i64, "open": 100.0, "high": 110.0, "low": 90.0,
-             "close": 105.0, "volume": 12.5},
-            {"timestamp": 1_796_738_940_000i64, "open": 99.0, "high": 101.0, "low": 98.0,
-             "close": 100.0, "volume": 3.0}
-        ]);
-        assert_eq!(decode_candles(&single).len(), 1);
-        let candles = decode_candles(&many);
-        assert_eq!(candles.len(), 2);
-        // Sorted oldest-first, because the chart assumes it.
-        assert_eq!(candles[0].timestamp, 1_796_738_940_000);
-        assert_eq!(candles[1].timestamp, 1_796_739_000_000);
-    }
-
-    #[test]
-    fn an_iso_timestamp_is_accepted() {
-        let candles = decode_candles(&serde_json::json!({
-            "timestamp": "2026-12-08T13:30:00.000Z",
-            "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 1.0
-        }));
-        assert_eq!(candles.len(), 1);
-        assert!(candles[0].timestamp > 1_700_000_000_000);
-    }
-
-    #[test]
-    fn broken_candles_are_dropped() {
-        let body = serde_json::json!([
-            {"timestamp": 1_796_739_000_000i64, "open": 0.0, "high": 1.0, "low": 1.0,
-             "close": 1.0, "volume": 1.0},
-            {"timestamp": 1_796_739_000_000i64, "open": 1.0, "high": 1.0, "low": 1.0,
-             "close": 1.0, "volume": -1.0},
-            {"timestamp": 0, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0},
-            {"open": 1.0}
-        ]);
-        assert!(decode_candles(&body).is_empty());
+    fn frame(json: &str) -> native::FeedFrame {
+        native::parse_frame(&serde_json::from_str(json).expect("json")).expect("frame")
     }
 
     // -- state: routing, gaps, resync --------------------------------------
@@ -1660,6 +1025,29 @@ mod tests {
     }
 
     #[test]
+    fn a_vendor_feed_gets_the_same_tape_deduplication() {
+        let mut harness = context();
+        let mut state = FeedState::new("test-feed");
+        let events = || {
+            vec![MarketEvent::Trade(UnifiedTick::new(
+                "binance",
+                "BTC/USDT",
+                47_000.0,
+                1.0,
+                TradeSide::Buy,
+                1_796_739_000_000,
+            ))]
+        };
+        state.publish_events(events(), &harness.ctx);
+        assert_eq!(harness.trade_rx.try_recv().expect("first").price, 47_000.0);
+        state.publish_events(events(), &harness.ctx);
+        assert!(
+            harness.trade_rx.try_recv().is_err(),
+            "a decoded fill arriving twice prints once"
+        );
+    }
+
+    #[test]
     fn a_sequence_gap_asks_for_a_resync_and_holds_deltas() {
         let mut harness = context();
         let mut state = FeedState::new("test-feed");
@@ -1729,6 +1117,37 @@ mod tests {
         assert_eq!(book.best_bid(), Some(98.0));
     }
 
+    #[test]
+    fn a_delta_merges_into_the_book_the_stream_built() {
+        let mut harness = context();
+        let mut state = FeedState::new("test-feed");
+        state.handle(
+            frame(
+                r#"{"op":"snapshot","channel":"orderbook","data":{
+                    "bids":[{"price":100.0,"quantity":1.0},{"price":99.0,"quantity":1.0}],
+                    "asks":[{"price":101.0,"quantity":1.0}]}}"#,
+            ),
+            &harness.ctx,
+        );
+        assert!(harness.book_rx.try_recv().is_ok());
+        state.handle(
+            frame(
+                r#"{"op":"delta","channel":"orderbook","data":{
+                    "bids":[{"price":100.0,"quantity":5.0},{"price":98.0,"quantity":2.0}],
+                    "asks":[{"price":101.0,"quantity":0.0}]}}"#,
+            ),
+            &harness.ctx,
+        );
+        let book = harness.book_rx.try_recv().expect("book");
+        assert_eq!(book.bids.len(), 3, "99.0 kept, 98.0 added");
+        assert_eq!(book.bids[0].price, 100.0);
+        assert_eq!(
+            book.bids[0].quantity, 5.0,
+            "the update replaced it in place"
+        );
+        assert!(book.asks.is_empty(), "a zero quantity deletes a level");
+    }
+
     // -- binding ----------------------------------------------------------
 
     #[test]
@@ -1759,17 +1178,51 @@ mod tests {
     }
 
     #[test]
-    fn subscription_frames_carry_the_pane_knobs() {
-        let config = config();
-        let frame = subscription_frame(&config, FeedChannel::Orderbook);
-        assert_eq!(frame["op"], "sub");
-        assert_eq!(frame["channel"], "orderbook");
-        assert_eq!(frame["exchange"], "binance");
-        assert_eq!(frame["symbol"], "BTC/USDT");
-        assert_eq!(frame["timeframe"], "1m");
-        assert_eq!(frame["limit"], serde_json::json!(20));
-        assert_eq!(resync_frame(FeedChannel::Trades)["op"], "resync");
-        assert_eq!(hello_frame()["client"], "finter");
+    fn a_native_feed_is_subscribed_in_finters_own_protocol() {
+        let harness = context();
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"native","kind":"ws","url":"wss://a.example/x",
+                 "channels":["ticker","orderbook"]}]}"#,
+        );
+        let spec = registry.get("native").expect("feed");
+        let frames = subscribe_frames(&harness.ctx, spec, FeedChannel::Orderbook);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["op"], "sub");
+        assert_eq!(frames[0]["channel"], "orderbook");
+        assert_eq!(frames[0]["symbol"], "BTC/USDT");
+        assert_eq!(frames[0]["limit"], serde_json::json!(20));
+    }
+
+    #[test]
+    fn a_vendor_feed_never_receives_finters_subscribe_frame() {
+        let harness = context();
+        // A Polygon socket gets its own auth/subscribe handshake, not `{"op":"sub"}`.
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly","kind":"ws","format":"polygon","url":"wss://a.example/x",
+                 "channels":["trades"],"headers":{"apikey":"secret-key"}}]}"#,
+        );
+        let spec = registry.get("poly").expect("feed");
+        let frames = subscribe_frames(&harness.ctx, spec, FeedChannel::Trades);
+        assert_eq!(frames[0]["action"], "auth");
+        assert_eq!(frames[1]["action"], "subscribe");
+        assert!(
+            frames.iter().all(|frame| frame.get("op").is_none()),
+            "a vendor must never see FinTer's op vocabulary"
+        );
+        // And a resync re-sends the vendor's own frame, not a native one.
+        let resync = resubscribe_frames(&harness.ctx, spec, FeedChannel::Trades);
+        assert!(resync.iter().all(|frame| frame.get("op").is_none()));
+    }
+
+    #[test]
+    fn a_mapped_feed_sends_nothing_on_connect() {
+        let harness = context();
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"vx","kind":"ws","format":"mapped","url":"wss://a.example/x",
+                 "channels":["trades"],"mapping":{"rows":"data"}}]}"#,
+        );
+        let spec = registry.get("vx").expect("feed");
+        assert!(subscribe_frames(&harness.ctx, spec, FeedChannel::Trades).is_empty());
     }
 
     #[test]
@@ -1810,13 +1263,14 @@ mod tests {
     #[test]
     fn the_pane_identity_rule_accepts_separator_variants_only() {
         let config = config();
-        assert!(matches_pane(&config, "binance", "BTC/USDT"));
-        assert!(matches_pane(&config, "BINANCE", "btc-usdt"));
-        assert!(matches_pane(&config, "binance", "BTCUSDT"));
+        let identity = DecodeCtx::new(&config.exchange, &config.symbol, &config.timeframe);
+        assert!(normalize::matches_pane(&identity, "binance", "BTC/USDT"));
+        assert!(normalize::matches_pane(&identity, "BINANCE", "btc-usdt"));
+        assert!(normalize::matches_pane(&identity, "binance", "BTCUSDT"));
         // An empty identity came from this subscription, so it is accepted.
-        assert!(matches_pane(&config, "", ""));
-        assert!(!matches_pane(&config, "binance", "ETH/USDT"));
-        assert!(!matches_pane(&config, "okx", "BTC/USDT"));
+        assert!(normalize::matches_pane(&identity, "", ""));
+        assert!(!normalize::matches_pane(&identity, "binance", "ETH/USDT"));
+        assert!(!normalize::matches_pane(&identity, "okx", "BTC/USDT"));
     }
 
     #[test]
@@ -1826,5 +1280,32 @@ mod tests {
         let parsed = frame(r#"{"op":"error","message":"invalid symbol"}"#);
         assert!(state.handle(parsed, &harness.ctx).is_none());
         assert!(harness.tick_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_oversized_frame_is_refused_before_it_is_parsed() {
+        let huge = "x".repeat(MAX_FRAME_BYTES + 1);
+        assert!(frame_value(&huge).is_none());
+        assert!(frame_value("not json").is_none());
+        assert!(frame_value("[]").is_some());
+    }
+
+    // -- vendor binding ---------------------------------------------------
+
+    #[test]
+    fn the_vendor_symbol_and_timeframe_come_from_the_declaration() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly","kind":"rest","format":"polygon",
+                 "url":"https://api.example/aggs/{symbol}",
+                 "channels":["ohlcv"],"symbol":"X:{symbol}",
+                 "timeframe":{"1m":"1","1h":"60"},
+                 "rest":{"ohlcv":"https://api.example/aggs/{symbol}?mult={timeframe}"}}]}"#,
+        );
+        let spec = registry.get("poly").expect("feed");
+        assert_eq!(spec.vendor_symbol("polygon", "BTC/USDT"), "X:BTC/USDT");
+        assert_eq!(spec.vendor_timeframe("1m"), "1");
+        assert_eq!(spec.vendor_timeframe("1h"), "60");
+        // A timeframe the feed does not map passes through.
+        assert_eq!(spec.vendor_timeframe("5m"), "5m");
     }
 }

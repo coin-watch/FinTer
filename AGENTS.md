@@ -15,6 +15,9 @@ override with `FINTER_API_URL`, `FINTER_REST_URL`, `FINTER_WS_URL`.
   model, persistence.
 - `src/data` — async feeds and services: candles, order book, trade tape,
   tickers, alerts, credits, auth, layouts, settings, keyring, updater.
+  `src/data/normalize/` is the only place that knows a vendor's payload dialect
+  (`native`, `ccxt`, `polygon`, `databento`, `mapped`); market data never goes
+  through the backend.
 - `src/components` — GPUI views; `pages/` has dashboard, home, settings, login,
   profile, API management.
 - `gpui-patched/`, `gpui-component-patched/` — vendored patched dependencies.

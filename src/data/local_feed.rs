@@ -1,21 +1,20 @@
-//! Polling supervision loop that fills the bridge's broadcast channels from
-//! [`super::local_market`].
+//! REST pollers that fill a market's broadcast channels from [`super::local_market`].
 //!
-//! The CoinWatch gateway pushes; a REST venue only answers. This module is the
-//! push substitute: one task per [`BridgeConfig`], polling exactly the channels the
-//! pane asked for and sending into the *same* broadcast senders with the *same*
-//! semantics, so every consumer — `CandleFeed`, `TickFeed`, `OrderBookFeed` and the
+//! A REST venue only answers, so this is the always-available leg the shared stream
+//! hub falls back to: one task per channel, polling exactly what the pane asked for
+//! and sending into the *same* broadcast senders with the *same* semantics, so every
+//! consumer — `CandleFeed`, `TickFeed`, `OrderBookFeed` and the
 //! [`crate::data::trade_store::TradeStore`] mark price the desk, the positions pane
 //! and the watchlist read — cannot tell where the data came from.
 //!
-//! Three things this loop deliberately copies from the gateway path:
+//! Three things this loop keeps in step with the socket path:
 //!
 //! - **Mark price.** Ticker and trade polls call `set_mark_price`, and the book poll
 //!   seeds it with the mid only when no price exists yet. That is what makes the
 //!   trade desk show a live price with no backend.
 //! - **Channel flags.** `ticker`, `trades`, `orderbook`, `kline` and `fetch_history`
-//!   mean what they mean on the gateway side: a tape pane asks for trades only and
-//!   must not spend requests on candles.
+//!   mean the same thing on both legs: a tape pane asks for trades only and must not
+//!   spend requests on candles.
 //! - **Cached replays.** The last tick/book/history are cached in the bridge so a
 //!   subscriber that attaches late is replayed immediately instead of waiting a
 //!   whole interval.
@@ -48,13 +47,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::data::bridge::BridgeConfig;
 use crate::data::local_market::{self, Venue};
 use crate::data::models::OhlcvCandle;
+use crate::data::normalize::{self, MarketEvent};
 use crate::data::orderbook::OrderBook;
 use crate::data::products::MarketType;
 use crate::data::tick::UnifiedTick;
@@ -138,7 +137,7 @@ pub(crate) async fn wait_or_cancel(cancel: &CancellationToken, wait: Duration) -
 /// Everything the pollers need: the pane's request plus the bridge's channels and
 /// replay caches.
 #[derive(Clone)]
-pub(crate) struct PollContext {
+pub struct PollContext {
     pub config: BridgeConfig,
     pub tick_tx: broadcast::Sender<Arc<UnifiedTick>>,
     pub trade_tx: broadcast::Sender<Arc<UnifiedTick>>,
@@ -247,48 +246,6 @@ pub(crate) async fn poll_channel(ctx: PollContext, channel: Channel, cancel: Can
     }
 }
 
-/// Run the pollers for one bridge until it is dropped.
-///
-/// Each enabled channel gets its own task so a slow depth request cannot delay the
-/// price; they all stop when the bridge's `CancellationToken` fires.
-pub(crate) async fn supervise(ctx: PollContext, cancel: CancellationToken) {
-    let exchange = ctx.config.exchange.trim().to_ascii_lowercase();
-    if !crate::data::exchange_balance::is_exchange_available(&exchange) {
-        // Not an error loop: this build simply cannot reach the venue, and retrying
-        // would only log the same line for ever.
-        warn!(
-            "local market: {} is not compiled into this build — no market data for {}",
-            exchange.to_uppercase(),
-            ctx.config.symbol
-        );
-        return;
-    }
-
-    info!(
-        "local market: polling {} [ticker={} trades={} book={} kline={} history={}]",
-        ctx.label(),
-        ctx.config.ticker,
-        ctx.config.trades,
-        ctx.config.orderbook,
-        ctx.config.kline,
-        ctx.config.fetch_history
-    );
-
-    let mut tasks: Vec<JoinHandle<()>> = Vec::new();
-    for channel in channels_for(&ctx.config) {
-        tasks.push(tokio::spawn(poll_channel(
-            ctx.clone(),
-            channel,
-            cancel.clone(),
-        )));
-    }
-
-    cancel.cancelled().await;
-    for task in tasks {
-        let _ = task.await;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Channel loops
 // ---------------------------------------------------------------------------
@@ -304,14 +261,9 @@ async fn ticker_loop(ctx: PollContext, cancel: CancellationToken) {
         match local_market::ticker(venue).await {
             Ok(tick) => {
                 attempts = 0;
-                let tick = Arc::new(tick);
-                if let Ok(mut cache) = ctx.last_tick.lock() {
-                    *cache = Some(Arc::clone(&tick));
-                }
-                if let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock() {
-                    store.set_mark_price(&tick.symbol, tick.price);
-                }
-                let _ = ctx.tick_tx.send(tick);
+                // One publisher for every source: cache, mark price and broadcast are
+                // the normalization layer's, not this loop's.
+                normalize::publish(vec![MarketEvent::Ticker(tick)], &ctx);
             }
             Err(err) => {
                 attempts = attempts.saturating_add(1);
@@ -342,21 +294,7 @@ async fn orderbook_loop(ctx: PollContext, cancel: CancellationToken) {
         match local_market::order_book(venue, depth).await {
             Ok(book) => {
                 attempts = 0;
-                let book = Arc::new(book);
-                if let Ok(mut cache) = ctx.last_book.lock() {
-                    *cache = Some(Arc::clone(&book));
-                }
-                // Same rule as the gateway path: the mid only seeds a missing mark
-                // price so a book poll can never overwrite the last trade price.
-                if let Some(mid) = book.mid_price()
-                    && let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock()
-                    && store.get_mark_price(&book.symbol).is_none()
-                {
-                    store.set_mark_price(&book.symbol, mid);
-                }
-                if ctx.ob_tx.receiver_count() > 0 {
-                    let _ = ctx.ob_tx.send(book);
-                }
+                normalize::publish(vec![MarketEvent::Book(book)], &ctx);
             }
             Err(err) => {
                 attempts = attempts.saturating_add(1);
@@ -428,12 +366,12 @@ async fn trades_loop(ctx: PollContext, cancel: CancellationToken) {
             Ok(trades) => {
                 attempts = 0;
                 since = None;
-                let mut fresh: Vec<Arc<UnifiedTick>> = Vec::with_capacity(trades.len());
+                let mut fresh: Vec<UnifiedTick> = Vec::with_capacity(trades.len());
                 let mut batch_keys: Vec<String> = Vec::with_capacity(trades.len());
                 for tick in trades {
                     let key = trade_key(&tick);
                     if seen.insert(key.clone()) {
-                        fresh.push(Arc::new(tick));
+                        fresh.push(tick);
                     }
                     batch_keys.push(key);
                 }
@@ -444,16 +382,7 @@ async fn trades_loop(ctx: PollContext, cancel: CancellationToken) {
                     reset_seen_to_batch(&mut seen, &batch_keys);
                 }
                 if !fresh.is_empty() {
-                    // One store lock for the batch: per-trade locking serialised the
-                    // whole tape behind the store mutex on the gateway path too.
-                    if let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock() {
-                        for tick in &fresh {
-                            store.set_mark_price(&tick.symbol, tick.price);
-                        }
-                    }
-                    for tick in fresh {
-                        let _ = ctx.trade_tx.send(tick);
-                    }
+                    normalize::publish(fresh.into_iter().map(MarketEvent::Trade).collect(), &ctx);
                 }
             }
             Err(err) => {
@@ -491,13 +420,7 @@ async fn kline_loop(ctx: PollContext, cancel: CancellationToken) {
                 Ok(candles) if !candles.is_empty() => {
                     attempts = 0;
                     history_delivered = true;
-                    let candles = Arc::new(candles);
-                    if let Ok(mut cache) = ctx.history.lock() {
-                        *cache = Some(Arc::clone(&candles));
-                    }
-                    if ctx.ohlcv_tx.receiver_count() > 0 {
-                        let _ = ctx.ohlcv_tx.send(candles);
-                    }
+                    normalize::publish(vec![MarketEvent::Candles(candles)], &ctx);
                 }
                 Ok(_) => {
                     // The venue listed the pair but has no candles in range. Report
@@ -519,10 +442,7 @@ async fn kline_loop(ctx: PollContext, cancel: CancellationToken) {
             match local_market::candles(venue, &timeframe, 2, None).await {
                 Ok(candles) if !candles.is_empty() => {
                     attempts = 0;
-                    let candles = Arc::new(candles);
-                    if ctx.ohlcv_tx.receiver_count() > 0 {
-                        let _ = ctx.ohlcv_tx.send(candles);
-                    }
+                    normalize::publish(vec![MarketEvent::Candles(candles)], &ctx);
                 }
                 Ok(_) => {}
                 Err(err) => {

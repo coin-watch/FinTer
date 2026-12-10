@@ -505,7 +505,6 @@ impl ChartPanel {
             let mut last_countdown_second = u64::MAX;
             let mut last_trade_ver = u64::MAX;
             let mut last_alert_ver = u64::MAX;
-            let mut last_credit_rev = u64::MAX;
             loop {
                 let ms = f.last_update_ms();
                 // Use the absolute Unix second as the invalidation key. The
@@ -523,24 +522,16 @@ impl ChartPanel {
                     .lock()
                     .map(|s| s.version())
                     .unwrap_or(0);
-                let credit_rev = crate::data::credits::CreditStore::revision();
                 let feed_changed = ms != last_ms;
                 let countdown_changed = countdown_second != last_countdown_second;
                 let trade_changed = trade_ver != last_trade_ver;
                 let alert_changed = alert_ver != last_alert_ver;
-                let credit_changed = credit_rev != last_credit_rev;
 
-                if feed_changed
-                    || countdown_changed
-                    || trade_changed
-                    || alert_changed
-                    || credit_changed
-                {
+                if feed_changed || countdown_changed || trade_changed || alert_changed {
                     last_ms = ms;
                     last_countdown_second = countdown_second;
                     last_trade_ver = trade_ver;
                     last_alert_ver = alert_ver;
-                    last_credit_rev = credit_rev;
                     if this.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
                     }
@@ -1268,10 +1259,8 @@ impl ChartPanel {
 
     fn render_empty(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        // Local ccxt polling serves candles with no backend configured, so an empty
-        // chart is "loading" whenever *any* market-data source is available; the
-        // warning card is reserved for a build that has none.
-        let is_configured = crate::data::local_market::market_data_available();
+        // Candles come from the venue through ccxt or from a declared feed, so an empty
+        // chart is always "loading" — there is no configuration that would fill it.
         div()
             .size_full()
             .flex()
@@ -1279,23 +1268,19 @@ impl ChartPanel {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(div().w(px(40.0)).h(px(2.0)).bg(if is_configured { colors.primary } else { colors.muted_foreground.opacity(0.4) }))
+            .child(div().w(px(40.0)).h(px(2.0)).bg(colors.primary))
             .child(
                 div()
                     .text_sm()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(if is_configured { colors.muted_foreground } else { colors.warning })
-                    .child(if is_configured { "LOADING MARKET DATA" } else { "NO DATA FETCHED" }),
+                    .text_color(colors.muted_foreground)
+                    .child("LOADING MARKET DATA"),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(if is_configured {
-                        format!("{} · {}", self.title, self.timeframe)
-                    } else {
-                        "Guest session: no API service URL configured. Configure in Settings to stream candles.".to_string()
-                    }),
+                    .child(format!("{} · {}", self.title, self.timeframe)),
             )
     }
 
@@ -1332,26 +1317,6 @@ impl ChartPanel {
 
 impl Render for ChartPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let credit_error = self
-            .feed
-            .credit_error()
-            .or_else(|| crate::data::credits::CreditStore::module_error("Chart"));
-
-        if let Some(ref ce) = credit_error {
-            return v_flex()
-                .size_full()
-                .bg(cx.theme().colors.background)
-                .child(
-                    crate::components::ui::credit_alert::render_credits_exhausted_empty(
-                        "Chart Data",
-                        Some(ce),
-                        false,
-                        cx.theme(),
-                    ),
-                )
-                .into_any_element();
-        }
-
         if chart_v2_enabled() {
             self.check_debounced_save();
             let key = format!(

@@ -4,6 +4,43 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## No CoinWatch in the market-data path, and one normalization layer for every vendor
+
+FinTer reads market data from places it can name: a venue through ccxt, or a feed you
+declared. The CoinWatch relay is out of that path for good — not deprioritised, removed —
+and the settings page no longer offers a way to route prices through a backend. The
+backend URL still exists, still syncs, and still serves account, cloud sync, credits,
+alerts, news and market cap; it just never answers a pane.
+
+- **The market-data source vocabulary is `local` and `feed:<id>`.** `auto` and `local`
+  both mean the venue, `feed` means the file's default entry, and `feed:<id>` a named one.
+  A stored or exported `gateway` from an older build is folded onto the venue once, with a
+  log line, instead of leaving an empty pane on upgrade.
+- **The settings page separates the two roles.** *Market Data* holds the status block, the
+  transport and the feed list; *Account Backend* holds the API origin with `Edit URL` and
+  `Forget`. There is no "use this for market data" control left to misread.
+- **A feed names the dialect it speaks.** `feeds.json` gained `format` (`native`, `ccxt`,
+  `polygon`, `databento`, `mapped`), `symbol` (vendor-symbol template such as `X:{symbol}`),
+  `timeframe` (a map to the vendor's spelling), `mapping` (decoder paths, `mapped` only) and
+  `dataset` (Databento's dataset). A feed written before this change has no `format`, is
+  `native`, and behaves exactly as it did.
+- **One layer owns the translation.** `src/data/normalize/` decodes every dialect into
+  `UnifiedTick`, `OhlcvCandle`, `OrderBook` and `PriceLevel`, and is the only place that
+  knows a vendor's field names, its units (ns/µs/ms/s epochs, ISO-8601, numeric strings) and
+  its side spelling (`B`/`S`/`A`/`N`). Malformed items are dropped, never defaulted; a
+  zero-size print never reaches the tape; a vendor's control frame is silence, not an
+  error. `src/data/feed_stream.rs` keeps what it always owned — reconnection, sequencing,
+  snapshot-versus-delta — so a new vendor cannot change transport behaviour and a transport
+  change cannot change decoding.
+- **A new vendor is config, not a build.** `format: "mapped"` describes the payload with dot
+  paths (`envelope`, `rows`, `price`, `amount`, `side`, `timestamp`, `bids`, `asks`,
+  `level_price`, `level_quantity`), so the next exchange or aggregator is a `feeds.json`
+  edit. Polygon's `apikey` header authenticates its socket and expands `{apikey}` into
+  templates while staying redacted in every log line and in `Debug`.
+- **Not verified here:** no live Polygon or Databento account was used. Their decoders are
+  covered by golden fixtures of the documented payloads; the wire behaviour (handshake,
+  subscribe, reconnect) rides the transports that were already exercised against ccxt.
+
 ## The backend is one data source among the others, and any feed can name its own endpoints
 
 Settings still had two places to configure where data comes from: a "Backend Service" group

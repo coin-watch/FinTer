@@ -10,7 +10,7 @@ use gpui_component::chart::{CandleType, CandlestickChart, ChartState};
 use gpui_component::theme::ActiveTheme;
 use gpui_component::v_flex;
 
-use crate::data::agent::{fetch_chart_candles, ChartRequest};
+use crate::data::agent::{ChartRequest, fetch_chart_candles};
 use crate::data::models::OhlcvCandle;
 use crate::data::price_format::format_price;
 
@@ -45,17 +45,10 @@ impl AgentChart {
             return;
         }
 
-        // The agent's chart reads candles through the market bridge, so it works
-        // wherever market data works — including local ccxt polling with no backend.
-        if !crate::data::local_market::market_data_available() {
-            self.loading = false;
-            self.error = Some(
-                "No API service URL configured. Configure it in Settings to load charts."
-                    .to_string(),
-            );
-            return;
-        }
-
+        // Every market source this build offers — the venue through ccxt and a
+        // declared feed — serves the chart itself, so there is no "no backend"
+        // path to short-circuit here: a source that cannot answer reports its own
+        // error below instead.
         self.loading = true;
         self.error = None;
         let request = self.request.clone();

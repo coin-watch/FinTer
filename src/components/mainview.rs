@@ -38,10 +38,9 @@ use gpui_component::theme::ActiveTheme;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Singleton ids for the three persistent system toasts owned by `MainView`.
+/// Singleton ids for the persistent system toasts owned by `MainView`.
 struct UpdateToast;
 struct CreditToast;
-struct GuestToast;
 
 /// Process-wide handle to the main workspace, used by Agent `terminal`
 /// directives from any window.
@@ -253,14 +252,6 @@ pub struct MainView {
     update_toast_signature: Option<String>,
     /// Signature of the credit-exhausted state currently shown as a toast.
     credit_toast_signature: Option<String>,
-    /// Whether the guest-session toast has been pushed this session.
-    guest_toast_shown: bool,
-    /// Whether the guest-session toast has been observed mounted (used to
-    /// distinguish a user dismissal from the first frame before the deferred
-    /// push runs).
-    guest_toast_seen: bool,
-    /// Whether the guest "no data" banner has been dismissed for the current session.
-    guest_banner_dismissed: bool,
 }
 
 impl MainView {
@@ -307,9 +298,6 @@ impl MainView {
             update_check_started: false,
             update_toast_signature: None,
             credit_toast_signature: None,
-            guest_toast_shown: false,
-            guest_toast_seen: false,
-            guest_banner_dismissed: false,
         }
     }
 
@@ -784,7 +772,6 @@ impl MainView {
 
     /// Load the local workspace and restore the last active layout.
     fn load_guest_layout(&mut self, cx: &mut Context<Self>) {
-        self.guest_banner_dismissed = false;
         // Load guest settings to apply theme/timezone independently of cloud user
         if let Some(path) = Self::guest_settings_path() {
             if let Ok(json) = std::fs::read_to_string(&path) {
@@ -1110,7 +1097,6 @@ impl MainView {
 
         // Layouts are local: load them before any network work so Guest Mode
         // starts immediately and never waits on a backend.
-        self.guest_banner_dismissed = false;
         self.restore_local_workspace(cx);
         if !has_saved_session {
             self.is_restoring = false;
@@ -4686,83 +4672,6 @@ impl MainView {
             }
         }
 
-        // ── Guest session (one-time per session) ────────────────────────
-        let current_page = self.current_page;
-        // Local ccxt polling and a declared feed serve every market pane with no
-        // backend configured, so the "guest session can't stream" banner only fires
-        // when there is genuinely no source, or when the backend this build *is*
-        // supposed to use could not be reached. A working feed therefore never nags,
-        // and the reachability half only applies where a backend was expected.
-        let market_data_available = crate::data::local_market::market_data_available();
-        let market_data_problem = crate::data::local_market::market_data_problem(
-            crate::data::local_market::route(),
-            crate::data::client::is_api_url_configured(),
-            crate::data::gateway_registry::GatewayRegistry::global().fetch_failed(),
-        );
-        let show_guest = !self.is_authenticated
-            && !self.guest_banner_dismissed
-            && (current_page == Page::Home || current_page == Page::Dashboard)
-            && market_data_problem;
-
-        if show_guest {
-            if !self.guest_toast_shown {
-                let no_api = !market_data_available;
-                let message = if no_api {
-                    "No API service URL configured and the market source is forced to the gateway. Set FINTER_MARKET_SOURCE back to auto/local, or configure an API endpoint in Settings."
-                } else {
-                    "No data could be fetched from the configured API service. Check your connection or API URL in Settings."
-                };
-                let this = cx.entity().downgrade();
-                let note = toast::singleton(Category::System, NotificationType::Info)
-                    .autohide(false)
-                    .singleton::<GuestToast>()
-                    .title("Guest session")
-                    .message(message)
-                    .action(move |_note, _window, _cx| {
-                        let this = this.clone();
-                        Button::new("guest-toast-settings")
-                            .label("Configure in Settings")
-                            .small()
-                            .primary()
-                            .on_click(move |_, window, app| {
-                                if let Some(view) = this.upgrade() {
-                                    view.update(app, |view, cx| {
-                                        view.switch_page(Page::Settings);
-                                        view.guest_banner_dismissed = true;
-                                        view.guest_toast_shown = false;
-                                        view.guest_toast_seen = false;
-                                        cx.notify();
-                                    });
-                                }
-                                toast::clear::<GuestToast>(window, app);
-                            })
-                    });
-                if note.defer(window, cx) {
-                    self.guest_toast_shown = true;
-                    self.guest_toast_seen = false;
-                } else {
-                    // Muted categories still write local history (once). Mark
-                    // the one-time guest notice as consumed so the render loop
-                    // does not record it again on every frame.
-                    self.guest_toast_shown = true;
-                    self.guest_toast_seen = true;
-                }
-            } else if !self.guest_toast_seen {
-                if toast::is_present::<GuestToast>(window, cx) {
-                    self.guest_toast_seen = true;
-                }
-            } else if !toast::is_present::<GuestToast>(window, cx) {
-                // The user closed it with the notification's built-in X, or it
-                // was replaced. Preserve the old one-time dismissal semantics.
-                self.guest_banner_dismissed = true;
-                self.guest_toast_shown = false;
-                self.guest_toast_seen = false;
-            }
-        } else if self.guest_toast_shown {
-            toast::defer_clear::<GuestToast>(window, cx);
-            self.guest_toast_shown = false;
-            self.guest_toast_seen = false;
-        }
     }
 
     /// Apply a channel selected from the Settings UI and immediately install

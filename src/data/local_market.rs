@@ -1,12 +1,10 @@
 //! Local, unauthenticated market data straight from the venue through ccxt.
 //!
-//! FinTer has always compiled a ccxt adapter for every catalog venue, but only
-//! used it for authenticated calls (`fetch_balance`, order placement): candles,
-//! tickers, the tape, depth and the symbol catalog all came from the CoinWatch
-//! gateway. That made a build with no backend useless — every pane rendered
-//! "No API service URL configured" — even though the venue endpoints the data
-//! comes from are public. Guest Mode has to work with no account and no
-//! backend, so this module fetches the same data directly from the venue.
+//! Candles, tickers, the tape, depth and the symbol catalog all come from the
+//! venue itself: the CoinWatch backend is not a market-data source. That makes a
+//! build with no backend fully usable — Guest Mode works with no account and no
+//! backend — and it is why this module fetches everything directly from the venue
+//! through ccxt.
 //!
 //! Three rules keep the module honest:
 //!
@@ -41,14 +39,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ccxt::types::{Market, OHLCV, OrderBook as CcxtOrderBook, Ticker, Trade};
+use ccxt::types::Market;
 use ccxt::{Config, Params, TypedExchange, TypedExchangeExt};
 use tracing::{debug, warn};
 
 use crate::data::models::{OhlcvCandle, SymbolInfo};
-use crate::data::orderbook::{OrderBook, PriceLevel};
+use crate::data::orderbook::OrderBook;
 use crate::data::products::MarketType;
-use crate::data::tick::{TradeSide, UnifiedTick};
+use crate::data::tick::UnifiedTick;
 use crate::data::trade_store::DeskMarket;
 
 // ---------------------------------------------------------------------------
@@ -57,8 +55,38 @@ use crate::data::trade_store::DeskMarket;
 
 /// Environment variable that selects where market data comes from.
 ///
-/// `auto` (default), `local` or `gateway`; see [`MarketSource::resolve`].
+/// `auto` (default), `local` or `feed:<id>`; see [`MarketSource::resolve`]. The
+/// historical `gateway` value selects nothing: the CoinWatch backend does not serve
+/// market data, so it is reported once and folded onto the venue.
 pub const SOURCE_ENV: &str = "FINTER_MARKET_SOURCE";
+
+/// The value older builds used to read market data through the CoinWatch backend.
+///
+/// Not a source any more. It is recognised only so a settings record or an
+/// environment written by an older build falls back deliberately — one log line,
+/// never a panic and never a pane pointed at nothing.
+const LEGACY_BACKEND_SOURCE: &str = "gateway";
+
+/// True when `raw` is the retired backend value.
+pub(crate) fn is_legacy_backend_source(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case(LEGACY_BACKEND_SOURCE)
+}
+
+/// Say, once per process, that the retired value now means the venue.
+///
+/// Several places can meet the value (the settings loader, a commit, the page's own
+/// normaliser) and each of them would otherwise print the same explanation; a user
+/// reading the log wants the reason, once.
+pub(crate) fn report_legacy_backend_source() {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(
+        "market source `{LEGACY_BACKEND_SOURCE}` is not a market-data source any more; \
+         market data comes from the venue through ccxt"
+    );
+}
 
 /// How long a venue's market list is trusted before `load_markets` runs again.
 ///
@@ -106,28 +134,20 @@ const REQUEST_TIMEOUT_MS: i64 = 10_000;
 
 /// Which market-data source a build should use.
 ///
-/// Parsed from [`SOURCE_ENV`]. `Auto` is the venue: market data comes from ccxt —
-/// WebSockets through [`crate::data::pro_stream`] where the build has a socket
-/// adapter, REST polling through [`crate::data::local_feed`] otherwise. A backend
-/// origin no longer changes that; the CoinWatch gateway is used only when
-/// `FINTER_MARKET_SOURCE=gateway` asks for it, and a declared feed when
-/// `FINTER_MARKET_SOURCE=feed` does.
+/// Parsed from [`SOURCE_ENV`]. Everything that is not a declared feed is the venue:
+/// market data comes from ccxt — WebSockets through [`crate::data::pro_stream`] where
+/// the build has a socket adapter, REST polling through [`crate::data::local_feed`]
+/// otherwise. A backend origin never changes that, and no value selects a relay.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MarketSource {
     /// Read market data straight from the venue through ccxt (socket or REST).
     ///
-    /// The default, whatever the backend settings say: CoinWatch stopped relaying
-    /// realtime market data, and a venue the app can already reach is a better
-    /// source than a relay that may refuse. The gateway stays available, but only
-    /// because someone asked for it.
+    /// The default, whatever the account settings say: the venue is the only
+    /// market-data source there is.
     #[default]
     Auto,
     /// Always read market data straight from the venue through ccxt.
     Local,
-    /// Always read market data from the CoinWatch gateway (the historical
-    /// behaviour). Still the only source for data ccxt cannot serve, e.g. the
-    /// news and market-cap endpoints.
-    Gateway,
     /// Read market data from a declared custom feed
     /// ([`crate::data::feed_sources`]), by id.
     ///
@@ -148,28 +168,10 @@ pub enum MarketSource {
 /// in the two common cases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarketRoute {
-    /// ccxt REST polling (see [`super::local_feed`]).
+    /// The venue through ccxt (see [`super::local_feed`] and [`super::pro_stream`]).
     Local,
-    /// CoinWatch REST/WebSocket.
-    Gateway,
     /// A declared custom feed, by id (see [`super::feed_sources`]).
     Feed(String),
-}
-
-impl MarketRoute {
-    /// See [`backend_expected`]: true only for the gateway route.
-    ///
-    /// Kept on the route so the answer is a pure function of the decision, which is
-    /// what makes the local/feed/gateway × configured/unconfigured matrix testable
-    /// without touching the environment.
-    pub fn backend_expected(&self) -> bool {
-        matches!(self, MarketRoute::Gateway)
-    }
-
-    /// See [`venue_catalog_available`]: every source that addresses a venue itself.
-    pub fn venue_catalog_available(&self) -> bool {
-        matches!(self, MarketRoute::Local | MarketRoute::Feed(_))
-    }
 }
 
 impl MarketSource {
@@ -177,14 +179,14 @@ impl MarketSource {
     ///
     /// Case-insensitive. `feed:<id>` selects a declared custom feed and a bare
     /// `feed` selects the file's `default` entry (see [`configured_source`]).
-    /// Anything unrecognised (including an empty value) means
-    /// [`MarketSource::Auto`] so a typo cannot silently disable market data.
+    /// Anything unrecognised (including an empty value and the retired `gateway`
+    /// value) means [`MarketSource::Auto`] so a typo cannot silently disable market
+    /// data.
     pub fn parse(raw: &str) -> Self {
         let raw = raw.trim();
         let lowered = raw.to_ascii_lowercase();
         match lowered.as_str() {
             "local" => MarketSource::Local,
-            "gateway" => MarketSource::Gateway,
             "" | "auto" => MarketSource::Auto,
             "feed" => MarketSource::Feed(String::new()),
             other => match other.strip_prefix("feed:") {
@@ -201,7 +203,6 @@ impl MarketSource {
         match self {
             MarketSource::Auto => "auto".to_string(),
             MarketSource::Local => "local".to_string(),
-            MarketSource::Gateway => "gateway".to_string(),
             MarketSource::Feed(id) if id.is_empty() => "feed".to_string(),
             MarketSource::Feed(id) => format!("feed:{id}"),
         }
@@ -210,13 +211,11 @@ impl MarketSource {
     /// Decide the source.
     ///
     /// Deliberately not a function of the backend URL: `auto` means the venue, always
-    /// ([`MarketSource::Auto`]). Callers used to pass "is a gateway configured?" in
-    /// here, which made market data depend on account settings; the only thing that
-    /// selects the gateway now is an explicit `FINTER_MARKET_SOURCE=gateway`.
+    /// ([`MarketSource::Auto`]). Market data never depends on account settings, and
+    /// there is no variant that names the CoinWatch backend.
     pub fn resolve(&self) -> MarketRoute {
         match self {
             MarketSource::Auto | MarketSource::Local => MarketRoute::Local,
-            MarketSource::Gateway => MarketRoute::Gateway,
             MarketSource::Feed(id) => MarketRoute::Feed(id.clone()),
         }
     }
@@ -308,6 +307,18 @@ pub fn apply_settings(source: Option<&str>, transport: Option<&str>) {
     let mut prefs = settings_prefs()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
+    // A record written by a build where the CoinWatch backend served market data can
+    // still say `gateway`. It is not a source any more, so it normalises to the venue
+    // here — at the one place a settings value enters the market layer — with a single
+    // line saying why. Nothing downstream ever sees the retired value.
+    let source = source.map(str::trim).filter(|value| !value.is_empty());
+    let source = match source {
+        Some(raw) if is_legacy_backend_source(raw) => {
+            report_legacy_backend_source();
+            Some("local")
+        }
+        other => other,
+    };
     let next = SettingsPrefs {
         source: source
             .map(str::trim)
@@ -332,10 +343,17 @@ pub fn apply_settings(source: Option<&str>, transport: Option<&str>) {
 fn env_source() -> Option<&'static str> {
     static ENV: OnceLock<Option<String>> = OnceLock::new();
     ENV.get_or_init(|| {
-        std::env::var(SOURCE_ENV)
+        let raw = std::env::var(SOURCE_ENV)
             .ok()
             .map(|raw| raw.trim().to_string())
-            .filter(|raw| !raw.is_empty())
+            .filter(|raw| !raw.is_empty())?;
+        if is_legacy_backend_source(&raw) {
+            // `FINTER_MARKET_SOURCE=gateway` used to select the backend. It selects
+            // nothing now, so it is reported (once, by the shared reporter) and ignored.
+            report_legacy_backend_source();
+            return None;
+        }
+        Some(raw)
     })
     .as_deref()
 }
@@ -366,9 +384,7 @@ pub fn resolve_source(env: Option<&str>, settings: Option<&str>) -> Preference<M
                 env_value: Some(raw.to_string()),
             };
         }
-        tracing::warn!(
-            "{SOURCE_ENV}=`{raw}` is not one of auto|local|gateway|feed:<id>; ignoring it"
-        );
+        tracing::warn!("{SOURCE_ENV}=`{raw}` is not one of auto|local|feed:<id>; ignoring it");
     }
     if let Some(raw) = settings.map(str::trim).filter(|raw| !raw.is_empty())
         && let Some(value) = parse_source_choice(raw)
@@ -517,80 +533,11 @@ pub fn current_source() -> MarketSource {
 /// Where market data for this process comes from right now.
 ///
 /// The process-level view of [`MarketSource::resolve`], for callers that have no
-/// pane config: the symbol catalog, and the empty-state predicates. A market pane
-/// decides from its own [`crate::data::bridge::BridgeConfig`], which carries the
-/// gateway URL it should talk to — see `BridgeConfig::market_route` — so a config
-/// that names its own gateway never falls back to venue polling.
-///
-/// The relay cutoff is folded in here for the one source that can still be forced to
-/// a relay: a build running `FINTER_MARKET_SOURCE=gateway` whose relay answered "no
-/// market data" has already handed its panes to ccxt
-/// ([`crate::data::bridge::relay_unavailable`]), so the process-level answer follows
-/// the panes — catalog from `load_markets`, no "backend problem" report — instead of
-/// claiming a source that refused. `auto` needs none of this: it is the venue.
+/// pane config: the symbol catalog and the data-source status block. Every route
+/// addresses a venue — the catalogue comes from ccxt `load_markets` — so there is no
+/// relay state to fold in and no "backend is what serves market data" case.
 pub fn route() -> MarketRoute {
-    let route = current_source().resolve();
-    match route {
-        MarketRoute::Gateway if crate::data::bridge::relay_unavailable() => MarketRoute::Local,
-        other => other,
-    }
-}
-
-/// True when a configured backend is what is *supposed* to serve market data.
-///
-/// Only the gateway needs a CoinWatch origin. Local ccxt polling and a declared feed
-/// are sources in their own right, so "no API URL configured" is not a fault for
-/// them and nothing about the backend should be reported as broken while they are
-/// serving the panes. Callers that report backend trouble — the exchange catalog's
-/// failure flag, the guest banner — ask this rather than inferring it from
-/// [`market_data_available`], which is true for a working feed too.
-pub fn backend_expected() -> bool {
-    route().backend_expected()
-}
-
-/// True when this source can build a symbol catalog from the venue itself.
-///
-/// Local ccxt polling and a declared feed both address venues directly, so
-/// `load_markets` is the catalog; the gateway builds it from `/api/v1/symbols`
-/// instead. A feed counts: its panes need exchange and symbol lists exactly like a
-/// venue-backed pane, and leaving it on the compiled fallback lists would strand a
-/// feed-only guest with no symbol search.
-pub fn venue_catalog_available() -> bool {
-    route().venue_catalog_available()
-}
-
-/// True when the guest banner has a market-data problem to report.
-///
-/// Pure over the resolved route and the two flags the UI already holds, so the rule
-/// is testable without a window. A local or feed source never warns — it is serving
-/// the panes — while the gateway warns both when no origin is configured at all and
-/// when the configured origin could not be reached. The banner picks its wording
-/// from [`market_data_available`], which is false in the first case only.
-pub fn market_data_problem(
-    route: MarketRoute,
-    backend_configured: bool,
-    gateway_failed: bool,
-) -> bool {
-    match route {
-        MarketRoute::Local | MarketRoute::Feed(_) => false,
-        MarketRoute::Gateway => !backend_configured || gateway_failed,
-    }
-}
-
-/// True when the market panes have somewhere to get data from.
-///
-/// This is the predicate the chart/ticker/tape/book empty states should use
-/// instead of [`crate::data::client::is_api_url_configured`]: in local mode there
-/// is no backend URL and still plenty of data. Panels that genuinely need the
-/// backend (news, market cap) keep the URL check.
-pub fn market_data_available() -> bool {
-    match route() {
-        MarketRoute::Local => true,
-        // A declared feed is a source in its own right: the pane renders its data
-        // or the feed's own actionable error, never a "configure the backend" hint.
-        MarketRoute::Feed(_) => true,
-        MarketRoute::Gateway => crate::data::client::is_api_url_configured(),
-    }
+    current_source().resolve()
 }
 
 // ---------------------------------------------------------------------------
@@ -954,48 +901,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Venues report seconds or milliseconds depending on the adapter; FinTer is
-/// always milliseconds.
-fn to_millis(raw: i64) -> i64 {
-    if raw > 0 && raw < 10_000_000_000 {
-        raw * 1_000
-    } else {
-        raw
-    }
-}
-
-/// Map one ccxt OHLCV row onto a FinTer candle.
-///
-/// Rows with a non-positive timestamp or a non-finite/non-positive price are
-/// dropped: venues do emit zeroed rows for illiquid windows, and one NaN high
-/// poisons every indicator downstream.
-pub fn ohlcv_to_candle(row: &OHLCV) -> Option<OhlcvCandle> {
-    let timestamp = to_millis(row[0] as i64);
-    let (open, high, low, close, volume) = (row[1], row[2], row[3], row[4], row[5]);
-    if timestamp <= 0
-        || !open.is_finite()
-        || !high.is_finite()
-        || !low.is_finite()
-        || !close.is_finite()
-        || !volume.is_finite()
-        || open <= 0.0
-        || high <= 0.0
-        || low <= 0.0
-        || close <= 0.0
-        || volume < 0.0
-    {
-        return None;
-    }
-    Some(OhlcvCandle {
-        timestamp,
-        open,
-        high,
-        low,
-        close,
-        volume,
-    })
-}
-
 /// Merge `incoming` into `target`: upsert by timestamp, oldest first.
 ///
 /// A candle that is already present is replaced, not appended — the same window
@@ -1022,129 +927,6 @@ pub fn merge_candles(target: &mut Vec<OhlcvCandle>, incoming: &[OhlcvCandle]) {
         }
     }
     *target = folded;
-}
-
-/// Turn a ccxt book side into FinTer levels, dropping unusable rows.
-fn map_side(rows: &[[f64; 2]], descending: bool) -> Vec<PriceLevel> {
-    let mut levels: Vec<PriceLevel> = rows
-        .iter()
-        .filter(|[price, amount]| {
-            price.is_finite() && amount.is_finite() && *price > 0.0 && *amount > 0.0
-        })
-        .map(|[price, amount]| PriceLevel::new(*price, *amount))
-        .collect();
-    // ccxt does not promise side order on every adapter, and the panel's depth bars
-    // assume best-first, so sort here rather than trusting the venue.
-    levels.sort_by(|a, b| {
-        if descending {
-            b.price.total_cmp(&a.price)
-        } else {
-            a.price.total_cmp(&b.price)
-        }
-    });
-    levels
-}
-
-/// Map a ccxt book snapshot onto FinTer's [`OrderBook`].
-pub fn map_order_book(exchange: &str, symbol: &str, book: &CcxtOrderBook) -> OrderBook {
-    let timestamp_ms = book
-        .timestamp
-        .map(to_millis)
-        .filter(|timestamp| *timestamp > 0)
-        .unwrap_or_else(now_ms);
-    let mut mapped = OrderBook::new(
-        exchange,
-        symbol,
-        map_side(&book.bids, true),
-        map_side(&book.asks, false),
-        timestamp_ms,
-    );
-    // FinTer's nonce is unsigned; a negative venue sequence is not a gap marker we
-    // can use, so drop it instead of wrapping.
-    mapped.nonce = book.nonce.and_then(|nonce| u64::try_from(nonce).ok());
-    mapped
-}
-
-/// Map a ccxt ticker onto a [`UnifiedTick`] carrying 24-hour statistics.
-///
-/// `amount` is zero and the side is [`TradeSide::Unknown`] on purpose: a ticker is
-/// not a fill, and the tape must never count a snapshot as a trade (the gateway
-/// ticker path does the same).
-pub fn map_ticker(exchange: &str, symbol: &str, ticker: &Ticker) -> Option<UnifiedTick> {
-    let price = ticker
-        .last
-        .or(ticker.close)
-        .filter(|price| price.is_finite() && *price > 0.0)?;
-    let timestamp_ms = ticker
-        .timestamp
-        .map(to_millis)
-        .filter(|timestamp| *timestamp > 0)
-        .unwrap_or_else(now_ms);
-    let open_24h = ticker
-        .open
-        .filter(|value| value.is_finite() && *value > 0.0);
-    let mut tick = UnifiedTick::new(
-        exchange,
-        symbol,
-        price,
-        0.0,
-        TradeSide::Unknown,
-        timestamp_ms,
-    );
-    tick.change_24h_percent = ticker
-        .percentage
-        .filter(|value| value.is_finite())
-        .or_else(|| {
-            let open = open_24h?;
-            Some(((price - open) / open) * 100.0)
-        });
-    tick.quote_volume_24h = ticker.quote_volume.filter(|value| value.is_finite());
-    tick.open_24h = open_24h;
-    tick.high_24h = ticker.high.filter(|value| value.is_finite());
-    tick.low_24h = ticker.low.filter(|value| value.is_finite());
-    Some(tick)
-}
-
-/// Map a ccxt trade side string onto FinTer's taker side.
-pub fn trade_side(raw: Option<&str>) -> TradeSide {
-    match raw
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "buy" | "b" | "bid" => TradeSide::Buy,
-        "sell" | "s" | "ask" => TradeSide::Sell,
-        _ => TradeSide::Unknown,
-    }
-}
-
-/// Map one ccxt trade onto a [`UnifiedTick`] for the tape.
-///
-/// `trade_id` is carried through because it is the only reliable way to keep a
-/// REST polling tape from printing the same fill twice.
-pub fn map_trade(exchange: &str, symbol: &str, trade: &Trade) -> Option<UnifiedTick> {
-    let price = trade
-        .price
-        .filter(|price| price.is_finite() && *price > 0.0)?;
-    let amount = trade
-        .amount
-        .filter(|amount| amount.is_finite() && *amount > 0.0)?;
-    let timestamp_ms = trade
-        .timestamp
-        .map(to_millis)
-        .filter(|timestamp| *timestamp > 0)
-        .unwrap_or_else(now_ms);
-    let mut tick = UnifiedTick::new(
-        exchange,
-        symbol,
-        price,
-        amount,
-        trade_side(trade.side.as_deref()),
-        timestamp_ms,
-    );
-    tick.trade_id = trade.id.clone().filter(|id| !id.trim().is_empty());
-    Some(tick)
 }
 
 /// Decimal places when ccxt reports them as an integer step count.
@@ -1318,7 +1100,7 @@ pub async fn candles(
         };
         let batch: Vec<OhlcvCandle> = rows
             .iter()
-            .filter_map(ohlcv_to_candle)
+            .filter_map(crate::data::normalize::ccxt::candle_from_row)
             .filter(|candle| candle.timestamp < cursor)
             .collect();
         if batch.is_empty() {
@@ -1372,7 +1154,7 @@ pub async fn order_book(venue: Venue<'_>, depth: u32) -> anyhow::Result<OrderBoo
             .fetch_order_book(&unified, Some(limit), Params::none())
             .await?
     };
-    let mapped = map_order_book(venue.exchange, venue.symbol, &book);
+    let mapped = crate::data::normalize::ccxt::book_from(&book, venue.exchange, venue.symbol);
     if mapped.bids.is_empty() && mapped.asks.is_empty() {
         anyhow::bail!(
             "{} returned an empty order book for {}",
@@ -1390,7 +1172,7 @@ pub async fn ticker(venue: Venue<'_>) -> anyhow::Result<UnifiedTick> {
         let mut entry = client.lock().await;
         entry.client.fetch_ticker(&unified, Params::none()).await?
     };
-    map_ticker(venue.exchange, venue.symbol, &ticker).ok_or_else(|| {
+    crate::data::normalize::ccxt::ticker(venue.exchange, venue.symbol, &ticker).ok_or_else(|| {
         anyhow::anyhow!(
             "{} returned no price for {} ({unified})",
             venue.exchange.to_uppercase(),
@@ -1444,7 +1226,8 @@ pub async fn tickers(
                         .map(|(_, ticker)| ticker)
                 });
                 if let Some(ticker) = found
-                    && let Some(tick) = map_ticker(exchange, finter, ticker)
+                    && let Some(tick) =
+                        crate::data::normalize::ccxt::ticker(exchange, finter, ticker)
                 {
                     ticks.push(tick);
                     answered.insert(finter.as_str());
@@ -1480,7 +1263,8 @@ pub async fn tickers(
         };
         match fetched {
             Ok(ticker) => {
-                if let Some(tick) = map_ticker(exchange, finter, &ticker) {
+                if let Some(tick) = crate::data::normalize::ccxt::ticker(exchange, finter, &ticker)
+                {
                     ticks.push(tick);
                 }
             }
@@ -1515,7 +1299,9 @@ pub async fn trades(
     };
     Ok(raw
         .iter()
-        .filter_map(|trade| map_trade(venue.exchange, venue.symbol, trade))
+        .filter_map(|trade| {
+            crate::data::normalize::ccxt::trade(venue.exchange, venue.symbol, trade)
+        })
         .collect())
 }
 
@@ -1717,7 +1503,6 @@ mod tests {
     fn parses_the_source_environment_vocabulary() {
         assert_eq!(MarketSource::parse("local"), MarketSource::Local);
         assert_eq!(MarketSource::parse("  LOCAL "), MarketSource::Local);
-        assert_eq!(MarketSource::parse("Gateway"), MarketSource::Gateway);
         assert_eq!(MarketSource::parse("auto"), MarketSource::Auto);
         // A declared feed, by id or by the file's default.
         assert_eq!(
@@ -1731,6 +1516,10 @@ mod tests {
         // Anything unknown must not disable market data.
         assert_eq!(MarketSource::parse("ccxt"), MarketSource::Auto);
         assert_eq!(MarketSource::parse(""), MarketSource::Auto);
+        // The retired backend value names no source: it folds onto the venue default
+        // rather than selecting a relay that no longer carries market data.
+        assert_eq!(MarketSource::parse("gateway"), MarketSource::Auto);
+        assert_eq!(MarketSource::parse(" gateway "), MarketSource::Auto);
     }
 
     #[test]
@@ -1748,7 +1537,6 @@ mod tests {
         // no "is a gateway configured?" argument any more.
         assert_eq!(MarketSource::Auto.resolve(), MarketRoute::Local);
         assert_eq!(MarketSource::Local.resolve(), MarketRoute::Local);
-        assert_eq!(MarketSource::Gateway.resolve(), MarketRoute::Gateway);
         assert_eq!(
             MarketSource::Feed("my-feed".to_string()).resolve(),
             MarketRoute::Feed("my-feed".to_string())
@@ -1756,50 +1544,26 @@ mod tests {
     }
 
     #[test]
-    fn catalog_and_backend_predicates_follow_the_resolved_route() {
-        // (source, catalog from the venue, backend expected)
-        let matrix = [
-            (MarketSource::Auto, true, false),
-            (MarketSource::Local, true, false),
-            (MarketSource::Gateway, false, true),
-            (MarketSource::Feed("my-feed".to_string()), true, false),
-        ];
-        for (source, venue_catalog, backend_expected) in matrix {
-            let route = source.resolve();
-            assert_eq!(route.venue_catalog_available(), venue_catalog, "{source:?}");
-            assert_eq!(route.backend_expected(), backend_expected, "{source:?}");
-            // Exactly one of the two always holds: a route either builds its catalog
-            // from the venue or needs the backend, and never both or neither.
-            assert_ne!(route.venue_catalog_available(), route.backend_expected());
-        }
-    }
-
-    #[test]
-    fn the_guest_banner_only_reports_a_real_market_data_problem() {
-        // A venue-backed source — local ccxt polling or a declared feed — is serving
-        // the panes, so a missing or unreachable backend must not be reported on its
-        // behalf, whatever the flags say.
-        for backend_configured in [true, false] {
-            for gateway_failed in [true, false] {
-                assert!(!market_data_problem(
-                    MarketRoute::Local,
-                    backend_configured,
-                    gateway_failed
-                ));
-                assert!(!market_data_problem(
-                    MarketRoute::Feed("my-feed".to_string()),
-                    backend_configured,
-                    gateway_failed
-                ));
+    fn no_source_value_yields_a_backend_route() {
+        // Every value the environment, a settings record or the settings page can
+        // produce, including the retired one and a typo.
+        for raw in [
+            "",
+            "auto",
+            "local",
+            "LOCAL",
+            "gateway",
+            "Gateway",
+            "ccxt",
+            "feed",
+            "feed:desk",
+        ] {
+            match MarketSource::parse(raw).resolve() {
+                MarketRoute::Local | MarketRoute::Feed(_) => {}
             }
         }
-
-        // The gateway with no origin at all is the "No API service URL configured"
-        // case; a healthy gateway says nothing.
-        assert!(market_data_problem(MarketRoute::Gateway, false, false));
-        assert!(!market_data_problem(MarketRoute::Gateway, true, false));
-        // A configured origin that could not be reached is still reported.
-        assert!(market_data_problem(MarketRoute::Gateway, true, true));
+        // And the default a fresh install runs on.
+        assert_eq!(MarketSource::default().resolve(), MarketRoute::Local);
     }
 
     #[test]
@@ -1808,11 +1572,13 @@ mod tests {
 
         // (env, settings, expected value, expected origin)
         let matrix = [
+            // The retired backend value selects nothing, wherever it is written: the
+            // next configured value, or the venue default, wins instead.
             (
                 Some("gateway"),
                 Some("local"),
-                MarketSource::Gateway,
-                Environment,
+                MarketSource::Local,
+                Settings,
             ),
             (
                 Some("local"),
@@ -1820,7 +1586,8 @@ mod tests {
                 MarketSource::Local,
                 Environment,
             ),
-            (None, Some("gateway"), MarketSource::Gateway, Settings),
+            (None, Some("gateway"), MarketSource::Local, Default),
+            (None, Some("local"), MarketSource::Local, Settings),
             (
                 None,
                 Some("feed:my-feed"),
@@ -1830,12 +1597,7 @@ mod tests {
             (None, None, MarketSource::Local, Default),
             (Some("   "), Some(""), MarketSource::Local, Default),
             // A typo must neither win nor look like a deliberate choice in the UI.
-            (
-                Some("ccxt"),
-                Some("gateway"),
-                MarketSource::Gateway,
-                Settings,
-            ),
+            (Some("ccxt"), Some("gateway"), MarketSource::Local, Default),
             (Some("ccxt"), None, MarketSource::Local, Default),
             // `auto` is an explicit environment choice even though it means the venue.
             (Some("auto"), None, MarketSource::Local, Environment),
@@ -1903,11 +1665,13 @@ mod tests {
         assert_eq!(transport_preference().value, TransportChoice::Ws);
 
         // A commit takes effect on the very next decision — no restart, no cache to
-        // clear.
+        // clear. A record that still says `gateway` (written before the backend stopped
+        // serving market data) normalises to the venue instead of pointing every pane at
+        // a source that does not exist.
         apply_settings(Some("gateway"), Some("rest"));
-        assert_eq!(source_preference().value, MarketSource::Gateway);
+        assert_eq!(source_preference().value, MarketSource::Local);
         assert_eq!(source_preference().origin, PrefOrigin::Settings);
-        assert_eq!(route(), MarketRoute::Gateway);
+        assert_eq!(route(), MarketRoute::Local);
         assert_eq!(transport_preference().value, TransportChoice::Rest);
         assert_eq!(transport_preference().origin, PrefOrigin::Settings);
 
@@ -2085,33 +1849,6 @@ mod tests {
 
     // -- candles -----------------------------------------------------------
 
-    #[test]
-    fn maps_ohlcv_rows_and_drops_unusable_ones() {
-        let good = ohlcv_to_candle(&[1_700_000_000_000.0, 10.0, 12.0, 9.0, 11.0, 5.0]);
-        assert_eq!(
-            good,
-            Some(OhlcvCandle {
-                timestamp: 1_700_000_000_000,
-                open: 10.0,
-                high: 12.0,
-                low: 9.0,
-                close: 11.0,
-                volume: 5.0,
-            })
-        );
-        // Seconds are normalised to milliseconds.
-        assert_eq!(
-            ohlcv_to_candle(&[1_700_000_000.0, 1.0, 1.0, 1.0, 1.0, 0.0])
-                .map(|candle| candle.timestamp),
-            Some(1_700_000_000_000)
-        );
-        // An empty window: no timestamp, no candle.
-        assert_eq!(ohlcv_to_candle(&[0.0, 1.0, 1.0, 1.0, 1.0, 0.0]), None);
-        // NaN prices poison indicators downstream.
-        assert_eq!(ohlcv_to_candle(&[1.0, f64::NAN, 1.0, 1.0, 1.0, 1.0]), None);
-        assert_eq!(ohlcv_to_candle(&[1.0, 0.0, 1.0, 1.0, 1.0, 1.0]), None);
-    }
-
     fn candle(timestamp: i64, close: f64) -> OhlcvCandle {
         OhlcvCandle {
             timestamp,
@@ -2212,140 +1949,6 @@ mod tests {
         let mut candles = vec![candle(1_000, 1.0)];
         merge_candles(&mut candles, &[]);
         assert_eq!(candles.len(), 1);
-    }
-
-    // -- order book --------------------------------------------------------
-
-    fn book_row(price: f64, amount: f64) -> [f64; 2] {
-        [price, amount]
-    }
-
-    #[test]
-    fn maps_order_book_sides_best_first_and_drops_bad_levels() {
-        let raw = CcxtOrderBook {
-            symbol: Some("BTC/USDT".to_string()),
-            timestamp: Some(1_700_000_000_000),
-            bids: vec![
-                book_row(100.0, 1.0),
-                book_row(f64::NAN, 2.0),
-                book_row(0.0, 3.0),
-                book_row(102.0, 1.5),
-                book_row(101.0, 0.0),
-                book_row(99.0, f64::INFINITY),
-            ],
-            asks: vec![
-                book_row(105.0, 2.0),
-                book_row(103.0, 1.0),
-                book_row(104.0, -1.0),
-                book_row(106.0, 3.0),
-            ],
-            nonce: Some(42),
-            ..Default::default()
-        };
-
-        let book = map_order_book("binance", "BTC/USDT", &raw);
-        assert_eq!(
-            book.bids.iter().map(|l| l.price).collect::<Vec<_>>(),
-            vec![102.0, 100.0]
-        );
-        assert_eq!(
-            book.asks.iter().map(|l| l.price).collect::<Vec<_>>(),
-            vec![103.0, 105.0, 106.0]
-        );
-        assert_eq!(book.timestamp_ms, 1_700_000_000_000);
-        assert_eq!(book.nonce, Some(42));
-        assert_eq!(book.best_bid(), Some(102.0));
-        assert_eq!(book.best_ask(), Some(103.0));
-    }
-
-    #[test]
-    fn negative_book_nonce_is_dropped_not_wrapped() {
-        let raw = CcxtOrderBook {
-            bids: vec![book_row(100.0, 1.0)],
-            asks: vec![book_row(101.0, 1.0)],
-            nonce: Some(-1),
-            ..Default::default()
-        };
-        assert_eq!(map_order_book("okx", "BTC/USDT", &raw).nonce, None);
-    }
-
-    // -- ticker / trades ---------------------------------------------------
-
-    #[test]
-    fn maps_ticker_statistics_onto_a_tick() {
-        let raw = Ticker {
-            symbol: "BTC/USDT".to_string(),
-            timestamp: Some(1_700_000_000_000),
-            last: Some(50_000.0),
-            open: Some(48_000.0),
-            high: Some(51_000.0),
-            low: Some(47_500.0),
-            quote_volume: Some(1_234_567.0),
-            ..Default::default()
-        };
-        let tick = map_ticker("binance", "BTC/USDT", &raw).expect("ticker maps");
-        assert_eq!(tick.exchange, "binance");
-        assert_eq!(tick.symbol, "BTC/USDT");
-        assert_eq!(tick.price, 50_000.0);
-        assert_eq!(tick.amount, 0.0, "a ticker is not a fill");
-        assert_eq!(tick.side, TradeSide::Unknown);
-        assert_eq!(tick.timestamp_ms, 1_700_000_000_000);
-        assert_eq!(tick.open_24h, Some(48_000.0));
-        assert_eq!(tick.high_24h, Some(51_000.0));
-        assert_eq!(tick.low_24h, Some(47_500.0));
-        assert_eq!(tick.quote_volume_24h, Some(1_234_567.0));
-        // No percentage from the venue: derived from the 24h open.
-        let change = tick.change_24h_percent.expect("derived change");
-        assert!((change - ((50_000.0 - 48_000.0) / 48_000.0) * 100.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn ticker_falls_back_to_close_and_rejects_a_priceless_snapshot() {
-        let raw = Ticker {
-            close: Some(1.5),
-            ..Default::default()
-        };
-        assert_eq!(
-            map_ticker("kraken", "XBT/USD", &raw).map(|t| t.price),
-            Some(1.5)
-        );
-        assert!(map_ticker("kraken", "XBT/USD", &Ticker::default()).is_none());
-    }
-
-    #[test]
-    fn maps_trade_sides() {
-        assert_eq!(trade_side(Some("buy")), TradeSide::Buy);
-        assert_eq!(trade_side(Some("SELL")), TradeSide::Sell);
-        assert_eq!(trade_side(Some(" bid ")), TradeSide::Buy);
-        assert_eq!(trade_side(None), TradeSide::Unknown);
-        assert_eq!(trade_side(Some("cross")), TradeSide::Unknown);
-    }
-
-    #[test]
-    fn maps_trades_with_id_and_side() {
-        let raw = Trade {
-            id: Some("884422".to_string()),
-            symbol: "BTC/USDT".to_string(),
-            timestamp: Some(1_700_000_000_000),
-            side: Some("sell".to_string()),
-            price: Some(50_100.0),
-            amount: Some(0.25),
-            ..Default::default()
-        };
-        let tick = map_trade("bybit", "BTC/USDT", &raw).expect("trade maps");
-        assert_eq!(tick.trade_id.as_deref(), Some("884422"));
-        assert_eq!(tick.side, TradeSide::Sell);
-        assert_eq!(tick.price, 50_100.0);
-        assert_eq!(tick.amount, 0.25);
-        assert_eq!(tick.timestamp_ms, 1_700_000_000_000);
-
-        // A row without a price is not a fill.
-        let empty = Trade {
-            price: Some(0.0),
-            amount: Some(1.0),
-            ..Default::default()
-        };
-        assert!(map_trade("bybit", "BTC/USDT", &empty).is_none());
     }
 
     // -- catalog -----------------------------------------------------------

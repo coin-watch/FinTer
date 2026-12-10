@@ -1856,15 +1856,12 @@ impl PaneGridRenderer {
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap(px(2.0))
+                                    // Only the account/content modules can run out of
+                                    // credits: market panes are served by the venue through
+                                    // ccxt and never touch the credit ledger.
                                     .when({
                                         let mod_name = match module_type.to_lowercase().as_str() {
-                                            "chart" => "Chart",
-                                            "ticker" => "Ticker",
-                                            "orderbook" => "OrderBook",
                                             "agent" | "ai" | "assistant" => "AI Agent",
-                                            "trades" | "tape" => "Tape",
-                                            "execution" | "tradedesk" => "Trade",
-                                            "watchlist" => "Watchlist",
                                             "positions" => "Positions",
                                             "marketcap" => "MarketCap",
                                             "newsfeed" => "Newsfeed",
@@ -2175,18 +2172,12 @@ impl PaneGridRenderer {
                                             bridge_config.kline = false;
                                             bridge_config.ticker = true;
                                         }
-                                        if let Ok(Some(session)) = crate::data::session_store::load_session() {
-                                            bridge_config.access_token = Some(session.access_token);
-                                        }
                                         let bridge_config_clone = bridge_config.clone();
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let rx = bridge.subscribe_ohlcv();
                                                 let tick_rx = bridge.subscribe();
                                                 let feed = crate::data::candle_feed::CandleFeed::new(rx, Some(tick_rx), Some(timeframe.clone()));
-                                                if !crate::data::local_market::market_data_available() {
-                                                    feed.set_error("No API service URL configured. Configure in Settings to stream data.".to_string());
-                                                }
                                                 let title = format!("{} {}", crate::data::products::exchange_display_name(&exchange), symbol);
                                                 let tf = timeframe.clone();
 
@@ -2355,9 +2346,6 @@ impl PaneGridRenderer {
                                         bridge_config.trades = false;
                                         bridge_config.kline = false;
                                         bridge_config.fetch_history = false;
-                                        if let Ok(Some(session)) = crate::data::session_store::load_session() {
-                                            bridge_config.access_token = Some(session.access_token);
-                                        }
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::orderbook_feed::OrderBookFeed::new(bridge.subscribe_orderbook());
@@ -2429,9 +2417,6 @@ impl PaneGridRenderer {
                                         bridge_config.orderbook = false;
                                         bridge_config.kline = false;
                                         bridge_config.fetch_history = false;
-                                        if let Ok(Some(session)) = crate::data::session_store::load_session() {
-                                            bridge_config.access_token = Some(session.access_token);
-                                        }
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::feed::TickFeed::new(bridge.subscribe_trades());
@@ -2521,9 +2506,6 @@ impl PaneGridRenderer {
                                         bridge_config.orderbook = false;
                                         bridge_config.kline = false;
                                         bridge_config.fetch_history = false;
-                                        if let Ok(Some(session)) = crate::data::session_store::load_session() {
-                                            bridge_config.access_token = Some(session.access_token);
-                                        }
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::feed::TickFeed::new(bridge.subscribe());

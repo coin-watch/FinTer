@@ -40,31 +40,24 @@ impl TickerPanel {
     ) -> Self {
         // Coalesce external updates; weak access ends the task on panel close.
         cx.spawn(async move |this, cx| {
-            let mut last_credit_rev = u64::MAX;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                 if this.update(cx, |panel, cx| {
-                    let credit_rev = crate::data::credits::CreditStore::revision();
-                    let credit_changed = credit_rev != last_credit_rev;
-                    last_credit_rev = credit_rev;
-                    if panel.pump_events() || credit_changed { cx.notify(); }
+                    if panel.pump_events() { cx.notify(); }
                 }).is_err() { break; }
             }
         }).detach();
         let mut config = BridgeConfig::default_dev(exchange, symbol);
         config.set_market_type(market_type);
         config.timeframe = "1h".to_string();
-        // CoinWatch's ticker sparkline reuses the standard 500-candle snapshot.
+        // The sparkline reuses the standard 500-candle snapshot.
         config.ohlcv_limit = 500;
         config.trades = false;
         config.orderbook = false;
         config.kline = false;
         // The explicit task below owns this snapshot; do not fetch it again as
-        // a side effect of starting the ticker's WebSocket bridge.
+        // a side effect of starting the ticker's stream.
         config.fetch_history = false;
-        if let Ok(Some(session)) = crate::data::session_store::load_session() {
-            config.access_token = Some(session.access_token);
-        }
 
         // A ticker panel owns exactly one bridge and consumes only its ticker
         // stream. Do not merge kline updates into this receiver: kline and
@@ -177,25 +170,9 @@ impl Render for TickerPanel {
 
         let colors = &cx.theme().colors;
 
-        let credit_error = crate::data::credits::CreditStore::module_error("Ticker");
-        if let Some(ref ce) = credit_error {
-            let is_compact = self.height < 95.0;
-            return div()
-                .size_full()
-                .bg(colors.background)
-                .child(crate::components::ui::credit_alert::render_credits_exhausted_empty(
-                    "Ticker Feed",
-                    Some(ce),
-                    is_compact,
-                    cx.theme(),
-                ))
-                .into_any_element();
-        }
-
         if self.is_loading {
-            // Local ccxt polling answers the ticker with no backend, so this is only
-            // a configuration hint when no market-data source exists at all.
-            let has_api = crate::data::local_market::market_data_available();
+            // The venue answers the ticker with no backend configured, so this is
+            // "not yet", never a configuration hint.
             return div()
                 .size_full()
                 .flex()
@@ -209,17 +186,13 @@ impl Render for TickerPanel {
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(colors.muted_foreground)
-                        .child(if has_api { "Waiting for connection..." } else { "No data fetched" }),
+                        .child("Waiting for connection..."),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(colors.muted_foreground.opacity(0.6))
-                        .child(if has_api {
-                            "Streaming ticker"
-                        } else {
-                            "Guest session: configure API URL in Settings"
-                        }),
+                        .child("Streaming ticker"),
                 )
                 .into_any_element();
         }

@@ -49,7 +49,6 @@ use std::time::Duration;
 use ccxt::types::{OHLCV, OrderBook as CcxtOrderBook, Ticker as CcxtTicker, Trade as CcxtTrade};
 use ccxt::{Config, Params};
 use ccxt_pro::{TypedExchange as ProExchange, TypedExchangeExt as ProExchangeExt};
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -108,7 +107,7 @@ const MAX_TRACKED_TRADES: usize = 8_192;
 /// How the local ccxt source delivers live updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transport {
-    /// `watch_*` subscriptions in [`supervise`].
+    /// `watch_*` subscriptions in [`serve`].
     Ws,
     /// The REST pollers in [`crate::data::local_feed`].
     Rest,
@@ -381,7 +380,7 @@ pub(crate) fn ticker_tick(
     symbol: &str,
     ticker: &CcxtTicker,
 ) -> Option<UnifiedTick> {
-    local_market::map_ticker(exchange, symbol, ticker)
+    crate::data::normalize::ccxt::ticker(exchange, symbol, ticker)
 }
 
 /// Map one pushed book onto a snapshot, depth-limited and never empty.
@@ -398,7 +397,7 @@ pub(crate) fn book_snapshot(
     book: &CcxtOrderBook,
     depth: usize,
 ) -> Option<OrderBook> {
-    let mut mapped = local_market::map_order_book(exchange, symbol, book);
+    let mut mapped = crate::data::normalize::ccxt::book_from(book, exchange, symbol);
     if mapped.bids.is_empty() || mapped.asks.is_empty() {
         // Venues open a subscription with a partial snapshot, so a one-sided book turns
         // up routinely. Publishing it would blank a side of a book that is still valid,
@@ -426,7 +425,7 @@ pub(crate) fn trade_batch(
     let mut fresh: Vec<UnifiedTick> = Vec::with_capacity(trades.len());
     let mut batch_keys: Vec<String> = Vec::with_capacity(trades.len());
     for trade in trades {
-        let Some(tick) = local_market::map_trade(exchange, symbol, &trade) else {
+        let Some(tick) = crate::data::normalize::ccxt::trade(exchange, symbol, &trade) else {
             continue;
         };
         let key = local_feed::trade_key(&tick);
@@ -446,7 +445,7 @@ pub(crate) fn trade_batch(
 pub(crate) fn candle_batch(rows: &[OHLCV]) -> Vec<OhlcvCandle> {
     let mut candles: Vec<OhlcvCandle> = Vec::with_capacity(rows.len());
     for row in rows {
-        if let Some(candle) = local_market::ohlcv_to_candle(row) {
+        if let Some(candle) = crate::data::normalize::ccxt::candle_from_row(row) {
             candles.push(candle);
         }
     }
@@ -481,55 +480,6 @@ pub(crate) async fn serve(
         return;
     }
     serve_channel(ctx, channel, cancel).await;
-}
-
-/// Run the socket provider for one bridge.
-///
-/// Every channel is independent: each gets its own task, its own client and its own
-/// route, so a channel that cannot be streamed is polled over REST while the other
-/// three keep streaming. A pane only falls back wholesale when the venue has no socket
-/// adapter in this build at all.
-pub(crate) async fn supervise(ctx: PollContext, cancel: CancellationToken) {
-    let transport = choose_transport(Transport::configured(), pro_available(&ctx.config.exchange));
-    let exchange = ctx.config.exchange.trim().to_ascii_lowercase();
-    let compiled = crate::data::exchange_balance::is_exchange_available(&exchange);
-    let channels = local_feed::channels_for(&ctx.config);
-
-    if channels.is_empty() {
-        // Nothing wanted: no task, no log line about a source that serves nothing.
-        return;
-    }
-    if transport == Transport::Rest || !compiled {
-        debug!(
-            "local market: websocket unavailable for {} — polling instead",
-            ctx.label()
-        );
-        local_feed::supervise(ctx, cancel).await;
-        return;
-    }
-
-    info!(
-        "local market: streaming {} over the venue socket [channels={:?}]",
-        ctx.label(),
-        channels
-            .iter()
-            .map(|channel| channel.as_str())
-            .collect::<Vec<_>>()
-    );
-
-    // One task per channel: `serve_channel` decides between the socket and the poller
-    // for its own channel, so a channel this venue cannot stream reliably never delays
-    // or disturbs the three that can.
-    let mut tasks: JoinSet<()> = JoinSet::new();
-    for channel in channels {
-        let ctx = ctx.clone();
-        let cancel = cancel.clone();
-        tasks.spawn(async move { serve_channel(ctx, channel, cancel).await });
-    }
-
-    cancel.cancelled().await;
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 }
 
 /// Channels a venue's socket cannot carry reliably, so they are polled from the start.
@@ -756,7 +706,7 @@ async fn watch_once(
             let Some(tick) = ticker_tick(&exchange, &symbol, &ticker) else {
                 return Ok(false);
             };
-            crate::data::feed_stream::publish_tick(ctx, tick);
+            crate::data::normalize::publish_tick(ctx, tick);
             Ok(true)
         }
         local_feed::Channel::Orderbook => {
@@ -777,7 +727,7 @@ async fn watch_once(
             let Some(book) = book_snapshot(&exchange, &symbol, &book, depth as usize) else {
                 return Ok(false);
             };
-            crate::data::feed_stream::publish_book(ctx, book);
+            crate::data::normalize::publish_book(ctx, book);
             Ok(true)
         }
         local_feed::Channel::Trades => {
@@ -817,7 +767,7 @@ async fn watch_once(
             if candles.is_empty() {
                 return Ok(false);
             }
-            crate::data::feed_stream::publish_candles(ctx, candles);
+            crate::data::normalize::publish_candles(ctx, candles);
             Ok(true)
         }
     }
@@ -844,7 +794,7 @@ async fn bootstrap_history(ctx: &PollContext, _unified: &str) {
                 candles.len(),
                 ctx.label()
             );
-            crate::data::feed_stream::publish_candles(ctx, candles);
+            crate::data::normalize::publish_candles(ctx, candles);
         }
         Ok(_) => warn!(
             "local market: no {} history for {}",
@@ -871,7 +821,9 @@ mod tests {
 
     fn config() -> BridgeConfig {
         let mut config = BridgeConfig::default_dev("binance", "BTC/USDT");
-        config.source = local_market::MarketSource::Gateway;
+        // The venue route, pinned: these tests choose a transport and decode frames, so
+        // the source only has to stay independent of the process-wide preference.
+        config.source = local_market::MarketSource::Local;
         config
     }
 

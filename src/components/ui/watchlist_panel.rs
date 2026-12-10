@@ -463,21 +463,6 @@ impl Render for WatchlistPanel {
             }
         });
 
-        let credit_error = crate::data::credits::CreditStore::module_error("Watchlist");
-
-        if let Some(ref ce) = credit_error {
-            return v_flex()
-                .size_full()
-                .bg(colors.background)
-                .overflow_hidden()
-                .child(crate::components::ui::credit_alert::render_credits_exhausted_empty(
-                    "Watchlist",
-                    Some(ce),
-                    is_compact,
-                    cx.theme(),
-                ));
-        }
-
         v_flex()
             .size_full()
             .bg(colors.background)
@@ -835,9 +820,6 @@ async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked:
             config.orderbook = false;
             config.kline = false;
             config.fetch_history = false;
-            if let Ok(Some(session)) = crate::data::session_store::load_session() {
-                config.access_token = Some(session.access_token);
-            }
             if let Ok(bridge) = crate::data::bridge::Bridge::start(config) {
                 let bridge = Arc::new(bridge);
                 let rx = bridge.subscribe();

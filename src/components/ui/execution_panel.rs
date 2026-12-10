@@ -127,19 +127,15 @@ impl ExecutionPanel {
         cx.spawn(async move |this, cx| {
             let mut last_seq = feed_for_timer.sequence();
             let mut last_ver = 0;
-            let mut last_credit_rev = u64::MAX;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
                     .await;
                 let sequence = feed_for_timer.sequence();
                 let ver = TradeStore::global().lock().unwrap().version;
-                let credit_rev = crate::data::credits::CreditStore::revision();
-                let changed =
-                    sequence != last_seq || ver != last_ver || credit_rev != last_credit_rev;
+                let changed = sequence != last_seq || ver != last_ver;
                 last_seq = sequence;
                 last_ver = ver;
-                last_credit_rev = credit_rev;
                 if this
                     .update(cx, |this, cx| {
                         if changed {
@@ -1348,23 +1344,6 @@ impl Render for ExecutionPanel {
         let is_very_narrow = self.width < 290.0;
         let is_compact_h = self.height < 380.0;
         let is_micro_h = self.height < 290.0;
-
-        let credit_error = crate::data::credits::CreditStore::module_error("Trade");
-
-        if let Some(ref ce) = credit_error {
-            return v_flex()
-                .size_full()
-                .overflow_hidden()
-                .bg(c.background)
-                .child(
-                    crate::components::ui::credit_alert::render_credits_exhausted_empty(
-                        "Trading Desk",
-                        Some(ce),
-                        is_compact_h || is_narrow,
-                        cx.theme(),
-                    ),
-                );
-        }
 
         // The pane's product is the desk's product. When the venue cannot serve
         // it, say so instead of showing another product's market.

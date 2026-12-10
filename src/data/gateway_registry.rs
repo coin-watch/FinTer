@@ -1,25 +1,28 @@
-/// Gateway registry — live exchange and symbol lists from `coinwat.ch`.
+/// Exchange and symbol catalog for the watchlist, trade desk and pane menus.
 ///
-/// Populated asynchronously in the background at startup; falls back to
-/// built-in defaults until the API responds so the UI is never blocked.
+/// Populated asynchronously in the background from ccxt `load_markets` — the venue is
+/// the only catalog there is, coinwatch.ch serves no market data — and falls back to the
+/// built-in lists so the UI is never blocked and never empty.
+///
+/// The type keeps its historical name and its whole public API because dozens of
+/// call sites read it; nothing outside this module cares where the lists come from.
 ///
 /// Access via the process-wide singleton [`GatewayRegistry::global()`].
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
-use crate::data::client::{service_base_url, tokio_runtime};
-use crate::data::exchanges::{parse_exchanges_body, parse_symbols_body};
+use crate::data::client::tokio_runtime;
 use crate::data::models::{ExchangeInfo, MarketInfo, SymbolInfo};
-use crate::data::session_store;
 
 // ---------------------------------------------------------------------------
 // Defaults — shown while the API fetch is in flight
 // ---------------------------------------------------------------------------
 
-/// Exchange catalog advertised by CoinWatch (`COINWATCH_EXCHANGES`).
-/// Used only until the API fetch completes or when it is unreachable.
+/// The exchange catalog this build offers, in contract order.
+///
+/// It is also the fallback the UI reads until the venue resolve completes.
 const DEFAULT_EXCHANGES: &[&str] = &[
     // Contract order: one catalog id is one venue, and Binance is three of
     // them — spot, COIN-M and USD-M. A product with a dedicated id of its own
@@ -98,7 +101,7 @@ const DEFAULT_HYPERLIQUID_SYMBOLS: &[&str] = &[
 const DEFAULT_KRAKEN_FUTURES_SYMBOLS: &[&str] = &["BTC/USD:USD", "ETH/USD:USD", "SOL/USD:USD"];
 
 /// Quote and settle conventions differ per venue; keep the fallback usable
-/// until `/api/v1/symbols` responds.
+/// until the venue's `load_markets` responds.
 fn default_symbols(exchange: &str) -> &'static [&'static str] {
     match exchange.trim().to_ascii_lowercase().as_str() {
         "binancecoinm" => DEFAULT_COINM_SYMBOLS,
@@ -110,9 +113,8 @@ fn default_symbols(exchange: &str) -> &'static [&'static str] {
     }
 }
 
-/// Venues this binary can actually instantiate. The API catalog may be
-/// ahead of (or behind) the compiled feature set; never surface a venue the
-/// build cannot use.
+/// Venues this binary can actually instantiate. A venue the build cannot use is
+/// never surfaced, whatever row it came from.
 pub(crate) fn is_compiled_exchange(id: &str) -> bool {
     ccxt::from_id(id, None).is_some()
 }
@@ -145,19 +147,11 @@ fn compiled_exchange_infos(infos: Vec<ExchangeInfo>) -> Vec<ExchangeInfo> {
 
 /// True when this build must not start a background network fetch.
 ///
-/// The registry is populated from the CoinWatch catalog or, in local market mode,
-/// from ccxt `load_markets`. Both are network calls, and unit tests pin the
-/// built-in fallback lists instead — a spawned fetch would otherwise keep talking
-/// to a venue after the assertions ran (and on a bare CI runner it would take the
-/// local `load_markets` path).
+/// The registry is populated from ccxt `load_markets`, a network call, and unit tests
+/// pin the built-in fallback lists instead — a spawned fetch would otherwise keep
+/// talking to a venue after the assertions ran.
 const fn network_fetch_disabled() -> bool {
     cfg!(test)
-}
-
-/// REST base shared with `ApiClient` and `BridgeConfig`.
-/// Its build-channel default is staging on beta and production on release.
-fn gateway_base() -> String {
-    service_base_url()
 }
 
 // ---------------------------------------------------------------------------
@@ -168,10 +162,16 @@ fn gateway_base() -> String {
 struct RegistryInner {
     exchanges: Vec<String>,
     exchange_infos: Vec<ExchangeInfo>,
-    /// True once the CoinWatch exchange request has completed successfully.
+    /// True once the exchange list has been resolved (compiled venues, or the venue
+    /// list `load_markets` confirmed).
     exchanges_loaded: bool,
     exchanges_fetch_in_flight: bool,
-    /// True if the last fetch attempt failed or no endpoint was configured.
+    /// True if the last catalog attempt failed.
+    ///
+    /// No market-data path can set this any more: the exchange list is the compiled
+    /// matrix and a symbol list falls back to the built-in one. The flag stays because
+    /// account-side callers read it — and it must never claim a backend problem for a
+    /// source that does not use one.
     fetch_failed: bool,
     /// exchange_id → list of symbol strings
     symbols: HashMap<String, Vec<String>>,
@@ -213,7 +213,7 @@ impl GatewayRegistry {
 
     /// Returns the current exchange list as IDs.
     ///
-    /// Returns built-in defaults until the API fetch completes.
+    /// Returns the built-in matrix until the venue resolve completes.
     pub fn exchanges(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
         if inner.exchanges.is_empty() {
@@ -226,7 +226,7 @@ impl GatewayRegistry {
         }
     }
 
-    /// Returns only the exchanges confirmed loaded from the CoinWatch API.
+    /// Returns only the exchanges confirmed loaded from a catalog source.
     pub fn api_loaded_exchanges(&self) -> Option<Vec<String>> {
         let inner = self.inner.lock().unwrap();
         if inner.exchanges_loaded && !inner.exchanges.is_empty() {
@@ -242,7 +242,7 @@ impl GatewayRegistry {
         inner.fetch_failed
     }
 
-    /// Returns true if exchanges were successfully loaded from the API.
+    /// Returns true if the exchange list has been resolved.
     pub fn is_loaded(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.exchanges_loaded
@@ -266,7 +266,7 @@ impl GatewayRegistry {
 
     /// Product families the loaded catalog advertises for `exchange`.
     ///
-    /// Returns `None` when the API has not supplied markets for the venue, so
+    /// Returns `None` when no catalog source has supplied markets for the venue, so
     /// callers can keep their narrower offline fallback.
     pub fn catalog_markets(&self, exchange: &str) -> Option<Vec<MarketInfo>> {
         let lower = exchange.trim().to_lowercase();
@@ -281,8 +281,8 @@ impl GatewayRegistry {
 
     /// Product families for `exchange`, falling back to the compiled matrix.
     ///
-    /// The fallback matches the CoinWatch catalog so the UI can offer every
-    /// product before the exchange fetch completes.
+    /// The fallback matches the catalog so the UI can offer every product before the
+    /// venue's `load_markets` completes.
     pub fn markets(&self, exchange: &str) -> Vec<MarketInfo> {
         self.catalog_markets(exchange)
             .unwrap_or_else(|| fallback_market_infos(exchange))
@@ -290,8 +290,8 @@ impl GatewayRegistry {
 
     /// Returns the symbol list for `exchange`.
     ///
-    /// Returns built-in defaults until the exchange's symbol fetch completes.
-    /// Automatically triggers a background fetch on first call for this exchange.
+    /// Returns built-in defaults until the venue's `load_markets` completes.
+    /// Automatically triggers a background load on first call for this exchange.
     pub fn symbols(&self, exchange: &str) -> Vec<String> {
         let lower = exchange.trim().to_lowercase();
         let fetching = {
@@ -364,7 +364,7 @@ impl GatewayRegistry {
             .collect()
     }
 
-    /// Check if symbols for `exchange` have been loaded from the API.
+    /// Check if symbols for `exchange` have been loaded from the venue.
     pub fn symbols_loaded(&self, exchange: &str) -> bool {
         let lower = exchange.trim().to_lowercase();
         let inner = self.inner.lock().unwrap();
@@ -375,40 +375,45 @@ impl GatewayRegistry {
     // Background fetches
     // -----------------------------------------------------------------------
 
-    /// Kick off a background fetch for the full exchange list.
+    /// Kick off a background resolve for the full exchange list.
     pub fn prefetch_exchanges(&self) {
         self.prefetch_exchanges_with_token(None);
     }
 
-    /// Kick off a background fetch for the exchange list, using an explicit session token if provided.
-    pub fn prefetch_exchanges_with_token(&self, token: Option<&str>) {
+    /// Kick off a background resolve for the exchange list.
+    ///
+    /// `_token` is accepted for call-site compatibility and no longer used: the list is
+    /// this build's compiled matrix, so there is nothing to authenticate a request for.
+    pub fn prefetch_exchanges_with_token(&self, _token: Option<&str>) {
         if network_fetch_disabled() {
             return;
         }
         let inner = Arc::clone(&self.inner);
         {
             let mut guard = inner.lock().unwrap();
-            // Exchange catalogue is process-cached. Never start another request
+            // Exchange catalogue is process-cached. Never start another resolve
             // while one is in flight or after a successful load.
             if guard.exchanges_loaded || guard.exchanges_fetch_in_flight {
                 return;
             }
             guard.exchanges_fetch_in_flight = true;
         }
-        let token_opt = token.map(str::to_string);
         tokio_runtime().spawn(async move {
-            fetch_exchanges(inner, token_opt.as_deref()).await;
+            fetch_exchanges(inner).await;
         });
     }
 
-    /// Kick off a background fetch for `exchange` symbols (no-op if already
+    /// Kick off a background load for `exchange` symbols (no-op if already
     /// loaded or currently fetching).
     pub fn prefetch_symbols(&self, exchange: &str) {
         self.prefetch_symbols_with_token(exchange, None);
     }
 
-    /// Kick off a background fetch for `exchange` symbols with optional token.
-    pub fn prefetch_symbols_with_token(&self, exchange: &str, token: Option<&str>) {
+    /// Kick off a background load for `exchange` symbols.
+    ///
+    /// `_token` is accepted for call-site compatibility and no longer used: the symbols
+    /// come from the venue's public `load_markets`.
+    pub fn prefetch_symbols_with_token(&self, exchange: &str, _token: Option<&str>) {
         if network_fetch_disabled() {
             return;
         }
@@ -428,24 +433,24 @@ impl GatewayRegistry {
 
         let inner = Arc::clone(&self.inner);
         let exchange = exchange.to_string();
-        let token_opt = token.map(str::to_string);
         tokio_runtime().spawn(async move {
-            fetch_symbols(inner, &exchange, token_opt.as_deref()).await;
+            fetch_local_symbols(inner, &exchange).await;
         });
     }
 
-    /// Force a background fetch for `exchange` symbols, bypassing the cache.
+    /// Force a background load for `exchange` symbols, bypassing the cache.
     pub fn force_refresh_symbols(&self, exchange: &str) {
         self.force_refresh_symbols_with_token(exchange, None);
     }
 
-    /// Force a background fetch for `exchange` symbols with optional token.
-    pub fn force_refresh_symbols_with_token(&self, exchange: &str, token: Option<&str>) {
+    /// Force a background load for `exchange` symbols.
+    ///
+    /// `_token` is accepted for call-site compatibility and no longer used.
+    pub fn force_refresh_symbols_with_token(&self, exchange: &str, _token: Option<&str>) {
         let inner = Arc::clone(&self.inner);
         let exchange = exchange.to_string();
-        let token_opt = token.map(str::to_string);
         tokio_runtime().spawn(async move {
-            fetch_symbols(inner, &exchange, token_opt.as_deref()).await;
+            fetch_local_symbols(inner, &exchange).await;
         });
     }
 
@@ -485,203 +490,36 @@ impl GatewayRegistry {
 // Async fetch helpers
 // ---------------------------------------------------------------------------
 
-async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>, token: Option<&str>) {
-    if crate::data::local_market::venue_catalog_available() {
-        // Local ccxt polling and a declared feed both address venues directly, so
-        // there is no catalog endpoint to ask: the exchange list is whatever this
-        // build compiled, the same matrix the offline fallback uses. No network, so
-        // this cannot fail and cannot leave `fetch_failed` set (the guest banner
-        // keys off that flag — a working feed must not look like a broken backend).
-        let infos: Vec<ExchangeInfo> = compiled_default_exchanges()
-            .iter()
-            .map(|&id| {
-                let label = crate::data::products::exchange_label(id).unwrap_or("Exchange");
-                ExchangeInfo::new(id, id, label)
-            })
-            .collect();
-        let mut guard = inner.lock().unwrap();
-        guard.exchanges = infos.iter().map(|info| info.id.clone()).collect();
-        guard.exchange_infos = infos;
-        guard.exchanges_loaded = true;
-        guard.fetch_failed = false;
-        guard.exchanges_fetch_in_flight = false;
-        info!(
-            "GatewayRegistry: {} compiled exchanges (market data does not come from the gateway)",
-            guard.exchanges.len()
-        );
-        return;
-    }
-
-    let base = gateway_base();
-    if base.trim().is_empty() {
-        let mut guard = inner.lock().unwrap();
-        guard.exchanges_fetch_in_flight = false;
-        // A missing origin is only a failure for a source that was supposed to use
-        // one. Local and feed builds reach this branch with no catalog endpoint by
-        // design; reporting that as a backend failure is what made a healthy feed
-        // raise the guest banner.
-        guard.fetch_failed = crate::data::local_market::backend_expected();
-        return;
-    }
-    let url = format!("{base}/api/v1/exchanges");
-    info!("GatewayRegistry: fetching exchanges from API: {url}");
-
-    let client = reqwest::Client::new();
-    let mut req = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .header("Origin", base.clone())
-        .header("Referer", format!("{}/", base));
-
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    } else if let Ok(Some(session)) = session_store::load_session() {
-        req = req.bearer_auth(session.access_token);
-    }
-
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => match resp.text().await {
-            Ok(body) => match parse_exchanges_body(&body) {
-                Ok(infos) => {
-                    let infos = compiled_exchange_infos(infos);
-                    let ids: Vec<String> = infos.iter().map(|e| e.id.clone()).collect();
-                    info!(
-                        "GatewayRegistry: {} usable exchanges loaded from CoinWatch API",
-                        ids.len()
-                    );
-                    let mut guard = inner.lock().unwrap();
-                    guard.exchanges = ids;
-                    guard.exchange_infos = infos;
-                    guard.exchanges_loaded = true;
-                    guard.fetch_failed = false;
-                    guard.exchanges_fetch_in_flight = false;
-                }
-                Err(e) => {
-                    error!("GatewayRegistry: exchanges parse error: {e}");
-                    inner.lock().unwrap().fetch_failed = true;
-                }
-            },
-            Err(e) => {
-                error!("GatewayRegistry: failed to read exchanges response: {e}");
-                inner.lock().unwrap().fetch_failed = true;
-            }
-        },
-        Ok(resp) => {
-            let status = resp.status();
-            if status.as_u16() == 402 {
-                crate::data::credits::CreditStore::record(
-                    "Exchanges",
-                    "Not enough credits for market data catalog",
-                    0,
-                    1,
-                    Some(&base),
-                );
-            }
-            error!("GatewayRegistry: exchanges HTTP {}", status);
-            inner.lock().unwrap().fetch_failed = true;
-        }
-        Err(e) => {
-            error!("GatewayRegistry: exchanges fetch error: {e}");
-            inner.lock().unwrap().fetch_failed = true;
-        }
-    }
-    // Permit a later caller to retry after any unsuccessful response or parse failure.
-    inner.lock().unwrap().exchanges_fetch_in_flight = false;
+/// The exchange list: whatever this build compiled.
+///
+/// Venues are catalog ids, and a build can only use the ones it compiled in, so the
+/// matrix in [`crate::data::products`] *is* the catalog. No request, so this cannot
+/// fail, cannot leave `fetch_failed` set and cannot report a backend problem for a
+/// source that does not use one.
+async fn fetch_exchanges(inner: Arc<Mutex<RegistryInner>>) {
+    let infos: Vec<ExchangeInfo> = compiled_default_exchanges()
+        .iter()
+        .map(|&id| {
+            let label = crate::data::products::exchange_label(id).unwrap_or("Exchange");
+            ExchangeInfo::new(id, id, label)
+        })
+        .collect();
+    // A venue this binary cannot instantiate is never offered, wherever the row came
+    // from.
+    let infos = compiled_exchange_infos(infos);
+    let mut guard = inner.lock().unwrap();
+    guard.exchanges = infos.iter().map(|info| info.id.clone()).collect();
+    guard.exchange_infos = infos;
+    guard.exchanges_loaded = true;
+    guard.fetch_failed = false;
+    guard.exchanges_fetch_in_flight = false;
+    info!(
+        "GatewayRegistry: {} compiled exchanges (the catalog comes from ccxt, not the backend)",
+        guard.exchanges.len()
+    );
 }
 
-async fn fetch_symbols(inner: Arc<Mutex<RegistryInner>>, exchange: &str, token: Option<&str>) {
-    if crate::data::local_market::venue_catalog_available() {
-        // `load_markets` is the catalog for both venue-backed sources, so a feed-only
-        // guest gets real symbol lists and search instead of the compiled fallback.
-        fetch_local_symbols(inner, exchange).await;
-        return;
-    }
-    let base = gateway_base();
-    let lower_exchange = exchange.trim().to_lowercase();
-    if base.trim().is_empty() {
-        let mut guard = inner.lock().unwrap();
-        guard.symbol_fetches_in_flight.remove(exchange);
-        guard.symbol_fetches_in_flight.remove(&lower_exchange);
-        return;
-    }
-    let encoded_exchange = urlencoding::encode(&lower_exchange);
-    let url = format!("{base}/api/v1/symbols?exchange={encoded_exchange}");
-    info!("GatewayRegistry: fetching symbols for {exchange} from API: {url}");
-
-    let client = reqwest::Client::new();
-    let mut req = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .header("Origin", base.clone())
-        .header("Referer", format!("{}/", base));
-
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    } else if let Ok(Some(session)) = session_store::load_session() {
-        req = req.bearer_auth(session.access_token);
-    }
-
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => match resp.text().await {
-            Ok(body) => match parse_symbols_body(&body) {
-                Ok(infos) => {
-                    let sym_strings: Vec<String> = infos.iter().map(|s| s.symbol.clone()).collect();
-                    info!(
-                        "GatewayRegistry: {} symbols loaded for {exchange}",
-                        sym_strings.len()
-                    );
-                    let mut guard = inner.lock().unwrap();
-                    guard
-                        .symbols
-                        .insert(exchange.to_string(), sym_strings.clone());
-                    guard.symbols.insert(lower_exchange.clone(), sym_strings);
-                    guard
-                        .symbol_infos
-                        .insert(exchange.to_string(), infos.clone());
-                    guard.symbol_infos.insert(lower_exchange.clone(), infos);
-                    guard.symbol_fetches_in_flight.remove(exchange);
-                    guard.symbol_fetches_in_flight.remove(&lower_exchange);
-                }
-                Err(e) => {
-                    error!("GatewayRegistry: symbols parse error for {exchange}: {e}");
-                    let mut guard = inner.lock().unwrap();
-                    guard.symbol_fetches_in_flight.remove(exchange);
-                    guard.symbol_fetches_in_flight.remove(&lower_exchange);
-                }
-            },
-            Err(e) => {
-                error!("GatewayRegistry: failed to read symbols response for {exchange}: {e}");
-                let mut guard = inner.lock().unwrap();
-                guard.symbol_fetches_in_flight.remove(exchange);
-                guard.symbol_fetches_in_flight.remove(&lower_exchange);
-            }
-        },
-        Ok(resp) => {
-            let status = resp.status();
-            if status.as_u16() == 402 {
-                crate::data::credits::CreditStore::record(
-                    "Watchlist",
-                    "Not enough credits for symbol catalog",
-                    0,
-                    1,
-                    Some(&base),
-                );
-            }
-            error!("GatewayRegistry: symbols HTTP {} for {exchange}", status);
-            let mut guard = inner.lock().unwrap();
-            guard.symbol_fetches_in_flight.remove(exchange);
-            guard.symbol_fetches_in_flight.remove(&lower_exchange);
-        }
-        Err(e) => {
-            error!("GatewayRegistry: symbols fetch error for {exchange}: {e}");
-            let mut guard = inner.lock().unwrap();
-            guard.symbol_fetches_in_flight.remove(exchange);
-            guard.symbol_fetches_in_flight.remove(&lower_exchange);
-        }
-    }
-}
-
-/// Symbol catalog for `exchange` from ccxt `load_markets` (local market source).
+/// Symbol catalog for `exchange` from ccxt `load_markets`.
 ///
 /// The public API shape is unchanged: `symbols`, `symbol_infos`, `is_loaded` and
 /// `symbols_loaded` all read the same registry state, so no consumer needs to know
@@ -924,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn default_catalog_matches_coinwatch() {
+    fn default_catalog_matches_the_compiled_matrix() {
         let reg = GatewayRegistry {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
         };

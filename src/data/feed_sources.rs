@@ -1,12 +1,14 @@
-//! Declared custom data feeds — any datafeed that speaks FinTer's feed shape.
+//! Declared custom data feeds — any vendor, any dialect.
 //!
-//! The market-data bridge already had two sources: the CoinWatch gateway and
-//! unauthenticated ccxt polling ([`crate::data::local_market`]). This module adds a
-//! third that is not a vendor at all: a *declared* feed. An operator points FinTer at
-//! a socket or a REST endpoint in `~/.config/finter/feeds.json` (override with
-//! [`FEEDS_FILE_ENV`]), the feed emits FinTer's own frame shapes, and every pane
-//! renders it exactly like the other two — see [`crate::data::feed_stream`] for the
-//! provider and `README.md` for the frame contract.
+//! The market-data bridge has two sources: unauthenticated ccxt polling
+//! ([`crate::data::local_market`]) and this one. A declared feed is not a vendor at
+//! all: an operator points FinTer at a socket or a REST endpoint in
+//! `~/.config/finter/feeds.json` (override with [`FEEDS_FILE_ENV`]) and names the
+//! dialect it speaks with [`FeedSpec::format`]. [`crate::data::normalize`] decodes
+//! that dialect — FinTer's own frames, ccxt JSON, Polygon, Databento, or a
+//! [`PayloadFormat::Mapped`] document written by the operator — into the canonical
+//! shapes the panes consume, so every pane renders it exactly like the venue. See
+//! [`crate::data::feed_stream`] for the provider and `README.md` for the contracts.
 //!
 //! # Why a declared file rather than a plugin ABI
 //!
@@ -28,13 +30,15 @@
 //! logged and never reach a `Debug`/`Display` output: [`FeedSpec`] implements `Debug`
 //! by hand and prints every value as [`REDACTED`]. Header *names* are safe to log.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tracing::{debug, info, warn};
+
+use crate::data::normalize::{Mapping, PayloadFormat, polygon};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -216,6 +220,19 @@ pub struct FeedSpec {
     /// Declared cadence for every channel; `None` keeps the local per-channel one.
     pub poll_ms: Option<u64>,
     pub rest: RestTemplates,
+    /// The wire format the endpoint speaks. `Native` when the key is absent, which
+    /// is what every feed written before formats existed declared implicitly.
+    pub format: PayloadFormat,
+    /// Vendor-symbol template (`X:{symbol}`, `{exchange}:{symbol}`). `None` means the
+    /// format's own default: the pane symbol, or Polygon's `X:` namespace.
+    pub symbol: Option<String>,
+    /// Pane timeframe → vendor timeframe (`{"1m":"1","1h":"60"}`). Absent passes the
+    /// pane's timeframe through unchanged.
+    pub timeframe: BTreeMap<String, String>,
+    /// Decoder paths for [`PayloadFormat::Mapped`]; `None` for every other format.
+    pub mapping: Option<Mapping>,
+    /// Vendor dataset a subscribe frame names (Databento's `GLBX.MDP3`).
+    pub dataset: Option<String>,
     /// Header pairs in file order. Crate-visible only: values are secrets.
     pub(crate) headers: Vec<(String, String)>,
 }
@@ -229,6 +246,51 @@ impl FeedSpec {
     /// True when the feed declared `channel`.
     pub fn speaks(&self, channel: FeedChannel) -> bool {
         self.channels.contains(&channel)
+    }
+
+    /// The vendor's spelling of the pane's symbol.
+    ///
+    /// A declared `symbol` template wins (`X:{symbol}`, `{exchange}-{symbol}`); with
+    /// none, Polygon implies its `X:` crypto namespace and every other format uses
+    /// the pane symbol verbatim, which is what ccxt speaks.
+    pub fn vendor_symbol(&self, exchange: &str, symbol: &str) -> String {
+        match self
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|template| !template.is_empty())
+        {
+            Some(template) => template
+                .replace("{symbol}", symbol)
+                .replace("{exchange}", exchange),
+            None => match self.format {
+                PayloadFormat::Polygon => polygon::default_vendor_symbol(symbol),
+                _ => symbol.to_string(),
+            },
+        }
+    }
+
+    /// The vendor's timeframe word for one of the pane's.
+    ///
+    /// A feed that names its own vocabulary (`{"1m":"1"}`) gets it; otherwise the
+    /// pane's timeframe is passed through, which is what the native contract wants.
+    pub fn vendor_timeframe<'a>(&'a self, timeframe: &'a str) -> &'a str {
+        self.timeframe
+            .get(timeframe)
+            .map(String::as_str)
+            .unwrap_or(timeframe)
+    }
+
+    /// The API key header, if the feed declares one.
+    ///
+    /// The value is a secret: it may be interpolated into a request or an in-band
+    /// auth frame, never printed.
+    pub(crate) fn apikey(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("apikey"))
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.trim().is_empty())
     }
 
     /// Poll cadence for one channel.
@@ -256,6 +318,11 @@ impl std::fmt::Debug for FeedSpec {
             .field("channels", &self.channels)
             .field("poll_ms", &self.poll_ms)
             .field("rest", &self.rest)
+            .field("format", &self.format)
+            .field("symbol", &self.symbol)
+            .field("timeframe", &self.timeframe)
+            .field("mapping", &self.mapping)
+            .field("dataset", &self.dataset)
             .field("headers", &headers)
             .finish()
     }
@@ -462,6 +529,16 @@ pub struct FeedDraft {
     /// `rest` feed and is simply absent for a `ws` feed, which is what the form offered
     /// before a feed could name a different host or path per channel.
     pub rest: RestTemplates,
+    /// Wire format the endpoint speaks.
+    pub format: PayloadFormat,
+    /// Vendor-symbol template, or empty for the format's default.
+    pub symbol: String,
+    /// Pane timeframe → vendor timeframe, carried through an edit unchanged.
+    pub timeframe: BTreeMap<String, String>,
+    /// Decoder paths, for [`PayloadFormat::Mapped`].
+    pub mapping: Option<Mapping>,
+    /// Vendor dataset, carried through an edit unchanged.
+    pub dataset: String,
 }
 
 /// Add a feed to the file, validate the result and publish it.
@@ -525,8 +602,20 @@ pub fn add_feed(draft: &FeedDraft) -> Result<FeedSpec, String> {
 /// deletes what the file's owner put there. Owned keys are removed before the draft's
 /// values go in, so clearing a field (headers, an override, the cadence) really clears
 /// it instead of leaving the previous value behind.
-const OWNED_KEYS: [&str; 8] = [
-    "id", "label", "kind", "url", "channels", "poll_ms", "rest", "headers",
+const OWNED_KEYS: [&str; 13] = [
+    "id",
+    "label",
+    "kind",
+    "url",
+    "channels",
+    "poll_ms",
+    "rest",
+    "headers",
+    "format",
+    "symbol",
+    "timeframe",
+    "mapping",
+    "dataset",
 ];
 
 /// Build the entry FinTer owns for `draft`, keeping every key it does not.
@@ -564,6 +653,45 @@ fn feed_entry(
     );
     if let Some(poll_ms) = draft.poll_ms {
         base.insert("poll_ms".into(), serde_json::Value::from(poll_ms));
+    }
+    // Only written when it says something: a `native` feed keeps the file it had, and
+    // an absent key means the same thing on the way back in.
+    if draft.format != PayloadFormat::Native {
+        base.insert(
+            "format".into(),
+            serde_json::Value::String(draft.format.as_str().to_string()),
+        );
+    }
+    let symbol = draft.symbol.trim();
+    if !symbol.is_empty() {
+        base.insert(
+            "symbol".into(),
+            serde_json::Value::String(symbol.to_string()),
+        );
+    }
+    if !draft.timeframe.is_empty() {
+        base.insert(
+            "timeframe".into(),
+            serde_json::Value::Object(
+                draft
+                    .timeframe
+                    .iter()
+                    .map(|(pane, vendor)| (pane.clone(), serde_json::Value::String(vendor.clone())))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(mapping) = &draft.mapping
+        && let Ok(value) = serde_json::to_value(mapping)
+    {
+        base.insert("mapping".into(), value);
+    }
+    let dataset = draft.dataset.trim();
+    if !dataset.is_empty() {
+        base.insert(
+            "dataset".into(),
+            serde_json::Value::String(dataset.to_string()),
+        );
     }
     let templates = rest_block(draft, kind);
     if !templates.is_empty() {
@@ -857,6 +985,18 @@ struct RawFeed {
     poll_ms: Option<u64>,
     #[serde(default)]
     rest: Option<RawTemplates>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    timeframe: Option<BTreeMap<String, String>>,
+    /// Kept as a raw value so an unusable mapping reports *why* instead of a serde
+    /// error that repeats the payload.
+    #[serde(default)]
+    mapping: Option<serde_json::Value>,
+    #[serde(default)]
+    dataset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -894,6 +1034,28 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
             truncate_for_log(&raw.kind)
         )
     })?;
+
+    // An unknown format is a reason to skip *this* entry, never a reason to stop
+    // reading the file: the other feeds are somebody else's working configuration.
+    let format = match raw
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => PayloadFormat::Native,
+        Some(value) => PayloadFormat::parse(value).ok_or_else(|| {
+            format!(
+                "`format` must be one of {} , got `{}`",
+                PayloadFormat::ALL
+                    .iter()
+                    .map(|format| format.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                truncate_for_log(value)
+            )
+        })?,
+    };
 
     let url = raw.url.trim().to_string();
     if url.is_empty() {
@@ -968,6 +1130,62 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
         ));
     }
 
+    // A mapping describes a `mapped` feed and nothing else. On any other format it is
+    // a leftover from a copy-pasted entry: say so once and ignore it rather than
+    // silently reinterpreting a vendor's payload.
+    let mut mapping: Option<Mapping> = None;
+    if let Some(raw_mapping) = raw.mapping {
+        if format != PayloadFormat::Mapped {
+            warn!(
+                "feeds: feed `{id}` declares a `mapping` but its format is `{}`; ignoring it",
+                format.as_str()
+            );
+        } else {
+            match serde_json::from_value::<Mapping>(raw_mapping) {
+                Ok(parsed) if parsed.is_empty() => {
+                    return Err(format!(
+                        "feed `{id}` is `mapped` but its `mapping` sets no path"
+                    ));
+                }
+                Ok(parsed) => mapping = Some(parsed),
+                Err(err) => {
+                    return Err(format!("feed `{id}` has an unusable `mapping` ({err})"));
+                }
+            }
+        }
+    }
+    if format == PayloadFormat::Mapped && mapping.is_none() {
+        return Err(format!(
+            "feed `{id}` is `mapped` but has no `mapping` object describing the vendor"
+        ));
+    }
+
+    let symbol = raw
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|template| !template.is_empty())
+        .map(|template| {
+            template
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect::<String>()
+        });
+    let timeframe: BTreeMap<String, String> = raw
+        .timeframe
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pane, vendor)| (pane.trim().to_string(), vendor.trim().to_string()))
+        .filter(|(pane, vendor)| !pane.is_empty() && !vendor.is_empty())
+        .collect();
+    let dataset = raw
+        .dataset
+        .as_deref()
+        .map(str::trim)
+        .filter(|dataset| !dataset.is_empty())
+        .map(str::to_string);
+
     let mut headers: Vec<(String, String)> = Vec::new();
     for (name, value) in raw.headers.into_iter().flatten() {
         let name = name.trim().to_string();
@@ -1002,6 +1220,11 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
         channels,
         poll_ms,
         rest,
+        format,
+        symbol,
+        timeframe,
+        mapping,
+        dataset,
         headers,
     })
 }
@@ -1011,12 +1234,29 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
 // ---------------------------------------------------------------------------
 
 /// Values a REST template may interpolate.
-#[derive(Clone, Copy, Debug)]
+///
+/// `apikey` is a credential: it may be interpolated into a URL because that is how
+/// several vendors authenticate a REST call, and it is `Debug`-redacted here so a
+/// template-expansion bug cannot print it.
+#[derive(Clone, Copy)]
 pub struct TemplateVars<'a> {
     pub exchange: &'a str,
     pub symbol: &'a str,
     pub timeframe: &'a str,
     pub limit: u32,
+    pub apikey: Option<&'a str>,
+}
+
+impl std::fmt::Debug for TemplateVars<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemplateVars")
+            .field("exchange", &self.exchange)
+            .field("symbol", &self.symbol)
+            .field("timeframe", &self.timeframe)
+            .field("limit", &self.limit)
+            .field("apikey", &self.apikey.map(|_| REDACTED))
+            .finish()
+    }
 }
 
 /// Expand a REST template, percent-encoding every interpolated value.
@@ -1025,11 +1265,18 @@ pub struct TemplateVars<'a> {
 /// request URL (and therefore in the venue's error) instead of silently becoming an
 /// empty string. Values are encoded because a FinTer symbol contains `/` and `:`.
 pub fn expand_template(template: &str, vars: &TemplateVars<'_>) -> String {
+    // `{apikey}` becomes an empty string when the feed declares no key: a URL ending in
+    // `?apikey=` makes the vendor's own error name the missing credential, while a
+    // literal `{apikey}` would be a malformed request nobody can diagnose.
     template
         .replace("{exchange}", &urlencoding::encode(vars.exchange))
         .replace("{symbol}", &urlencoding::encode(vars.symbol))
         .replace("{timeframe}", &urlencoding::encode(vars.timeframe))
         .replace("{limit}", &vars.limit.to_string())
+        .replace(
+            "{apikey}",
+            &urlencoding::encode(vars.apikey.unwrap_or_default()),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,6 +1555,7 @@ mod tests {
             symbol: "BTC/USDT:USDT",
             timeframe: "1m",
             limit: 500,
+            apikey: None,
         };
         let url = expand_template(
             "https://feed.example/c?ex={exchange}&sym={symbol}&tf={timeframe}&n={limit}",
@@ -1378,6 +1626,11 @@ mod tests {
             poll_ms: None,
             headers: Vec::new(),
             rest: RestTemplates::default(),
+            format: PayloadFormat::Native,
+            symbol: String::new(),
+            timeframe: BTreeMap::new(),
+            mapping: None,
+            dataset: String::new(),
         }
     }
 
@@ -1515,6 +1768,7 @@ mod tests {
                 symbol: "BTC/USDT",
                 timeframe: "1m",
                 limit: 500,
+                apikey: None,
             };
             assert_eq!(
                 expand_template(
