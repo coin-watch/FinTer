@@ -33,11 +33,12 @@
 //! keyed by catalog id, so a product the row does not carry is never returned
 //! for it.
 //!
-//! [`EXCHANGE_CATALOG`] is a *fallback*: the runtime source is
-//! `/api/v1/exchanges` through
-//! [`GatewayRegistry`](crate::data::gateway_registry::GatewayRegistry). Keep
-//! the two in step — `src/data/products.rs`'s tests pin the fallback to the
-//! contract matrix.
+//! [`EXCHANGE_CATALOG`] is the compiled matrix, and nothing in this build fetches
+//! a catalog over the network: the runtime source is
+//! [`GatewayRegistry`](crate::data::gateway_registry::GatewayRegistry), which is
+//! seeded from the venues' own ccxt `load_markets` and falls back to these lists
+//! when a venue cannot be reached. Keep the two in step — the tests here pin the
+//! matrix a build advertises.
 
 use std::fmt;
 

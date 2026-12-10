@@ -221,8 +221,9 @@ impl ApiClient {
 
         let client = Self::with_base_url(&base);
         if !base.trim().is_empty() {
-            // Publish the resolved origin so `service_base_url()` (market data,
-            // gateway registry, bridge) uses the same backend as the API client.
+            // Publish the resolved origin so `service_base_url()` (credits, market
+            // cap, news, alerts) uses the same backend as the API client. Market data
+            // never reads it: panes come from a venue or a declared feed.
             client.set_base_url(&base);
         }
         client

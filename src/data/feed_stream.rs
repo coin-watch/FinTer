@@ -37,9 +37,10 @@
 //! from [`normalize::subscription_frames`]: a vendor feed never receives FinTer's
 //! `{"op":"sub"}`.
 //!
-//! Sequenced frames are gap-checked with the gateway's rule: a delta whose `seq`
-//! skips a number drops the stream until the next snapshot and asks the feed to
-//! `resync`, so the panes see a consistent book instead of a stitched one.
+//! Sequenced frames are gap-checked: a delta whose `seq` skips a number drops the
+//! stream until the next snapshot and asks the feed to `resync`, so the panes see a
+//! consistent book instead of a stitched one. Exactly `+1` is the only continuous
+//! step, and a snapshot is the only thing that restores the stream.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -113,9 +114,9 @@ fn frame_value(text: &str) -> Option<Value> {
 /// The decode context for one pane reading one feed.
 ///
 /// Carries the vendor's symbol spelling, the feed's API key (never logged), its
-/// dataset and mapping, and the row limit the channel asked for. Every decoder gets
-/// the same context, which is why a format cannot invent its own notion of "now" or
-/// of the pane's identity.
+/// dataset, the row limit the channel asked for, and — for a `mapped` feed only — the
+/// mapping it decodes through. Every decoder gets the same context, which is why a
+/// format cannot invent its own notion of "now" or of the pane's identity.
 fn decode_ctx<'a>(
     config: &'a BridgeConfig,
     spec: &'a FeedSpec,
@@ -127,7 +128,11 @@ fn decode_ctx<'a>(
         .with_vendor_symbol(vendor_symbol)
         .with_limit(limit)
         .with_now(now_ms);
-    if let Some(mapping) = spec.mapping.as_ref() {
+    if let Some(mapping) = spec.mapping.as_ref()
+        && spec.format.needs_mapping()
+    {
+        // Only a `mapped` feed decodes through its mapping; on any other format the
+        // key is preserved in the file but never consulted here.
         ctx = ctx.with_mapping(mapping);
     }
     if let Some(apikey) = spec.apikey() {
@@ -162,6 +167,62 @@ fn resubscribe_frames(ctx: &PollContext, spec: &FeedSpec, channel: FeedChannel) 
     normalize::resync_frames(spec.format, channel, &decode)
 }
 
+/// Frames already sent on one connection, as the exact text the socket received.
+///
+/// Two channels can name the same vendor subscription — Polygon answers both the
+/// ticker and the tape with `XT.*` — and a venue that is subscribed twice answers
+/// twice. Comparing whole frames keeps the channels apart: two frames that differ in
+/// any byte are two subscriptions and both are sent, so nothing is merged into
+/// something the vendor never offered.
+///
+/// The memory lives for the connection, and a re-subscription after a sequence gap
+/// goes through it too. A native `resync` is a different frame from the subscribe it
+/// follows, so a gap still reaches the feed; a vendor format reports no gaps at all
+/// today, so its resubscribe is never needed after connect.
+#[derive(Default)]
+struct SentFrames {
+    texts: HashSet<String>,
+}
+
+impl SentFrames {
+    /// The frames in `frames` this connection has not sent yet, ready to send.
+    fn fresh(&mut self, frames: Vec<Value>) -> Vec<String> {
+        let mut fresh = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let text = frame.to_string();
+            if self.texts.insert(text.clone()) {
+                fresh.push(text);
+            }
+        }
+        fresh
+    }
+}
+
+/// The URL for one REST poll of `channel`.
+///
+/// `{symbol}` is how *this vendor* spells the pair ([`FeedSpec::vendor_symbol`]), the
+/// same string the decoders and the subscribe frames use: a Polygon template asks for
+/// `X:BTC-USD`, not for the pane's `BTC/USDT`. `{timeframe}` is the vendor's word for
+/// the pane's window, `{limit}` the row budget the channel gets from the pane, and
+/// `{exchange}`/`{apikey}` are passed through as declared. A feed with no `symbol` key
+/// resolves to the pane symbol, so a feed written before the key existed is unchanged.
+fn rest_url(
+    spec: &FeedSpec,
+    config: &BridgeConfig,
+    channel: FeedChannel,
+    template: &str,
+) -> String {
+    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let vars = feed_sources::TemplateVars {
+        exchange: &config.exchange,
+        symbol: &vendor_symbol,
+        timeframe: spec.vendor_timeframe(&config.timeframe),
+        limit: channel_limit(config, channel),
+        apikey: spec.apikey(),
+    };
+    feed_sources::expand_template(template, &vars)
+}
+
 // ---------------------------------------------------------------------------
 // Stream state
 // ---------------------------------------------------------------------------
@@ -186,11 +247,6 @@ impl FeedState {
         }
     }
 
-    /// Apply one frame, returning the channel a `resync` must be requested for.
-    ///
-    /// Everything it touches is bounded: one book per channel, one sequence number per
-    /// channel, and a trade-id set that is rebuilt (never emptied) once it grows past
-    /// [`MAX_TRACKED_TRADES`], so a long session cannot reprint the tape.
     /// Apply one native frame, returning the channel a `resync` must be requested for.
     ///
     /// Everything it touches is bounded: one book per channel, one sequence number per
@@ -215,8 +271,8 @@ impl FeedState {
             native::FeedFrame::Data(data) => data,
         };
 
-        // Gap check, with the gateway's rule: a delta that skips a sequence number
-        // means state was missed, so drop the stream until a snapshot resets it.
+        // Gap check: a delta that skips a sequence number means state was missed, so
+        // drop the stream until a snapshot resets it.
         if let Some(seq) = data.seq {
             if let Some(last) = self.last_seq.get(&data.channel).copied()
                 && !data.snapshot
@@ -516,9 +572,12 @@ async fn ws_session(
             .send(Message::Text(native::hello_frame().to_string()))
             .await?;
     }
+    // One send per distinct frame: two channels that name the same vendor
+    // subscription must not subscribe twice on this connection.
+    let mut sent = SentFrames::default();
     for channel in subscriptions(&ctx.config, spec) {
-        for frame in subscribe_frames(ctx, spec, channel) {
-            socket.send(Message::Text(frame.to_string())).await?;
+        for text in sent.fresh(subscribe_frames(ctx, spec, channel)) {
+            socket.send(Message::Text(text)).await?;
         }
     }
     let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
@@ -576,8 +635,12 @@ async fn ws_session(
                         }
                     };
                     if let Some(channel) = resync {
-                        for frame in resubscribe_frames(ctx, spec, channel) {
-                            let _ = socket.send(Message::Text(frame.to_string())).await;
+                        // The same memory, so a resync cannot re-send a frame this
+                        // connection already sent. A native `resync` is its own verb
+                        // and therefore always goes out; a vendor's resubscribe is its
+                        // subscribe frame again, which this connection has sent.
+                        for text in sent.fresh(resubscribe_frames(ctx, spec, channel)) {
+                            let _ = socket.send(Message::Text(text)).await;
                         }
                     }
                 }
@@ -651,21 +714,14 @@ async fn rest_channel_loop(
     let mut state = FeedState::new(&spec.id);
     let mut attempts: u32 = 0;
     let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
-    // The vendor's word for this window: `{"1m":"1"}` when the feed declares one.
-    let vendor_timeframe = spec.vendor_timeframe(&ctx.config.timeframe).to_string();
+    // One URL for the life of this task: the template, the vendor's symbol, its word
+    // for the window and the row limit do not change between polls.
+    let url = rest_url(&spec, &ctx.config, channel, &template);
 
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        let vars = feed_sources::TemplateVars {
-            exchange: &ctx.config.exchange,
-            symbol: &ctx.config.symbol,
-            timeframe: &vendor_timeframe,
-            limit: channel_limit(&ctx.config, channel),
-            apikey: spec.apikey(),
-        };
-        let url = feed_sources::expand_template(&template, &vars);
         match fetch_json(&client, &spec, &url).await {
             Ok(value) if spec.format == PayloadFormat::Native => {
                 attempts = 0;
@@ -825,15 +881,7 @@ pub(crate) async fn fetch_history(
             spec.id
         );
     };
-    let vendor_timeframe = spec.vendor_timeframe(&config.timeframe).to_string();
-    let vars = feed_sources::TemplateVars {
-        exchange: &config.exchange,
-        symbol: &config.symbol,
-        timeframe: &vendor_timeframe,
-        limit: config.ohlcv_limit.clamp(1, 5_000),
-        apikey: spec.apikey(),
-    };
-    let url = feed_sources::expand_template(template, &vars);
+    let url = rest_url(spec, config, FeedChannel::Ohlcv, template);
     let client = reqwest::Client::new();
     let value = fetch_json(&client, spec, &url).await?;
     let mut candles = decode_history(spec, config, &value);
@@ -861,15 +909,7 @@ pub(crate) async fn fetch_ticker(spec: &FeedSpec, config: &BridgeConfig) -> Opti
         );
         return None;
     };
-    let vendor_timeframe = spec.vendor_timeframe(&config.timeframe).to_string();
-    let vars = feed_sources::TemplateVars {
-        exchange: &config.exchange,
-        symbol: &config.symbol,
-        timeframe: &vendor_timeframe,
-        limit: 1,
-        apikey: spec.apikey(),
-    };
-    let url = feed_sources::expand_template(template, &vars);
+    let url = rest_url(spec, config, FeedChannel::Ticker, template);
     let client = reqwest::Client::new();
     match fetch_json(&client, spec, &url).await {
         Ok(value) => decode_snapshot_tick(spec, config, &value),
@@ -1307,5 +1347,155 @@ mod tests {
         assert_eq!(spec.vendor_timeframe("1h"), "60");
         // A timeframe the feed does not map passes through.
         assert_eq!(spec.vendor_timeframe("5m"), "5m");
+    }
+
+    #[test]
+    fn a_rest_template_asks_for_the_vendor_symbol() {
+        // The bug this pins: the REST URL used to interpolate the pane's symbol while
+        // the subscribe frame and the decoders used the vendor's, so a Polygon REST
+        // feed asked for `BTC/USDT` and decoded the answer as `X:BTC-USD`.
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[
+                {"id":"poly","kind":"rest","format":"polygon","url":"https://api.example",
+                 "channels":["ohlcv","ticker"],"symbol":"X:{symbol}",
+                 "rest":{"ohlcv":"https://api.example/aggs/{symbol}?n={limit}&key={apikey}",
+                         "ticker":"https://api.example/snap/{symbol}"}},
+                {"id":"poly-default","kind":"rest","format":"polygon","url":"https://api.example",
+                 "channels":["ohlcv"],
+                 "rest":{"ohlcv":"https://api.example/aggs/{symbol}?n={limit}"}},
+                {"id":"legacy","kind":"rest","url":"https://feed.example",
+                 "channels":["ohlcv"],
+                 "rest":{"ohlcv":"https://feed.example/candles?sym={symbol}&tf={timeframe}&n={limit}"}}
+            ]}"#,
+        );
+        let mut config = config();
+        config.exchange = "polygon".to_string();
+        config.symbol = "BTC/USD".to_string();
+
+        let spec = registry.get("poly").expect("feed");
+        let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
+        assert_eq!(
+            rest_url(spec, &config, FeedChannel::Ohlcv, template),
+            "https://api.example/aggs/X%3ABTC%2FUSD?n=500&key=",
+            "the vendor's spelling, encoded, with the pane's row budget"
+        );
+        let template = spec.rest.ticker.as_deref().expect("ticker template");
+        assert_eq!(
+            rest_url(spec, &config, FeedChannel::Ticker, template),
+            "https://api.example/snap/X%3ABTC%2FUSD",
+            "the ticker snapshot asks for the same pair"
+        );
+
+        // A Polygon feed with no `symbol` key gets the format's own `X:` namespace,
+        // which is new code and therefore free to be right.
+        let spec = registry.get("poly-default").expect("feed");
+        let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
+        assert_eq!(
+            rest_url(spec, &config, FeedChannel::Ohlcv, template),
+            "https://api.example/aggs/X%3ABTC-USD?n=500"
+        );
+
+        // Compatibility: a feed written before `symbol` existed has no key, so its
+        // template still interpolates the pane symbol exactly as it always did.
+        let spec = registry.get("legacy").expect("feed");
+        let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
+        assert_eq!(
+            rest_url(spec, &config, FeedChannel::Ohlcv, template),
+            "https://feed.example/candles?sym=BTC%2FUSD&tf=1m&n=500"
+        );
+    }
+
+    #[test]
+    fn two_channels_sharing_one_vendor_subscription_send_it_once() {
+        // Polygon answers both the ticker and the tape with `XT.*`: one connection
+        // subscribed twice and the venue answered twice.
+        let harness = context();
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly","kind":"ws","format":"polygon","url":"wss://a.example/x",
+                 "channels":["ticker","trades","orderbook","ohlcv"],"symbol":"X:{symbol}",
+                 "headers":{"apikey":"local-key"}}]}"#,
+        );
+        let spec = registry.get("poly").expect("feed");
+
+        let mut sent = SentFrames::default();
+        let mut texts: Vec<String> = Vec::new();
+        for channel in subscriptions(&harness.ctx.config, spec) {
+            texts.extend(sent.fresh(subscribe_frames(&harness.ctx, spec, channel)));
+        }
+        let frames: Vec<Value> = texts
+            .iter()
+            .map(|text| serde_json::from_str(text).expect("a JSON frame"))
+            .collect();
+        let classes: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame["action"] == "subscribe")
+            .map(|frame| frame["params"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            classes,
+            ["XT.*", "XQ.*", "XA.*"],
+            "one subscribe per distinct class, in channel order"
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["action"] == "auth")
+                .count(),
+            1,
+            "the connection authenticates once: {:?}",
+            texts
+        );
+
+        // Identical text is the same subscription; anything else is a new one.
+        assert!(
+            sent.fresh(vec![
+                serde_json::json!({"action": "subscribe", "params": "XT.*"})
+            ])
+            .is_empty(),
+            "an identical frame must not be sent twice"
+        );
+        assert_eq!(
+            sent.fresh(vec![
+                serde_json::json!({"action": "subscribe", "params": "T.*"})
+            ]),
+            vec![r#"{"action":"subscribe","params":"T.*"}"#.to_string()],
+            "a different frame is a different subscription"
+        );
+    }
+
+    #[test]
+    fn a_gap_resync_is_not_swallowed_by_the_connections_own_frames() {
+        let harness = context();
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[
+                {"id":"native","kind":"ws","url":"wss://a.example/x","channels":["ticker"]},
+                {"id":"poly","kind":"ws","format":"polygon","url":"wss://a.example/y",
+                 "channels":["ticker"],"symbol":"X:{symbol}"}
+            ]}"#,
+        );
+        let mut sent = SentFrames::default();
+        let spec = registry.get("native").expect("feed");
+        let connect = sent.fresh(subscribe_frames(&harness.ctx, spec, FeedChannel::Ticker));
+        assert_eq!(connect.len(), 1);
+        // A native resync is its own verb, so a gap reaches the feed even though this
+        // connection has already subscribed.
+        let resync = sent.fresh(resubscribe_frames(&harness.ctx, spec, FeedChannel::Ticker));
+        assert_eq!(resync.len(), 1);
+        assert_ne!(resync[0], connect[0]);
+        assert!(resync[0].contains("resync"), "{}", resync[0]);
+
+        // A vendor has no resync verb: its resubscribe is the subscribe frame again, so
+        // the connection's memory suppresses it. No vendor format reports a sequence gap
+        // today, which is why that costs nothing — a format that starts reporting one
+        // needs a resync verb of its own instead of a second subscribe.
+        let spec = registry.get("poly").expect("feed");
+        let mut sent = SentFrames::default();
+        let connect = sent.fresh(subscribe_frames(&harness.ctx, spec, FeedChannel::Ticker));
+        assert_eq!(connect.len(), 1);
+        assert!(
+            sent.fresh(resubscribe_frames(&harness.ctx, spec, FeedChannel::Ticker))
+                .is_empty(),
+            "the subscribe frame is not sent twice on one connection"
+        );
     }
 }

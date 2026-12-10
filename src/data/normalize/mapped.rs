@@ -90,8 +90,19 @@ impl Mapping {
         *self == Mapping::default()
     }
 
+    /// The dot path for one field, or the conventional key it is named after.
+    ///
+    /// A blank value means "not set", exactly like an absent key: the mapping is
+    /// hand-written JSON in `feeds.json` (and edited as raw JSON on the settings
+    /// page), and an empty path is the empty string, which [`at`] resolves to the row
+    /// *itself* — every field would then read from the row object instead of from its
+    /// conventional key.
     fn path<'a>(field: &'a Option<String>, default: &'a str) -> &'a str {
-        field.as_deref().map(str::trim).unwrap_or(default)
+        field
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .unwrap_or(default)
     }
 
     /// The rows a body holds, after `envelope` and `rows`.
@@ -146,7 +157,8 @@ pub(crate) fn decode(
                 vec![MarketEvent::Candles(candles)]
             }
         }
-        FeedChannel::Ticker => tick(mapping, body, ctx, false)
+        FeedChannel::Ticker => first_row(mapping, body)
+            .and_then(|row| tick(mapping, row, ctx, false))
             .map(|tick| vec![MarketEvent::Ticker(tick)])
             .unwrap_or_default(),
         FeedChannel::Trades => ticks(mapping, body, ctx),
@@ -202,7 +214,13 @@ fn infer_channel(mapping: &Mapping, frame: &Value) -> Option<FeedChannel> {
     {
         Some(FeedChannel::Ohlcv)
     } else if at(probe, Mapping::path(&mapping.price, "price")).is_some() {
-        Some(FeedChannel::Trades)
+        // A row with a price and an amount moved size, so it is a fill; a row with a
+        // price and no amount is a ticker, and must not be dropped as a sizeless trade.
+        if at(probe, Mapping::path(&mapping.amount, "amount")).is_some() {
+            Some(FeedChannel::Trades)
+        } else {
+            Some(FeedChannel::Ticker)
+        }
     } else {
         None
     }
@@ -215,6 +233,20 @@ fn infer_channel(mapping: &Mapping, frame: &Value) -> Option<FeedChannel> {
 /// to start streaming on connect, or the feed is declared `rest`.
 pub(crate) fn subscription_frames() -> Vec<Value> {
     Vec::new()
+}
+
+/// The first row a body holds, after `envelope` and `rows`.
+///
+/// A ticker body is the object itself, a one-element array, or an object nested in the
+/// feed's envelope; all three describe the same ticker. The envelope is applied when
+/// the body carries it and skipped when it does not — a vendor whose ticker endpoint
+/// answers bare while its other endpoints answer enveloped is common enough that a
+/// strict reading would leave the price pane empty.
+fn first_row<'a>(mapping: &Mapping, body: &'a Value) -> Option<&'a Value> {
+    match mapping.rows(body).unwrap_or(body) {
+        Value::Array(items) => items.first(),
+        other => Some(other),
+    }
 }
 
 /// Rows as candles.
@@ -260,6 +292,9 @@ fn ticks(mapping: &Mapping, body: &Value, ctx: &DecodeCtx<'_>) -> Vec<MarketEven
 }
 
 /// One row as a tick; `as_trade` decides whether an amount is required.
+///
+/// A ticker is not a fill: it keeps the more permissive rule (a price, no size), which
+/// is what [`sanitize::tick`] enforces, while a trade must have moved size.
 fn tick(
     mapping: &Mapping,
     row: &Value,
@@ -296,7 +331,11 @@ fn tick(
             _ => None,
         })
         .filter(|id| !id.is_empty());
-    sanitize::trade(tick)
+    if as_trade {
+        sanitize::trade(tick)
+    } else {
+        sanitize::tick(tick)
+    }
 }
 
 /// Two level arrays as a book.
@@ -319,8 +358,8 @@ fn levels(mapping: &Mapping, rows: Option<&Value>) -> Vec<PriceLevel> {
     let Some(Value::Array(rows)) = rows else {
         return Vec::new();
     };
-    let price_path = mapping.level_price.as_deref().unwrap_or("price");
-    let quantity_path = mapping.level_quantity.as_deref().unwrap_or("quantity");
+    let price_path = Mapping::path(&mapping.level_price, "price");
+    let quantity_path = Mapping::path(&mapping.level_quantity, "quantity");
     capped(rows, sanitize::MAX_LEVELS_PER_SIDE)
         .iter()
         .filter_map(|row| match row {
@@ -509,5 +548,113 @@ mod tests {
             FeedChannel::Orderbook
         );
         assert!(decode_frame(&serde_json::json!({"nope": 1}), &context).is_err());
+    }
+
+    #[test]
+    fn a_price_without_an_amount_is_a_ticker_not_a_sizeless_trade() {
+        let mapping = mapping(r#"{"rows":"data"}"#);
+        let context = ctx(&mapping);
+        // A ticker row carries a price and no size; reading it as a fill would drop
+        // it (a trade needs a size) and leave the pane blank.
+        let ticker = serde_json::json!({"data": [{"price": "47000.5", "t": 1_796_739_000_000i64}]});
+        match decode_frame(&ticker, &context).expect("ticker").as_slice() {
+            [MarketEvent::Ticker(tick)] => {
+                assert_eq!(tick.price, 47_000.5);
+                assert_eq!(tick.amount, 0.0, "a ticker is not a fill");
+            }
+            other => panic!("expected a ticker, got {other:?}"),
+        }
+        // The same row with an amount is a fill.
+        let fill = serde_json::json!({"data": [{"price": "47000.5", "amount": "0.25"}]});
+        assert_eq!(
+            decode_frame(&fill, &context).expect("trade")[0].channel(),
+            FeedChannel::Trades
+        );
+    }
+
+    #[test]
+    fn an_enveloped_ticker_is_read_through_the_envelope() {
+        // The ticker channel must apply `envelope`/`rows` like every other channel
+        // does, or an enveloped vendor answers with nothing at all.
+        let envelope_mapping = mapping(r#"{"envelope":"result","price":"last","amount":"size"}"#);
+        let body = serde_json::json!({
+            "result": {"last": "47000.5", "size": "0.0", "high": "47200.0", "low": "46100.0"}
+        });
+        match decode(FeedChannel::Ticker, &body, &ctx(&envelope_mapping))
+            .expect("tick")
+            .as_slice()
+        {
+            [MarketEvent::Ticker(tick)] => {
+                assert_eq!(tick.price, 47_000.5);
+                // A mapping has no 24-hour paths, so the statistics stay absent rather
+                // than being read from the wrong field.
+                assert_eq!(tick.high_24h, None);
+            }
+            other => panic!("expected a tick, got {other:?}"),
+        }
+        // A vendor whose ticker endpoint answers bare while the mapping declares an
+        // envelope: the price pane must not go empty because of it.
+        let bare = serde_json::json!({"last": 47000.5, "ts": 1_796_739_000_000i64});
+        match decode(FeedChannel::Ticker, &bare, &ctx(&envelope_mapping))
+            .expect("tick")
+            .as_slice()
+        {
+            [MarketEvent::Ticker(tick)] => assert_eq!(tick.price, 47_000.5),
+            other => panic!("expected a tick, got {other:?}"),
+        }
+        // A one-object `rows` body is the same ticker, and so is an array of them.
+        let rows_mapping = mapping(r#"{"envelope":"result","rows":"tick","price":"last"}"#);
+        for body in [
+            serde_json::json!({"result": {"tick": {"last": 47000.5}}}),
+            serde_json::json!({"result": {"tick": [{"last": 47000.5}]}}),
+        ] {
+            match decode(FeedChannel::Ticker, &body, &ctx(&rows_mapping))
+                .expect("tick")
+                .as_slice()
+            {
+                [MarketEvent::Ticker(tick)] => assert_eq!(tick.price, 47_000.5),
+                other => panic!("expected a tick, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_path_falls_back_to_the_conventional_key() {
+        // The mapping is hand-written JSON: a key present but empty is "not set", not
+        // a path to nowhere. `at(row, "")` is the row itself, so a blank path used to
+        // make every candle unreadable.
+        let blank =
+            mapping(r#"{"rows":"data","open":"","high":" ","low":null,"close":"","volume":"v"}"#);
+        let body = serde_json::json!({
+            "data": [{"t": 1_796_739_000_000i64, "o": 100.0, "h": 110.0, "l": 90.0,
+                      "c": 105.0, "v": 12.5}]
+        });
+        match decode(FeedChannel::Ohlcv, &body, &ctx(&blank))
+            .expect("candles")
+            .as_slice()
+        {
+            [MarketEvent::Candles(candles)] => {
+                assert_eq!(candles[0].close, 105.0);
+                assert_eq!(candles[0].volume, 12.5);
+            }
+            other => panic!("expected candles, got {other:?}"),
+        }
+        // The level paths default the same way for object-shaped levels.
+        let book_mapping =
+            mapping(r#"{"bids":"buy","asks":"sell","level_price":" ","level_quantity":""}"#);
+        let book_body = serde_json::json!({
+            "buy": [{"price": 100.0, "quantity": 1.0}],
+            "sell": [{"price": 101.0, "quantity": 2.0}]
+        });
+        match decode(FeedChannel::Orderbook, &book_body, &ctx(&book_mapping))
+            .expect("book")
+            .as_slice()
+        {
+            [MarketEvent::Book(book)] => {
+                assert_eq!(book.best_bid(), Some(100.0));
+                assert_eq!(book.best_ask(), Some(101.0));
+            }
+            other => panic!("expected a book, got {other:?}"),
+        }
     }
 }

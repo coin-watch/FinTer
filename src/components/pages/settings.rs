@@ -1453,16 +1453,42 @@ fn market_source_label(source: &crate::data::local_market::MarketSource) -> Stri
 }
 
 /// The single footnote under the status block: what the active source is.
-fn market_source_hint(source: &crate::data::local_market::MarketSource) -> &'static str {
+///
+/// A declared feed is described by the format it decodes, because that is the choice
+/// that decides whether its endpoint works — the same word the row carries and the
+/// `format` key `feeds.json` holds.
+fn market_source_hint(
+    source: &crate::data::local_market::MarketSource,
+    feed: Option<&crate::data::feed_sources::FeedSpec>,
+) -> String {
     use crate::data::local_market::MarketSource;
     match source {
         MarketSource::Auto | MarketSource::Local => {
-            "Straight from the venue through ccxt. No backend, no account, no API key."
+            "Straight from the venue through ccxt. No backend, no account, no API key.".to_string()
         }
-        MarketSource::Feed(_) => {
-            "Speaks FinTer's feed frame contract; its URL and channels are listed below."
-        }
+        MarketSource::Feed(_) => match feed {
+            Some(spec) => feed_format_hint(spec.format),
+            // An id the file does not declare falls back to the venue (see
+            // `local_market::resolve_feed`), so the footnote says where the numbers are
+            // coming from instead of claiming a feed that is not there.
+            None => "This feed is not in feeds.json, so market data is coming from the \
+                     venue instead — add the entry or switch the source back to the venue."
+                .to_string(),
+        },
     }
+}
+
+/// What a declared feed's footnote says about its payload: the format, in the words the
+/// row, the form's chips and `feeds.json` all use.
+///
+/// Every [`PayloadFormat::description`] is a sentence that ends with a full stop, so the
+/// two simply join with a space.
+fn feed_format_hint(format: PayloadFormat) -> String {
+    format!(
+        "Decoded as `{}` — {} Its URL and channels are listed below.",
+        format.as_str(),
+        format.description()
+    )
 }
 
 /// Badge word for where the source in effect came from.
@@ -1656,7 +1682,8 @@ struct MarketUiState {
     /// Pane timeframe → vendor timeframe. Carried through an edit unchanged: the form
     /// does not edit it, but dropping it would silently change what a feed asks for.
     timeframe: BTreeMap<String, String>,
-    /// Vendor dataset (Databento). Carried through an edit, like the timeframe map.
+    /// Vendor dataset (Databento), e.g. `GLBX.MDP3`. Edited only while the format is
+    /// `databento`; prefilled from the feed on an edit, like the timeframe map.
     dataset: SharedString,
     /// The feed the form is editing, if it was opened from a feed row. `None` means the
     /// save creates a new feed.
@@ -1688,6 +1715,9 @@ struct MarketUiState {
     label_input: Option<FormInput>,
     url_input: Option<FormInput>,
     symbol_input: Option<FormInput>,
+    /// The Dataset control. Only shown for [`PayloadFormat::Databento`], created with
+    /// the rest so switching formats cannot leave a half-built row behind.
+    dataset_input: Option<FormInput>,
     poll_input: Option<FormInput>,
     rest_inputs: [Option<FormInput>; 4],
     mapping_input: Option<FormInput>,
@@ -1723,6 +1753,7 @@ impl Default for MarketUiState {
             label_input: None,
             url_input: None,
             symbol_input: None,
+            dataset_input: None,
             poll_input: None,
             rest_inputs: std::array::from_fn(|_| None),
             mapping_input: None,
@@ -1807,6 +1838,10 @@ impl MarketUiState {
             let input = form_input(window, cx, "{symbol}", |state| &mut state.symbol);
             self.symbol_input = Some(input);
         }
+        if self.dataset_input.is_none() {
+            let input = form_input(window, cx, "GLBX.MDP3", |state| &mut state.dataset);
+            self.dataset_input = Some(input);
+        }
         if self.mapping_input.is_none() {
             let input = form_input_multiline(
                 window,
@@ -1859,6 +1894,7 @@ impl MarketUiState {
             (self.label_input.as_ref(), self.label.clone()),
             (self.url_input.as_ref(), self.url.clone()),
             (self.symbol_input.as_ref(), self.symbol.clone()),
+            (self.dataset_input.as_ref(), self.dataset.clone()),
             (self.poll_input.as_ref(), self.poll_ms.clone()),
             (self.mapping_input.as_ref(), self.mapping_json.clone()),
             (self.backend_input.as_ref(), self.backend_url.clone()),
@@ -1973,7 +2009,8 @@ struct FeedFormValues<'a> {
     mapping_json: &'a str,
     /// Carried through an edit unchanged.
     timeframe: BTreeMap<String, String>,
-    /// Carried through an edit unchanged.
+    /// The vendor dataset a subscribe frame names. Only read for
+    /// [`PayloadFormat::Databento`], and carried through an edit for it.
     dataset: &'a str,
 }
 
@@ -2046,6 +2083,14 @@ fn feed_draft_from_form(
     } else {
         None
     };
+    // The dataset belongs to `databento`, whose subscribe frame names one. On any other
+    // format it is a leftover from a previous choice — the row is not even on screen —
+    // so it is dropped like a stale mapping instead of written back as dead config.
+    let dataset = if form.format == PayloadFormat::Databento {
+        form.dataset.trim().to_string()
+    } else {
+        String::new()
+    };
     Ok(FeedDraft {
         label: label.to_string(),
         kind: Some(form.kind),
@@ -2058,7 +2103,7 @@ fn feed_draft_from_form(
         symbol: form.symbol.trim().to_string(),
         timeframe: form.timeframe.clone(),
         mapping,
-        dataset: form.dataset.trim().to_string(),
+        dataset,
     })
 }
 
@@ -2153,7 +2198,7 @@ struct MarketStatus {
     /// How it delivers data, e.g. "WebSocket · venue via ccxt".
     route: String,
     /// The one footnote sentence.
-    hint: &'static str,
+    hint: String,
     /// "Default", "Settings" or "Forced".
     state_label: &'static str,
     badge: MarketBadge,
@@ -2298,6 +2343,8 @@ struct SourceRow {
     label: String,
     /// The transport badge: "WebSocket feed" or "REST feed".
     kind: String,
+    /// The payload badge: "native", "ccxt", "polygon", "databento" or "mapped".
+    format: String,
     url: String,
     /// Id, channels, cadence and redacted headers, joined onto one line so every row is
     /// the same height.
@@ -2337,6 +2384,10 @@ fn market_source_entry(
                     .child(row.label),
             )
             .child(market_pill(row.kind, MarketBadge::Row, cx))
+            // The format decides whether the endpoint works at all, so it sits beside
+            // the transport rather than at the end of the detail line — and every row
+            // carries one, `native` included.
+            .child(market_pill(row.format, MarketBadge::Row, cx))
             .when(active, |line| {
                 line.child(market_pill("Active", MarketBadge::Choice, cx))
             }),
@@ -2788,6 +2839,15 @@ fn market_rest_rows(state: Entity<MarketUiState>, cx: &App) -> AnyElement {
     column.into_any_element()
 }
 
+/// True when the form offers the vendor dataset.
+///
+/// The dataset is what a Databento subscribe frame names; every other format's frames do
+/// not carry one, so the row appears for that format alone rather than offering a value
+/// nothing reads.
+fn dataset_row_visible(format: PayloadFormat) -> bool {
+    format == PayloadFormat::Databento
+}
+
 /// The inline "Add data source" form.
 ///
 /// It sits inside the same section as the list, directly under the rows, so adding reads
@@ -2875,7 +2935,8 @@ fn market_add_form(
         form = form.child(market_form_row("Type", market_choice_row(kind_chips), cx));
     }
     form = form.child(market_form_note(
-        "Speaks FinTer's feed frame contract. Saved to feeds.json, a file you own.",
+        "Transport says how the feed is reached; the Format below says what it emits. \
+         Saved to feeds.json, a file you own.",
         cx,
     ));
 
@@ -2978,6 +3039,32 @@ fn market_add_form(
                  or the pair itself.",
             cx,
         ));
+    }
+
+    // Databento names a dataset in its subscribe frame; no other format reads one, so
+    // the row is offered for that format alone instead of sitting empty on every feed.
+    if dataset_row_visible(format) {
+        let dataset_input = state
+            .read(cx)
+            .dataset_input
+            .as_ref()
+            .map(|input| input.input.clone());
+        if let Some(dataset_input) = dataset_input {
+            form = form.child(market_form_row(
+                "Dataset",
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(320.))
+                    .child(gpui_component::input::Input::new(&dataset_input).small()),
+                cx,
+            ));
+            form = form.child(market_form_note(
+                "The dataset this vendor's subscribe frame names, e.g. GLBX.MDP3. \
+                     Empty leaves the key out of the frame.",
+                cx,
+            ));
+        }
     }
 
     let flags = state.read(cx).channels;
@@ -3268,6 +3355,7 @@ fn external_sources_section(
             SourceRow {
                 label: feed.label.clone(),
                 kind: feed_kind_label(feed.kind).to_string(),
+                format: feed.format.as_str().to_string(),
                 url: feed.url.clone(),
                 detail,
                 value: feed_source_value(&feed.id),
@@ -3285,9 +3373,9 @@ fn external_sources_section(
         section = section.child(market_empty_state(cx));
     }
 
-    // Said once for the whole list: a source is only useful if it speaks the same frames
-    // the venue feeds do, and the contract is documentation, not a per-row warning.
-    section = section.child(market_frame_contract_note(cx));
+    // Said once for the whole list: a row's badge names the payload format it decodes,
+    // and the five formats are what the link documents.
+    section = section.child(market_format_note(cx));
 
     if adding {
         section = section.child(market_add_form(
@@ -3301,8 +3389,8 @@ fn external_sources_section(
     section.into_any_element()
 }
 
-/// The one line under the list that says what a source has to speak.
-fn market_frame_contract_note(cx: &App) -> AnyElement {
+/// The one line under the list that says what a row's format is for.
+fn market_format_note(cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     h_flex()
         .w_full()
@@ -3314,10 +3402,10 @@ fn market_frame_contract_note(cx: &App) -> AnyElement {
             div()
                 .text_xs()
                 .text_color(muted)
-                .child("A source must speak FinTer's documented frame contract —"),
+                .child("Every source decodes one of five payload formats, named on its row —"),
         )
         .child(
-            gpui_component::link::Link::new("feed-frame-contract")
+            gpui_component::link::Link::new("feed-payload-format")
                 .href("https://github.com/coin-watch/FinTer#custom-data-feeds")
                 .text_xs()
                 .child("README → Custom data feeds"),
@@ -3923,7 +4011,7 @@ impl SettingsPage {
 
         let source_label = market_source_label(&source.value);
         let route = market_route_summary(&source.value, transport.value, feed_spec);
-        let hint = market_source_hint(&source.value);
+        let hint = market_source_hint(&source.value, feed_spec);
         let state_label = market_source_state(source.origin);
         let badge = MarketBadge::for_origin(source.origin);
 
@@ -4674,8 +4762,9 @@ mod tests {
     use super::AppSettings;
     use super::{
         AddSourceKind, MARKET_SOURCE_LOCAL, MARKET_TRANSPORT_REST, MARKET_TRANSPORT_WS,
-        agent_provider_name, mask_agent_key, move_startup_id_step, normalise_market_source,
-        normalise_market_transport, override_note, reorder_startup_id, source_after_removing,
+        PayloadFormat, agent_provider_name, mask_agent_key, move_startup_id_step,
+        normalise_market_source, normalise_market_transport, override_note, reorder_startup_id,
+        source_after_removing,
     };
     use crate::data::local_market::{MarketSource, PrefOrigin};
 
@@ -4811,11 +4900,33 @@ mod tests {
         // The headline is a name; the state is the badge beside it and the delivery
         // method is the line under it, so nothing is said twice.
         assert_eq!(super::market_source_label(&local), "Local ccxt");
-        assert!(super::market_source_hint(&local).contains("No backend, no account"));
+        assert!(super::market_source_hint(&local, None).contains("No backend, no account"));
         assert_eq!(
             super::market_source_label(&MarketSource::Feed("desk".to_string())),
             "Custom feed · desk"
         );
+
+        // A feed is described by the format it decodes, in the same word the row badge,
+        // the form's chips and `feeds.json` use — `native` included, because that is
+        // what an entry without a `format` key is on.
+        for format in PayloadFormat::ALL {
+            let hint = super::feed_format_hint(format);
+            assert!(
+                hint.contains(&format!("`{}`", format.as_str())),
+                "`{}` must be named in its own footnote, got `{hint}`",
+                format.as_str()
+            );
+            assert!(hint.contains(format.description()));
+        }
+        // An id the file does not declare is named as such instead of by a format.
+        let missing = super::market_source_hint(&MarketSource::Feed("gone".to_string()), None);
+        assert!(missing.contains("not in feeds.json"), "got `{missing}`");
+        for format in PayloadFormat::ALL {
+            assert!(
+                !missing.contains(format.as_str()),
+                "a missing feed must not claim a format, got `{missing}`"
+            );
+        }
 
         // The badge names who chose the source that is in effect.
         assert_eq!(super::market_source_state(PrefOrigin::Default), "Default");
@@ -5031,6 +5142,7 @@ mod tests {
         // Nothing is pre-filled, so an abandoned form cannot invent a feed.
         assert!(state.label.is_empty());
         assert!(state.url.is_empty());
+        assert!(state.dataset.is_empty());
         assert!(
             state
                 .rest
@@ -5188,6 +5300,19 @@ mod tests {
     }
 
     #[test]
+    fn the_dataset_row_only_appears_for_databento() {
+        // The row is gated on the format chip, not on whether some feed happens to have a
+        // dataset: it is the Databento subscribe frame that names one.
+        assert!(super::dataset_row_visible(PayloadFormat::Databento));
+        let offered: Vec<&str> = PayloadFormat::ALL
+            .iter()
+            .filter(|format| super::dataset_row_visible(**format))
+            .map(|format| format.as_str())
+            .collect();
+        assert_eq!(offered, vec!["databento"]);
+    }
+
+    #[test]
     fn a_feed_form_carries_per_channel_overrides_only_for_ticked_channels() {
         use super::{FeedFormValues, feed_draft_from_form};
         use crate::data::feed_sources::{FeedChannel, FeedKind};
@@ -5233,6 +5358,67 @@ mod tests {
         );
         assert_eq!(draft.rest.ohlcv, None);
         assert_eq!(draft.headers.len(), 1);
+    }
+
+    #[test]
+    fn a_feed_form_carries_a_dataset_only_for_databento() {
+        use super::{FeedFormValues, feed_draft_from_form};
+        use crate::data::feed_sources::{FeedChannel, FeedKind};
+
+        let form = |format: PayloadFormat,
+                    dataset: &'static str,
+                    mapping_json: &'static str|
+         -> FeedFormValues<'static> {
+            FeedFormValues {
+                label: "Desk",
+                kind: FeedKind::Ws,
+                url: "wss://feed.example/stream",
+                channels: vec![FeedChannel::Ticker],
+                poll_ms: "",
+                headers: Vec::new(),
+                rest: ["", "", "", ""],
+                format,
+                symbol: "",
+                mapping_json,
+                timeframe: std::collections::BTreeMap::new(),
+                dataset,
+            }
+        };
+
+        // What the operator typed is trimmed and written, so a Databento feed's subscribe
+        // frame names the dataset it asks for.
+        let databento = feed_draft_from_form(form(PayloadFormat::Databento, " GLBX.MDP3 ", ""))
+            .expect("valid form");
+        assert_eq!(databento.dataset, "GLBX.MDP3");
+        // An empty field keeps the key out of the entry: the frame is valid without one.
+        let bare =
+            feed_draft_from_form(form(PayloadFormat::Databento, "   ", "")).expect("valid form");
+        assert!(bare.dataset.is_empty());
+        // A value left behind by a format change is dropped, exactly like a stale
+        // mapping: the row was not even on screen when the feed was saved.
+        for format in [
+            PayloadFormat::Native,
+            PayloadFormat::Ccxt,
+            PayloadFormat::Polygon,
+        ] {
+            let draft = feed_draft_from_form(form(format, "GLBX.MDP3", "")).expect("valid form");
+            assert!(
+                draft.dataset.is_empty(),
+                "`{}` must not carry a dataset, got `{}`",
+                format.as_str(),
+                draft.dataset
+            );
+        }
+        // `mapped` is the other format the form configures further down, and it drops a
+        // stale dataset just the same.
+        let mapped = feed_draft_from_form(form(
+            PayloadFormat::Mapped,
+            "GLBX.MDP3",
+            "{\"rows\":\"data\"}",
+        ))
+        .expect("valid form");
+        assert!(mapped.dataset.is_empty());
+        assert!(mapped.mapping.is_some(), "the mapping is still carried");
     }
 
     #[test]

@@ -43,6 +43,8 @@ alerts, news and market cap; it just never answers a pane.
 
 ## The backend is one data source among the others, and any feed can name its own endpoints
 
+> **Superseded.** The CoinWatch backend is not a market-data source and cannot be selected as one. The `CoinWatch backend` row, its `Use for market data` action and the backend option in the add form are gone; it serves account, cloud sync, credits, alerts, news and market cap only. Read the `No CoinWatch in the market-data path` entry above for the current behaviour.
+
 Settings still had two places to configure where data comes from: a "Backend Service" group
 holding the API Server URL, and a "Data sources" list holding feeds plus a hard-coded
 "CoinWatch gateway" type that silently borrowed that URL. The owner asked for one
@@ -206,6 +208,8 @@ app here, so "restart → the pane uses the stored feed" is proven at the level 
 loader call plus the preference, not by watching a window open a chart.
 
 ## Market data is a first-class setting, and the venue is the default
+
+> **Superseded.** The `CoinWatch gateway` source and the gateway entry in the add form are gone: the backend is account-only and no setting, URL or account can point market data at it. The live vocabulary is `local` (built-in default) and `feed:<id>`; see the `No CoinWatch in the market-data path` entry above.
 
 Settings → Network & Server used to be a single "API Server URL" field whose description
 claimed it drove market-data streaming. After ccxt became the default source that was
@@ -941,18 +945,21 @@ Required GitHub Actions secrets:
 ## Configuration
 
 - `FINTER_VERSION_URL`: HTTPS URL to compatible `version.json` metadata; unset disables update checking. An explicit value always wins over the user-selected channel.
-- `FINTER_BUILD_ID`: optional build identifier used to detect same-version channel updates.
+- `FINTER_BUILD_ID`: optional build identifier used to detect same-version channel updates. Read at compile time, so it is baked into the binary.
 - `FINTER_API_URL`: backend API origin for account/API features. Guest mode stays unconfigured; authenticated sessions default to the hosted staging origin.
-- `FINTER_REST_URL`: optional REST market gateway; defaults to `FINTER_API_URL`.
-- `FINTER_WS_URL`: optional WebSocket market gateway; otherwise derived from `FINTER_REST_URL`.
-- `FINTER_NEWS_API_URL`: optional news API base URL.
+- `FINTER_REST_URL`: optional origin used instead of `FINTER_API_URL` for the backend's content calls — credits, market cap and news. It is not a market-data gateway and is never read for prices, candles, depth or the tape.
+- `FINTER_NEWS_API_URL`: optional news origin; `/api/newsfeed/articles?limit=50` is appended.
 - `FINTER_NEWS_WS_URL`: optional news WebSocket URL.
 - `FINTER_CAP_URL`: optional market-cap snapshot URL; defaults to `<api-origin>/api/market-caps?limit=50`.
 - `FINTER_CAP_WS_URL`: optional market-cap stream URL; defaults to `wss://<api-origin>/ws/market-caps`.
+- `FINTER_AI_BASE_URL`, `FINTER_AI_API_KEY`, `FINTER_AI_MODEL`: OpenAI-compatible endpoint, credential and model for the AI Agent pane, used when `~/.config/finter/agent_config.json` sets none.
+- `RUST_LOG`: log filter, default `finter=info`; `RUST_LOG=finter=debug` prints why a feed payload was dropped.
+
+There is no WebSocket market-data URL. `FINTER_WS_URL` is gone: nothing reads it, and market data is subscribed from the venue (`ccxt-pro`) or from a feed in `feeds.json`.
 
 ### Update channels
 
-Users choose their release channel under **Settings → Updates** using the Stable, Beta, and Alpha buttons. Selecting a channel applies it immediately, checks that channel, and downloads and installs its current build. Switching channels may upgrade or downgrade the application; restart remains user-controlled. The selection is stored as `updateChannel` in the synced settings record and mirrored to `~/.finter/update_channel` so it applies before sign-in.
+Users choose their release channel under **Settings → Updates** using the Stable, Beta, and Alpha buttons. Selecting a channel applies it immediately, checks that channel, and downloads and installs its current build. Switching channels may upgrade or downgrade the application; restart remains user-controlled. The selection is stored as `updateChannel` in the synced settings record and mirrored to `~/.config/finter/update_channel` (the per-user config directory from `dirs::config_dir()`) so it applies before sign-in.
 
 When the baked endpoint uses the official `<channel>/version.json` layout, FinTer rewrites the channel segment at runtime. Custom endpoints without an `alpha`, `beta`, or `latest` segment keep their configured URL. Explicit channel selection accepts the channel's current version even when it is older than the running build, while automatic checks continue to install only newer builds unless the selected channel differs from the binary's build channel.
 

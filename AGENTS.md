@@ -5,8 +5,13 @@ without an account or backend; layouts are user-owned files in a chosen folder;
 cloud sync is optional. Live crypto OHLCV, order books, trade tape, tickers,
 watchlists, market cap, Fear & Greed, and news.
 
-Backend-facing defaults point at CoinWatch staging (`https://staging.coinwat.ch`);
-override with `FINTER_API_URL`, `FINTER_REST_URL`, `FINTER_WS_URL`.
+The backend is account-only: sign-in, settings sync, credits, alerts, news and
+market cap. Guest mode is the default (`DEFAULT_FINTER_API_URL` is empty); a
+signed-in session with no configured origin falls back to the hosted CoinWatch
+staging origin (`https://staging.coinwat.ch`). Override it with `FINTER_API_URL`,
+or `FINTER_REST_URL` for the content endpoints (credits, market cap, news).
+There is no market-data gateway URL to configure: market data comes from a venue
+through ccxt or from a feed declared in `feeds.json`.
 
 ## Layout
 

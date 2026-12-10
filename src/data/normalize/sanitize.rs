@@ -201,7 +201,19 @@ mod tests {
             UnifiedTick::new("binance", "BTC/USDT", 0.0, 1.0, TradeSide::Unknown, 1),
             UnifiedTick::new("binance", "BTC/USDT", -1.0, 1.0, TradeSide::Unknown, 1),
             UnifiedTick::new("binance", "BTC/USDT", f64::NAN, 1.0, TradeSide::Unknown, 1),
+            // `-0.0` is not a price: a signed zero compares `<= 0.0` and must be
+            // refused, or a vendor's `-0.00` would publish a zero price as a real one.
+            UnifiedTick::new("binance", "BTC/USDT", -0.0, 1.0, TradeSide::Unknown, 1),
+            UnifiedTick::new(
+                "binance",
+                "BTC/USDT",
+                f64::INFINITY,
+                1.0,
+                TradeSide::Unknown,
+                1,
+            ),
             UnifiedTick::new("binance", "BTC/USDT", 1.0, -1.0, TradeSide::Unknown, 1),
+            UnifiedTick::new("binance", "BTC/USDT", 1.0, f64::NAN, TradeSide::Unknown, 1),
             UnifiedTick::new(
                 "binance",
                 "BTC/USDT",
@@ -213,6 +225,27 @@ mod tests {
         ] {
             assert!(tick(broken).is_none(), "unusable numbers are refused");
         }
+    }
+
+    #[test]
+    fn a_zero_size_print_is_not_a_fill() {
+        let fill = |amount: f64| {
+            UnifiedTick::new(
+                "binance",
+                "BTC/USDT",
+                1.0,
+                amount,
+                TradeSide::Buy,
+                1_796_739_000_000,
+            )
+        };
+        assert!(trade(fill(1.0)).is_some());
+        // No size moved, so nothing printed: a zero (or signed zero) size never reaches
+        // the tape, while a ticker keeps the permissive rule because it has no size.
+        for empty in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(trade(fill(empty)).is_none(), "{empty} is not a print");
+        }
+        assert!(tick(fill(0.0)).is_some(), "a ticker is not a fill");
     }
 
     #[test]
@@ -241,6 +274,14 @@ mod tests {
                 timestamp: 0,
                 ..good
             },
+            OhlcvCandle {
+                close: -0.0,
+                ..good
+            },
+            OhlcvCandle {
+                volume: f64::NAN,
+                ..good
+            },
         ] {
             assert!(candle(broken).is_none());
         }
@@ -255,6 +296,13 @@ mod tests {
         assert_eq!(level(100.0, f64::NAN, true), None);
         assert_eq!(level(100.0, 0.0, false), None);
         assert_eq!(level(100.0, 0.0, true), Some(level_at(100.0, 0.0)));
+        // A signed zero is zero: refused as a price, and refused as a size that a
+        // snapshot claims is a level.
+        assert_eq!(level(-0.0, 1.0, false), None);
+        assert_eq!(level(-0.0, 1.0, true), None);
+        assert_eq!(level(100.0, -0.0, false), None);
+        assert_eq!(level(f64::INFINITY, 1.0, false), None);
+        assert_eq!(level(100.0, f64::INFINITY, false), None);
     }
 
     #[test]

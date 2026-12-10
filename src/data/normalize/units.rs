@@ -149,9 +149,14 @@ pub fn number_at(object: &Value, key: &str) -> Option<f64> {
 /// The trade side from every spelling this build accepts.
 ///
 /// - words: `buy`, `sell`, `bid`, `ask` (ccxt, mapped feeds), `unknown`
-/// - letters: `B`/`b` = buy, `S`/`s` = sell, `N`/`n` = unknown (Polygon, mapped)
-/// - Databento: the aggressing order side, where `A` (ask) means the seller
-///   crossed and `B` (bid) means the buyer did
+/// - letters: `B`/`b` = buy, `S`/`s` = sell, `A`/`a` = sell, `N`/`n` = unknown
+///   (Polygon, mapped)
+///
+/// A letter names a *book* side here: `B` is the bid and `A` the ask, and an ask is a
+/// resting sell order. That is the orientation a vendor's order-level or
+/// side-of-the-order field has. Databento's `trades` letters mean the opposite — the
+/// side the aggressor *took* — so [`super::databento`] decodes its own letters rather
+/// than borrowing this vocabulary.
 ///
 /// Anything else — including an absent side — is [`TradeSide::Unknown`], because a
 /// wrong side colours the tape the wrong way.
@@ -203,6 +208,40 @@ mod tests {
         // Non-times are not reinterpreted; `sane_timestamp` is what replaces them.
         assert_eq!(to_millis(0), 0);
         assert_eq!(to_millis(-5), -5);
+    }
+
+    #[test]
+    fn a_stamp_is_scaled_exactly_once_by_its_digit_count() {
+        // One instant, four widths. Counting digits once is the whole job: a 13-digit
+        // millisecond stamp must not be multiplied, and a 16-digit microsecond stamp
+        // must be divided once, not twice.
+        let millis: i64 = 1_796_739_000_000; // 13 digits
+        assert_eq!(millis.to_string().len(), 13);
+        assert_eq!(to_millis(1_796_739_000), millis, "10 digits are seconds");
+        assert_eq!(to_millis(millis), millis, "13 digits are milliseconds");
+        let micros = 1_796_739_000_000_000; // 16 digits
+        assert_eq!(micros.to_string().len(), 16);
+        assert_eq!(
+            to_millis(micros),
+            millis,
+            "16 digits are microseconds, /1000"
+        );
+        let nanos = 1_796_739_000_000_000_000; // 19 digits
+        assert_eq!(nanos.to_string().len(), 19);
+        assert_eq!(to_millis(nanos), millis, "19 digits are nanoseconds, /1e6");
+        // The same numbers arriving as JSON numbers and as strings agree.
+        for value in [
+            serde_json::json!(millis),
+            serde_json::json!(millis.to_string()),
+            serde_json::json!(micros),
+            serde_json::json!(micros.to_string()),
+            serde_json::json!(nanos),
+            serde_json::json!(nanos.to_string()),
+        ] {
+            assert_eq!(timestamp_ms(&value), Some(millis), "{value} is one instant");
+        }
+        // And a float stamp is not re-scaled either.
+        assert_eq!(timestamp_ms(&serde_json::json!(1.796739e12)), Some(millis));
     }
 
     #[test]

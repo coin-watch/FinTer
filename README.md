@@ -60,15 +60,17 @@ The **Depth of Market** pane renders the live order book, and the **Time & Sales
 
 ### Exchanges and products
 
-The exchange catalog comes from the backend's `/api/v1/exchanges`, which
-advertises a product matrix per venue: `spot`, `swap` (perpetual) and `future`
-(dated). FinTer mirrors that matrix in `src/data/products.rs` so it can offer the
-right products before the catalog loads and pin them in tests. Two things that
-look like products are not: **margin** is an account mode a spot selection can be
-traded under, and **paper/live** is an execution mode. The same module
-also answers which pane modules can serve a product, so a venue that publishes no
-COIN-M replay history reports its COIN-M markets as live-only instead of
-replaying them as USD-M.
+The exchange catalog is compiled in. `src/data/products.rs` holds the product
+matrix per venue — `spot`, `swap` (perpetual) and `future` (dated) — and it is
+the answer a running build uses: the registry offers the entries this binary
+compiled, and no request fetches the list from a backend. Symbol lists are the
+other half and do come from the venue: `load_markets` through ccxt, with the
+built-in lists in `src/data/gateway_registry.rs` as a cold-start fallback and as
+the answer when a venue cannot be reached. Two things that look like products are
+not: **margin** is an account mode a spot selection can be traded under, and
+**paper/live** is an execution mode. The same module also answers which pane
+modules can serve a product, so a venue that publishes no COIN-M replay history
+reports its COIN-M markets as live-only instead of replaying them as USD-M.
 
 **One catalog id is one venue.** A venue advertises only the products that do not
 have a dedicated catalog id of their own, so Binance is three entries: `binance`
@@ -137,7 +139,7 @@ cargo clippy -- -D warnings
 
 ## Connect a backend (optional)
 
-FinTer runs in **Guest Mode** without a backend: it persists your layouts and settings locally and shows clear empty states when market data is unavailable. Once you sign in, the native client defaults to the hosted CoinWatch staging backend (`https://staging.coinwat.ch`) for account, profile, settings, cloud layout sync, credits, alerts, news and market cap. Layouts are always local files.
+FinTer runs in **Guest Mode** without a backend: it persists your layouts and settings locally and shows clear empty states when market data is unavailable. Once you sign in, the native client defaults to the hosted CoinWatch staging backend (`https://staging.coinwat.ch`) for account, profile, settings sync, credits, alerts, news and market cap. Layouts are always local files and are never uploaded.
 
 **That backend serves no market data, by design.** Prices, candles, depth and the tape come from a venue through ccxt or from a feed you declare — never through a CoinWatch relay, and never through a proxy that meters you. The backend URL cannot become a market-data source in the settings page either: it has no such control.
 
@@ -153,13 +155,13 @@ Each of the four channels is supervised on its own. If a socket cannot be create
 
 | Value | Behaviour |
 | --- | --- |
-| `auto` (default) | Read market data from the venue through ccxt: WebSocket where this build has a socket adapter for the venue, REST polling otherwise. |
-| `local` | The same venue source as `auto`, spelled explicitly. |
+| `local` (built-in default) | Read market data from the venue through ccxt: WebSocket where this build has a socket adapter for the venue, REST polling otherwise. |
+| `auto` | Accepted and folded onto `local`, which is what it always meant. |
 | `feed` / `feed:<id>` | Read market data from a custom feed declared in `feeds.json` — see [Custom data feeds](#custom-data-feeds). A bare `feed` uses the file's `default` entry. |
 
 The retired `gateway` value is not a source any more: a stored or exported `"gateway"` (and `FINTER_MARKET_SOURCE=gateway`) folds onto the venue with one log line, so an upgrade leaves no pane empty and no request goes to a CoinWatch relay.
 
-Unknown values fall back to `auto`, so a typo cannot disable market data. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
+An unknown value does not fall back to anything: `local_market::resolve_source` logs `FINTER_MARKET_SOURCE=... is not one of auto|local|feed:<id>; ignoring it` and moves on, so the stored setting decides and the built-in `local` decides when that is unset too. A typo cannot disable market data, but it cannot override a saved choice either. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
 
 ### Market data in Settings → Network & Server
 
@@ -167,10 +169,10 @@ The same choices are available in the app, and **local ccxt is the out-of-the-bo
 
 - **The status block** answers "what is serving my market data right now?" in one glance: the active source as a headline (`Local ccxt` or `Custom feed · <id>`), a badge for where that choice came from (`Default`, `Settings`, `Forced`), the transport on the line under it (`WebSocket · venue via ccxt`), and one footnote. An environment override adds one line here — `Forced by FINTER_MARKET_SOURCE=feed:desk — the stored source is ignored` — instead of repeating itself under every control. When the stored choice is a feed, the same block offers **Use venue default**, so going back to local ccxt never requires deleting anything.
 - **Transport** offers `WebSocket` and `REST polling` for local ccxt; a feed declares its own. `FINTER_MARKET_TRANSPORT` pinning one is stated in the status block.
-- **Data sources** is one list holding every feed declared in `feeds.json` — everything in it was added by you, and the venue source is the default behind it. With nothing added it shows one line saying market data already comes from the venue, and the same section states once, under the list, what a feed has to speak (link to [Custom data feeds](#custom-data-feeds)).
-- **Feeds** are one row each: label, transport badge, URL in monospace, id, format, channels, cadence, and any header names as `Authorization: <redacted>` — a header value is never rendered. Each row has **Use**, **Edit** and **Remove**. Removing the feed that is currently selected puts the source back on `Local ccxt` and says so.
-- **Add data source** is an action in that section's header, and the form opens under the rows, inside the same section: a fixed label column, a type choice (`WebSocket feed`, `REST feed`), then a label, URL, channel chips, an optional poll interval and optional header rows, plus an **Advanced** section with the **Format** (`native`, `ccxt`, `polygon`, `databento`, `mapped`), a **Vendor symbol** template, the per-channel URL overrides (`ticker`, `trades`, `orderbook`, `ohlcv`) and, for `mapped`, the decoder **Mapping** document. Leave an override empty and the single URL is the template for that channel. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor.
-- **Editing** a feed reopens the same form prefilled. The transport is fixed while editing (a different transport is a different source), header values stay `<redacted>` and are carried over untouched unless you remove one, and the save rewrites that entry in place: the id never changes, other feeds are untouched, keys FinTer does not own survive, and a format the form does not know is written back unchanged.
+- **Data sources** is the list of every feed declared in `feeds.json` — everything in it was added by you, and the venue source is the default behind it. With nothing added it shows one line saying market data already comes from the venue, and the same section states once, under the list, that every source decodes one of the five payload formats, with a link to [Custom data feeds](#custom-data-feeds).
+- **Feeds** are one row each: the label, a transport badge (`WebSocket` / `REST polling`), a payload badge (`native`, `ccxt`, `polygon`, `databento`, `mapped`) and `Active` on the selected row; then the URL in monospace, and one muted line holding the id, its channels, `poll_ms` when the feed sets one, and any header names as `Authorization: <redacted>` — a header value is never rendered. **Use** appears only on rows that are not active; every row has **Edit** and **Remove**. Removing the feed that is currently selected puts the source back on `Local ccxt` and says so.
+- **Add data source** is an action in that section's header, and the form opens under the rows, inside the same section: a fixed label column; the type choice (`WebSocket feed`, `REST feed`); the **Format** chips (`native`, `ccxt`, `polygon`, `databento`, `mapped`) with the format's one-line description; label; URL; a **Vendor symbol** template; a **Dataset** row on a `databento` feed; channel chips; an optional poll interval; and header rows. One disclosure follows, labelled **Per-channel URLs (optional)**: the four `rest` overrides (`ticker`, `trades`, `orderbook`, `ohlcv`) and, for `mapped`, the decoder **Mapping** document. Leave an override empty and a `rest` feed reuses the URL for that channel. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor. `timeframe` is the one key with no control here — set it in `feeds.json`.
+- **Editing** a feed reopens the same form prefilled. The transport is fixed while editing (a different transport is a different source), header values stay `<redacted>` and are carried over untouched unless you remove one, and the save rewrites that entry in place: the id never changes, other feeds are untouched, keys FinTer does not own survive, and `timeframe`, `dataset` and a `mapping` the form does not decode all ride along untouched. An entry the registry skipped — an unknown `format`, a bad URL, a `rest` feed with no templates — never reaches this list at all, because the list is built from the feeds that validated; fix that entry in the file.
 - **Account backend** is its own group, not a market source: the API origin (`serverUrl`) with `Edit URL`, `Save`, `Cancel` and `Forget`, described in one line as sign-in, cloud sync, credits, alerts and news. It serves no market data, so it has no "use for market data" choice to make and no effect on a pane.
 
 The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. The stored choice is applied **at startup, before the first pane is built** — a saved feed is what the chart subscribes to on the next launch, not only after the Settings page has been opened — and a change in the page is applied immediately, so the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns. A stored or exported `gateway` from an older build is folded onto the venue once, with a log line, so an upgrade never leaves panes empty.
@@ -185,24 +187,27 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 
 | Variable | Purpose |
 | --- | --- |
-| `FINTER_API_URL` | Backend API origin for account features and defaults. |
-| `FINTER_REST_URL` | Origin used for the backend's REST calls when it differs from `FINTER_API_URL`; it is account/content only and is never read for market data. |
-| `FINTER_MARKET_SOURCE` | Market-data source: `auto` (default, the venue through ccxt), `local` (the same, spelled out) or `feed:<id>` / `feed` (a custom feed in `feeds.json`). Overrides the same setting in the app. See above. |
-
+| `FINTER_API_URL` | Backend API origin for account features and defaults. Unset means guest mode; a signed-in session with no explicit origin falls back to the hosted staging origin. |
+| `FINTER_REST_URL` | Origin used instead of `FINTER_API_URL` for the backend's REST content calls — credits, market cap and news. It is never read for market data, and there is no market-data gateway URL to set. |
+| `FINTER_MARKET_SOURCE` | Market-data source: `local` (built-in default, the venue through ccxt), `auto` (the same, folded onto `local`) or `feed:<id>` / `feed` (a custom feed in `feeds.json`). Overrides the same setting in the app. See above. |
 | `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`. Forced REST still polls the venue, it just does not subscribe. Overrides the same setting in the app. |
 | `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
-| `FINTER_LOCAL_TICKER_MS` | Local ticker poll interval in ms (default 4000, clamped to 250–300000). |
-| `FINTER_LOCAL_ORDERBOOK_MS` | Local order-book poll interval in ms (default 2000). |
-| `FINTER_LOCAL_TRADES_MS` | Local trade-tape poll interval in ms (default 2000). |
-| `FINTER_LOCAL_KLINE_MS` | Local forming-candle poll interval in ms (default 4000). |
-| `FINTER_OAUTH_URL` | Browser origin used for Google/Discord sign-in. Defaults to the API origin and refuses loopback/non-HTTPS origins; set this explicitly for local web sign-in. |
-| `FINTER_NEWS_API_URL` | News article API. |
-| `FINTER_NEWS_WS_URL` | News WebSocket stream. |
-| `FINTER_CAP_URL` | Market-cap snapshot URL; defaults to `<api-origin>/api/market-caps`. |
+| `FINTER_LOCAL_TICKER_MS` | Venue ticker poll interval in ms (default 4000, clamped to 250–300000). Ignored by a declared feed, which has its own cadence. |
+| `FINTER_LOCAL_ORDERBOOK_MS` | Venue order-book poll interval in ms (default 2000). Feed pollers are not affected. |
+| `FINTER_LOCAL_TRADES_MS` | Venue trade-tape poll interval in ms (default 2000). Feed pollers are not affected. |
+| `FINTER_LOCAL_KLINE_MS` | Venue forming-candle poll interval in ms (default 4000). Feed pollers are not affected. |
+| `FINTER_OAUTH_URL` | Browser origin used for Google/Discord sign-in. Defaults to the API origin when that is public HTTPS, and otherwise to the hosted staging origin; refuses loopback/non-HTTPS origins. Set it explicitly for local web sign-in. |
+| `FINTER_NEWS_API_URL` | News origin. It is an origin, not a full URL: `/api/newsfeed/articles?limit=50` is appended (`/api/articles?limit=50` on the newsfeed host). |
+| `FINTER_NEWS_WS_URL` | News WebSocket stream; defaults to `wss://<api-origin>/ws`. |
+| `FINTER_CAP_URL` | Market-cap snapshot URL; defaults to `<api-origin>/api/market-caps?limit=50`. |
 | `FINTER_CAP_WS_URL` | Market-cap WebSocket; defaults to `wss://<api-origin>/ws/market-caps`. |
+| `FINTER_AI_BASE_URL` | OpenAI-compatible base URL for the AI Agent pane, used when the Agent's saved provider config (`<config>/finter/agent_config.json`) sets none; the built-in default is `https://api.openai.com/v1`. |
+| `FINTER_AI_API_KEY` | The Agent's credential, used when that saved config holds none. Keeping it in the environment avoids writing a key to disk. |
+| `FINTER_AI_MODEL` | Model the Agent asks for, used when the saved config names none; the built-in default is `gpt-4o-mini`. |
 | `FINTER_VERSION_URL` | HTTPS update metadata; unset disables update checks. CI sets it per channel, and users can switch channels in Settings → Updates. |
-| `FINTER_BUILD_ID` | Build identifier used to detect same-version channel updates. |
+| `FINTER_BUILD_ID` | Build identifier used to detect same-version channel updates. Read at compile time (`option_env!`), so it is baked into the binary and cannot be set at run time. |
 | `FINTER_CHART_V2` | Set (any value) to render the experimental scene-based chart engine. Unset by default; the legacy renderer keeps drawings, alerts, positions, orders, and indicators. |
+| `RUST_LOG` | Log filter, default `finter=info`. The decoders drop a payload that does not decode and log the reason at debug, so `RUST_LOG=finter=debug` is how an operator sees why a pane is empty. |
 
 ## Custom data feeds
 
@@ -238,25 +243,25 @@ Declare feeds in `feeds.json` — `~/.config/finter/feeds.json`, or the path in 
 | `id` | Slug (`a–z`, `0–9`, `-`), unique, non-empty. Selected with `FINTER_MARKET_SOURCE=feed:<id>`. |
 | `label` | Optional display name; defaults to the id. |
 | `kind` | `ws` (a socket) or `rest` (polled HTTP). |
-| `url` | `ws`/`wss` for a `ws` feed, `http`/`https` for a `rest` feed. Anything else is refused. |
+| `url` | On a `ws` feed: the socket FinTer connects to, for every channel. On a `rest` feed: not requested at all — every channel is read from its `rest.<channel>` template, and the settings form copies this URL into each ticked channel when you leave that override empty. The scheme must match the kind (`ws`/`wss`, `http`/`https`); anything else is refused. |
 | `channels` | Non-empty subset of `ticker`, `trades`, `orderbook`, `ohlcv`. Unknown names are logged and dropped. A pane only subscribes to the channels it needs. |
 | `headers` | Optional request/handshake headers. **Values are secrets**: they are never logged and never appear in `Debug` output. |
-| `poll_ms` | Optional cadence for every channel, clamped to 250–300000 ms. Unset keeps the local cadences (ticker 4 s, trades 2 s, order book 2 s, forming candle 4 s). |
-| `rest` | Optional HTTP endpoints per channel (`ticker`, `trades`, `orderbook`, `ohlcv`), used by `rest` feeds and by the chart's history bootstrap on any feed. Templates may interpolate `{exchange}`, `{symbol}`, `{timeframe}` and `{limit}` (URL-encoded). |
+| `poll_ms` | Optional cadence for every channel, clamped to 250–300000 ms. Unset keeps the per-channel defaults (ticker 4 s, trades 2 s, order book 2 s, forming candle 4 s). |
+| `rest` | Per-channel HTTP endpoints (`ticker`, `trades`, `orderbook`, `ohlcv`). **Required on a `kind: "rest"` feed** — with no template the entry is skipped as *feed `<id>` is a `rest` feed with no `rest` templates*, because a `rest` feed is only ever polled through these. Optional on a `ws` feed, where the socket carries the channels and only `rest.ohlcv` is read, for chart history; a `rest` block that is present but yields no usable `http(s)` template is still refused. Templates may interpolate `{exchange}`, `{symbol}`, `{timeframe}`, `{limit}` and `{apikey}` (URL-encoded); `{symbol}` here is the pane's own pair, not the vendor symbol. |
 | `format` | Payload dialect: `native` (default), `ccxt`, `polygon`, `databento` or `mapped`. An unknown value skips that entry with the reason in the log — a typo never silently becomes `native`. |
-| `symbol` | Vendor-symbol template, e.g. `X:{symbol}` for Polygon crypto. Unset means the pane's own symbol, except `polygon`, which implies its `X:` crypto namespace. Accepts `{exchange}`, `{symbol}` and `{apikey}`. |
-| `timeframe` | Optional map from FinTer's timeframe to the vendor's (`{"1m":"1min","1h":"1hour"}`). Unset passes it through unchanged. |
-| `mapping` | Decoder paths for `format:"mapped"` only: `envelope`, `rows`, `open`/`high`/`low`/`close`/`volume`, `timestamp`, `price`/`amount`/`side`/`trade_id`, `bids`/`asks`, `level_price`/`level_quantity`. Dot paths, array indexes allowed (`"data.1.bids"`). Ignored with a warning on any other format. |
-| `dataset` | Optional vendor dataset a subscribe frame must name (Databento's `GLBX.MDP3`). |
+| `symbol` | The vendor's spelling of the pair, e.g. `{exchange}-{symbol}`. Only `{symbol}` (the pane's pair) and `{exchange}` are substituted; it does not rewrite `rest.*` templates, which interpolate the pane's pair themselves. Unset keeps the pane's pair, except on `polygon`, which implies its own crypto ticker — `X:BTC-USD`, with the slash rewritten to a dash. |
+| `timeframe` | Optional map from FinTer's timeframe to the vendor's (`{"1m":"1min","1h":"1hour"}`). Unset passes it through unchanged. Set it in `feeds.json`: the settings form has no field for it, and an in-app edit carries the existing map through untouched. |
+| `mapping` | Decoder paths for `format:"mapped"` only: `envelope`, `rows`, `open`/`high`/`low`/`close`/`volume`, `timestamp`, `price`/`amount`/`side`/`trade_id`, `bids`/`asks`, `level_price`/`level_quantity`. Dot paths, array indexes allowed (`"data.1.bids"`). Ignored with a warning on any other format, and preserved by an in-app edit — the form neither shows nor clears it. |
+| `dataset` | Optional vendor dataset a subscribe frame must name (Databento's `GLBX.MDP3`) — it is written into the live subscribe frame, and only a `databento` feed reads one. The settings form shows a **Dataset** row on that format alone and leaves the key out when the field is empty; on any other format there is no row and an in-app edit preserves the key. |
 | `apikey` (header) | A header named `apikey` is treated as a credential: it authenticates in-band vendors (Polygon's `auth` frame), expands `{apikey}` in server-side templates, and is still never logged or printed. |
 
-The settings page writes this same file: **Add data source → REST feed** with the **Advanced** section open is the `rest` block below, one endpoint per channel, and editing a feed updates that entry in place. A file edited by hand stays readable to the app, and the app keeps every key it does not own.
+The settings page writes this same file: **Add data source → REST feed** with **Per-channel URLs (optional)** open is the `rest` block below, one endpoint per channel, and editing a feed updates that entry in place. A file edited by hand stays readable to the app, and the app keeps every key it does not own.
 
-A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`; an id that the file does not declare leaves the panes empty with a warning instead of falling back to a venue, because the operator asked for that feed.
+A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`. An id the file does not declare — or a bare `feed` when no entry is marked `default` — is logged as a warning and falls back to the venue (`local_market::resolve_feed`), so a stale `feed:<id>` never leaves a pane empty. The status block then reads `Local ccxt` with the `Forced` badge, because the variable still won, and the note under it names the variable that decided.
 
 ### Feed formats
 
-`format` says what the endpoint emits. Every format is decoded into the same canonical shapes, so the four panes are identical whatever you pick.
+`format` says what the endpoint emits. Every format is decoded into the same canonical shapes, so every pane reads the same types whoever answered.
 
 | Format | Payloads it reads |
 | --- | --- |
@@ -270,13 +275,13 @@ The contract every format is held to, because the panes are:
 
 - **timestamps are epoch milliseconds.** Nanoseconds, microseconds, seconds and ISO-8601 are accepted where a vendor sends them and converted once, at the edge.
 - **prices and sizes are `f64`**, parsed from JSON numbers *or* numeric strings (Databento's `pretty_px`, any vendor that quotes in strings). A price must be finite and positive, a size finite and non-negative, and a trade with size `0` is not a print and never reaches the tape.
-- **sides** are `buy` / `sell` / `unknown`, from words or from `B`/`S`/`A`/`N` / `b`/`s`.
-- **a book is best-first on both sides**, capped at 1000 levels per side; a level with quantity `0` deletes the level in a delta.
+- **sides** are `buy` / `sell` / `unknown`. A `native` frame spells the word — a bare letter there is not a `side`, and that tick is dropped. Single letters are format-specific in the vendor decoders: `databento` reads `A` as buy and `B` as sell (its `side` is the book side the aggressor took), while `ccxt`, `polygon` and `mapped` read `B` as buy and `A`/`S` as sell. A `mapped` feed should emit `buy`/`sell` rather than a letter it would have to guess about.
+- **a book is best-first on both sides**, capped at 1000 levels per side; a level with quantity `0` deletes the level in a delta. Depth is the one thing that differs by format, because it is what the vendor sends: Polygon `Q` quotes give a single level per side, Databento `mbp-10` gives ten, and `native`, `ccxt` and `mapped` carry as many levels as the endpoint does, up to the same 1000. Per frame, 500 tick items and 5000 candles are accepted; the rest is dropped.
 - **a malformed item is dropped, never defaulted**: one bad record cannot move a price, and a frame above 1 MiB is refused.
 - **a vendor's control frame is silence, not an error**: a Polygon `status`, an `LULD`/`NOI` message or a subscription ack carries no data and is not reported as a failure, while a data frame that decodes to nothing is logged as a feed problem.
 - **subscription frames come from the format**: a `native` feed receives `hello` and `{"op":"sub",...}`, a `polygon` feed its `{"action":"auth"}` then `{"action":"subscribe"}`, a `databento` feed its `subscribe` with the `dataset`, and a `ccxt`/`mapped` feed nothing it did not ask for.
 
-Polygon crypto over the socket — the `apikey` header authenticates the socket and expands into REST templates:
+Polygon crypto over the socket — the `apikey` header authenticates the socket and expands into REST templates. The example leaves `symbol` out on purpose: the `polygon` format already implies its own crypto ticker, `X:BTC-USD`, and writing `X:{symbol}` here would produce `X:BTC/USDT`, which no Polygon endpoint knows:
 
 ```json
 {
@@ -288,7 +293,6 @@ Polygon crypto over the socket — the `apikey` header authenticates the socket 
       "kind": "ws",
       "format": "polygon",
       "url": "wss://socket.polygon.io/crypto",
-      "symbol": "X:{symbol}",
       "channels": ["ticker", "trades", "orderbook", "ohlcv"],
       "headers": { "apikey": "<your key>" }
     }
@@ -296,52 +300,73 @@ Polygon crypto over the socket — the `apikey` header authenticates the socket 
 }
 ```
 
-Databento live records — the `dataset` names what the subscribe frame asks for, and the `Authorization` header rides the handshake:
+Databento live records — the `dataset` names what the subscribe frame asks for, and the `Authorization` header rides the handshake. `symbol` is a substitute-and-send template only: whatever it expands to is sent as the dataset's raw symbol, so the pane's pair has to be spelled the way that dataset spells it.
 
 ```json
 {
-  "id": "dbn",
-  "kind": "ws",
-  "format": "databento",
-  "url": "wss://live.databento.com",
-  "dataset": "GLBX.MDP3",
-  "symbol": "{symbol}",
-  "channels": ["ohlcv", "trades", "orderbook"],
-  "headers": { "Authorization": "Basic <base64 api key>" }
+  "default": "dbn",
+  "feeds": [
+    {
+      "id": "dbn",
+      "kind": "ws",
+      "format": "databento",
+      "url": "wss://live.databento.com",
+      "dataset": "GLBX.MDP3",
+      "symbol": "{symbol}",
+      "channels": ["ohlcv", "trades", "orderbook"],
+      "headers": { "Authorization": "Basic <base64 api key>" }
+    }
+  ]
 }
 ```
 
-A ccxt-compatible endpoint, and a vendor nobody has written a decoder for:
+A ccxt-compatible endpoint, and a vendor nobody has written a decoder for. Both are `rest` feeds, so both carry a `rest` block — without one the entry is refused:
 
 ```json
 {
-  "id": "ccxt-proxy",
-  "kind": "rest",
-  "format": "ccxt",
-  "url": "https://proxy.example",
-  "channels": ["ohlcv", "orderbook"],
-  "rest": {
-    "ohlcv": "https://proxy.example/ohlcv?symbol={symbol}&tf={timeframe}&n={limit}",
-    "orderbook": "https://proxy.example/book?symbol={symbol}&n={limit}"
-  }
-},
-{
-  "id": "venue-x",
-  "kind": "rest",
-  "format": "mapped",
-  "url": "https://venue-x.example/depth?pair={symbol}",
-  "channels": ["orderbook"],
-  "mapping": {
-    "envelope": "result",
-    "bids": "buy",
-    "asks": "sell",
-    "level_price": "p",
-    "level_quantity": "q"
-  }
+  "default": "ccxt-proxy",
+  "feeds": [
+    {
+      "id": "ccxt-proxy",
+      "kind": "rest",
+      "format": "ccxt",
+      "url": "https://proxy.example",
+      "channels": ["ohlcv", "orderbook"],
+      "poll_ms": 2000,
+      "rest": {
+        "ohlcv": "https://proxy.example/ohlcv?symbol={symbol}&tf={timeframe}&n={limit}",
+        "orderbook": "https://proxy.example/book?symbol={symbol}&n={limit}"
+      }
+    },
+    {
+      "id": "venue-x",
+      "kind": "rest",
+      "format": "mapped",
+      "url": "https://venue-x.example",
+      "channels": ["orderbook"],
+      "rest": {
+        "orderbook": "https://venue-x.example/depth?pair={symbol}"
+      },
+      "mapping": {
+        "envelope": "result",
+        "bids": "buy",
+        "asks": "sell",
+        "level_price": "p",
+        "level_quantity": "q"
+      }
+    }
+  ]
 }
 ```
 
-Two limits worth knowing. Polygon's REST range endpoint takes a `from`/`to` window that the template variables do not carry, so chart *history* is best served by its socket aggregates, a `mapped` window endpoint, or the venue's own ccxt history. And a `mapped` feed is only as good as its paths: an empty mapping is refused by the registry rather than silently decoded into an empty pane.
+Four vendor details that are easy to get wrong, and are handled for you:
+
+- Polygon sends **batches**: every socket message is a JSON array of events (`[{"ev":"XT",...}]`), including its control frames, so the decoder unwraps the batch and treats a status event as silence.
+- Polygon's **crypto channels carry an `X` prefix** (`XT` trades, `XQ` quotes, `XA` aggregates) while equities use `T`/`Q`/`A`. The namespace follows the vendor symbol: a feed without a `symbol` template gets `X:BTC-USD`, and a template that spells a stock (`AAPL`) gets the bare classes.
+- A Databento **`side`** letter names the book side the aggression consumed, so `A` is a buyer lifting an ask (a buy) and `B` a seller hitting a bid — the opposite of the generic letters, which is why each decoder owns its own mapping. A cancelled trade (`action:"C"`) is never printed to the tape, and a `ticker` channel reads the `trades` schema, because Databento publishes no ticker.
+- DBN-JSON prices are **scaled integers** unless `pretty_px` is requested. FinTer reads the price fields it is given, so ask the vendor for pretty prices (or send real prices) — a scaled integer is finite and positive and cannot be told apart from a price.
+
+Two limits worth knowing. Chart *history* always comes from `rest.ohlcv`, whatever the transport — a socket carries only the forming candle — so a socket-only feed opens an empty chart with *"feed &lt;id&gt; has no ohlcv history endpoint — configure rest.ohlcv or use FINTER_MARKET_SOURCE=local"* and nothing else. Give a feed that should open a chart a `rest.ohlcv` template. On Polygon that means naming the window yourself: its REST range endpoint wants absolute `from`/`to` dates that the template variables do not carry. The other limit is the mapping: a `mapped` feed is only as good as its paths, and an empty mapping is refused by the registry rather than silently decoded into an empty pane.
 
 ### Transport
 
@@ -354,7 +379,7 @@ A `native` `ws` feed receives a handshake and then one subscription per channel 
 
 It may answer `{"op":"hello"}`, `{"op":"ack"}` and `{"op":"pong"}`, or `{"op":"error","message":"..."}`. If a sequenced stream skips a number, FinTer drops deltas until the next snapshot and asks for `{"op":"resync","channel":"orderbook"}`. A socket that never answers is reported as a warning after 30 s, and reconnects use the same bounded backoff as the local pollers.
 
-A `rest` feed polled on its cadence. The response may be the envelope below or the bare body for that channel. `fetch_ohlcv_history` uses `rest.ohlcv`; when a feed has no such template the chart shows *"feed &lt;id&gt; has no ohlcv history endpoint — configure rest.ohlcv or use FINTER_MARKET_SOURCE=local"*.
+A `rest` feed polls one `rest.<channel>` template per channel on its cadence, and never requests `url`. The response may be the envelope below or the bare body for that channel.
 
 ### Frame contract
 
@@ -377,11 +402,11 @@ A body is one of the shapes the panes already consume:
  "bids":[{"price":47000.0,"quantity":1.5}],"asks":[{"price":47001.0,"quantity":2.0}],
  "timestamp_ms":1796739000000,"nonce":42}
 
-// ohlcv / kline — OhlcvCandle, timestamp in ms or ISO-8601, object or array
+// ohlcv / kline — OhlcvCandle: one object, or an array of them; timestamp in ms or ISO-8601
 {"timestamp":1796739000000,"open":46900.0,"high":47100.0,"low":46850.0,"close":47000.5,"volume":12.5}
 ```
 
-Only `exchange`, `symbol`, `price`, `amount`, `side`, `timestamp_ms` are required on a tick; `side` is `buy|sell|unknown`; the 24 h fields and `trade_id` are optional. A body that omits `exchange`/`symbol` is labelled from the pane's own subscription instead of being dropped, and a body for another pair on a multiplexed feed is ignored.
+On a tick only `price` and `amount` are required. A body that omits `exchange`/`symbol` is labelled from the pane's own subscription instead of being dropped, a missing `side` becomes `unknown`, and a missing `timestamp_ms` becomes the arrival time. `side` is `buy|sell|unknown` — spelled out, not a letter — the 24 h fields and `trade_id` are optional, and a body for another pair on a multiplexed feed is ignored. Candle `data` is one candle object or an array of them; bare `[ts,o,h,l,c,v]` rows are the `ccxt` format, not this one.
 
 - `snapshot` (or the default for an unqualified body) **replaces** state, `delta` **merges** it: order-book levels upsert by price and a quantity of `0` deletes the level.
 - Trades are de-duplicated by `trade_id`, so re-reading an overlapping window never reprints a fill.
@@ -433,7 +458,9 @@ asyncio.run(main())
 FINTER_MARKET_SOURCE=feed:demo cargo run
 ```
 
-A `rest` feed needs nothing but an HTTP server: answer `GET /ticker` with the tick body (or the envelope) and point `rest.ticker` at it.
+That feed streams, but it has no history: the chart starts with the note that `demo` has no `ohlcv` history endpoint and fills only the live candle. Add a `rest.ohlcv` template when you want a populated chart.
+
+A `rest` feed needs nothing but an HTTP server: answer `GET /ticker` with the tick body (or the envelope), declare `"kind": "rest"`, and point `rest.ticker` at it — the `url` alone does not poll anything.
 
 ### Security notes
 

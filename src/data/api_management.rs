@@ -396,8 +396,8 @@ pub fn delete_exchange_credential(id: &str) -> Result<()> {
 }
 
 /// Lists exchanges appropriate to the current authentication state.
-/// Logged-in users see precisely the CoinWatch `/api/v1/exchanges` catalogue;
-/// logged-out users see the exchanges shipped by CCXT for direct API access.
+/// Signed-in and guest users see the same list: the compiled catalog plus the
+/// venues ccxt knows about. No backend endpoint is asked for it.
 pub fn supported_api_exchanges() -> Vec<(SharedString, SharedString)> {
     let logged_in = crate::data::session_store::load_session()
         .ok()

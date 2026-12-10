@@ -596,6 +596,73 @@ mod tests {
     }
 
     #[test]
+    fn the_documented_json_spellings_are_read() {
+        // Rows may be longer than six columns, and the venue may hand them back
+        // newest-first; the chart needs oldest-first either way.
+        let descending = serde_json::json!([
+            [
+                1_796_739_060_000i64,
+                47050,
+                47060,
+                47000,
+                47010,
+                1.0,
+                47010.0
+            ],
+            [1_796_739_000_000i64, 47000, 47100, 46900, 47050, 12.5]
+        ]);
+        match decode(FeedChannel::Ohlcv, &descending, &ctx())
+            .expect("candles")
+            .as_slice()
+        {
+            [MarketEvent::Candles(candles)] => {
+                assert_eq!(candles.len(), 2);
+                assert_eq!(candles[0].timestamp, 1_796_739_000_000, "oldest first");
+                assert_eq!(candles[1].timestamp, 1_796_739_060_000);
+            }
+            other => panic!("expected candles, got {other:?}"),
+        }
+
+        // Book levels are `[price, amount]` pairs and, through a proxy that reserialises
+        // floats, they arrive as strings.
+        let book = serde_json::json!({
+            "bids": [["47000.5", "1.0"], ["46999.0", "2"]],
+            "asks": [["47001.0", "1.5"]],
+            "timestamp": 1_796_739_000_000i64
+        });
+        match decode(FeedChannel::Orderbook, &book, &ctx())
+            .expect("book")
+            .as_slice()
+        {
+            [MarketEvent::Book(book)] => {
+                assert_eq!(book.best_bid(), Some(47_000.5));
+                assert_eq!(book.bids.len(), 2);
+                assert_eq!(book.best_ask(), Some(47_001.0));
+            }
+            other => panic!("expected a book, got {other:?}"),
+        }
+
+        // A ticker may carry `close` instead of `last`, and its statistics as strings.
+        let ticker = serde_json::json!({
+            "symbol": "BTC/USDT", "close": "47000.5", "percentage": "-0.5",
+            "quoteVolume": "500000.0", "high": "47200.0", "low": "46100.0",
+            "timestamp": 1_796_739_000_000i64
+        });
+        match decode(FeedChannel::Ticker, &ticker, &ctx())
+            .expect("tick")
+            .as_slice()
+        {
+            [MarketEvent::Ticker(tick)] => {
+                assert_eq!(tick.price, 47_000.5);
+                assert_eq!(tick.change_24h_percent, Some(-0.5));
+                assert_eq!(tick.quote_volume_24h, Some(500_000.0));
+                assert_eq!(tick.amount, 0.0);
+            }
+            other => panic!("expected a tick, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn junk_is_refused_not_defaulted() {
         for body in [
             serde_json::json!({}),

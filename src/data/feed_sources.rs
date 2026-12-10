@@ -59,10 +59,14 @@ const MAX_ID_LEN: usize = 64;
 /// Longest accepted label, so a config file cannot flood the UI.
 const MAX_LABEL_LEN: usize = 64;
 
-/// Fallback poll cadence for a `rest` feed that does not set `poll_ms`.
+/// Cadence the feed transport falls back to, in milliseconds.
 ///
-/// Matches the local ccxt cadence for the busiest channel so a feed is never polled
-/// harder than a venue is.
+/// This is *not* the cadence of a `rest` feed that omits `poll_ms`: an absent cadence
+/// leaves each channel on [`FeedChannel::default_poll_ms`], the same interval the local
+/// ccxt pollers use, which is what [`FeedSpec::interval_for`] does. The constant is
+/// reached in exactly two places — the reconnect backoff base for a `ws` feed, and the
+/// value a declared `poll_ms: 0` clamps to — so it cannot silently re-time a feed the
+/// operator did configure.
 pub const DEFAULT_FEED_POLL_MS: u64 = 2_000;
 
 // ---------------------------------------------------------------------------
@@ -178,7 +182,9 @@ impl FeedKind {
 ///
 /// Templates are not URLs until they are expanded — they contain `{exchange}`,
 /// `{symbol}`, `{timeframe}` and `{limit}` — so validation checks the scheme prefix
-/// and [`expand_template`] does the substitution with percent-encoding.
+/// and [`expand_template`] does the substitution with percent-encoding. `{symbol}` is
+/// how the feed's vendor spells the pair ([`FeedSpec::vendor_symbol`]), never the
+/// pane's spelling, so one `symbol` key describes the endpoint and its payloads alike.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestTemplates {
     pub ticker: Option<String>,
@@ -229,7 +235,12 @@ pub struct FeedSpec {
     /// Pane timeframe → vendor timeframe (`{"1m":"1","1h":"60"}`). Absent passes the
     /// pane's timeframe through unchanged.
     pub timeframe: BTreeMap<String, String>,
-    /// Decoder paths for [`PayloadFormat::Mapped`]; `None` for every other format.
+    /// Decoder paths the entry declared, on any format.
+    ///
+    /// Only [`PayloadFormat::Mapped`] consults them at decode time. On every other
+    /// format the mapping is carried exactly as the operator wrote it — the load says
+    /// once that it is not used for decoding — so an edit through the app round-trips
+    /// the key instead of deleting it from the file.
     pub mapping: Option<Mapping>,
     /// Vendor dataset a subscribe frame names (Databento's `GLBX.MDP3`).
     pub dataset: Option<String>,
@@ -252,7 +263,12 @@ impl FeedSpec {
     ///
     /// A declared `symbol` template wins (`X:{symbol}`, `{exchange}-{symbol}`); with
     /// none, Polygon implies its `X:` crypto namespace and every other format uses
-    /// the pane symbol verbatim, which is what ccxt speaks.
+    /// the pane symbol verbatim, which is what ccxt speaks. A feed with no `symbol` key
+    /// therefore resolves to the pane symbol exactly as it did before the key existed.
+    ///
+    /// This is the one spelling the feed uses for the pair: the decoders and the
+    /// subscribe frames take it from here, and a REST template's `{symbol}` is
+    /// interpolated with it, so `X:BTC-USD` is what a Polygon endpoint is asked for.
     pub fn vendor_symbol(&self, exchange: &str, symbol: &str) -> String {
         match self
             .symbol
@@ -535,7 +551,11 @@ pub struct FeedDraft {
     pub symbol: String,
     /// Pane timeframe → vendor timeframe, carried through an edit unchanged.
     pub timeframe: BTreeMap<String, String>,
-    /// Decoder paths, for [`PayloadFormat::Mapped`].
+    /// Decoder paths as the entry declares them.
+    ///
+    /// Only [`PayloadFormat::Mapped`] decodes through them, but a mapping the file
+    /// carries on any other format is written back unchanged, so an edit through the
+    /// app cannot delete it.
     pub mapping: Option<Mapping>,
     /// Vendor dataset, carried through an edit unchanged.
     pub dataset: String,
@@ -624,6 +644,14 @@ fn feed_entry(
     id: &str,
     mut base: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Value {
+    // A mapping on a format that does not decode one is still the operator's text, and
+    // the form only speaks for a `mapped` feed: keep whatever the entry already
+    // declared so an edit cannot delete it.
+    let carried_mapping = if draft.format.needs_mapping() {
+        None
+    } else {
+        base.get("mapping").cloned()
+    };
     for key in OWNED_KEYS {
         base.remove(key);
     }
@@ -681,10 +709,16 @@ fn feed_entry(
             ),
         );
     }
-    if let Some(mapping) = &draft.mapping
-        && let Ok(value) = serde_json::to_value(mapping)
-    {
-        base.insert("mapping".into(), value);
+    // Written whenever the entry has one — on any format. A `mapped` feed takes the
+    // draft's value (a cleared mapping is a cleared key); on any other format the
+    // decoder ignores it, so the value the file declared is written back as it was read.
+    let written_mapping = draft
+        .mapping
+        .as_ref()
+        .and_then(|mapping| serde_json::to_value(mapping).ok())
+        .or(carried_mapping);
+    if let Some(mapping) = written_mapping {
+        base.insert("mapping".into(), mapping);
     }
     let dataset = draft.dataset.trim();
     if !dataset.is_empty() {
@@ -1130,31 +1164,39 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
         ));
     }
 
-    // A mapping describes a `mapped` feed and nothing else. On any other format it is
-    // a leftover from a copy-pasted entry: say so once and ignore it rather than
-    // silently reinterpreting a vendor's payload.
+    // A `mapping` describes a `mapped` feed. On any other format the decoder never
+    // consults it, but the operator's key is kept anyway: the settings form writes the
+    // whole entry back, so a mapping dropped here would be deleted from their file by
+    // the next edit. One warning on load says it is declared but not in use.
     let mut mapping: Option<Mapping> = None;
     if let Some(raw_mapping) = raw.mapping {
-        if format != PayloadFormat::Mapped {
-            warn!(
-                "feeds: feed `{id}` declares a `mapping` but its format is `{}`; ignoring it",
-                format.as_str()
-            );
-        } else {
-            match serde_json::from_value::<Mapping>(raw_mapping) {
-                Ok(parsed) if parsed.is_empty() => {
-                    return Err(format!(
-                        "feed `{id}` is `mapped` but its `mapping` sets no path"
-                    ));
+        match serde_json::from_value::<Mapping>(raw_mapping) {
+            Ok(parsed) if parsed.is_empty() && format.needs_mapping() => {
+                return Err(format!(
+                    "feed `{id}` is `mapped` but its `mapping` sets no path"
+                ));
+            }
+            Ok(parsed) => {
+                if !format.needs_mapping() {
+                    warn!(
+                        "feeds: feed `{id}` declares a `mapping` on format `{}`; keeping it \
+                         and ignoring it when decoding",
+                        format.as_str()
+                    );
                 }
-                Ok(parsed) => mapping = Some(parsed),
-                Err(err) => {
-                    return Err(format!("feed `{id}` has an unusable `mapping` ({err})"));
-                }
+                mapping = Some(parsed);
+            }
+            Err(err) if format.needs_mapping() => {
+                return Err(format!("feed `{id}` has an unusable `mapping` ({err})"));
+            }
+            Err(err) => {
+                // Nothing typed to keep it in, so only a mapping no decoder would ever
+                // have read is lost — and the operator is told which entry it was.
+                warn!("feeds: feed `{id}` declares an unusable `mapping` ({err}); ignoring it");
             }
         }
     }
-    if format == PayloadFormat::Mapped && mapping.is_none() {
+    if format.needs_mapping() && mapping.is_none() {
         return Err(format!(
             "feed `{id}` is `mapped` but has no `mapping` object describing the vendor"
         ));
@@ -1235,6 +1277,10 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
 
 /// Values a REST template may interpolate.
 ///
+/// `symbol` is the *vendor's* spelling of the pair ([`FeedSpec::vendor_symbol`]), the
+/// same string the decoders and the subscribe frames use, so `{symbol}` cannot mean one
+/// market in a URL and another in the payload it returns.
+///
 /// `apikey` is a credential: it may be interpolated into a URL because that is how
 /// several vendors authenticate a REST call, and it is `Debug`-redacted here so a
 /// template-expansion bug cannot print it.
@@ -1263,7 +1309,8 @@ impl std::fmt::Debug for TemplateVars<'_> {
 ///
 /// Unknown placeholders are left untouched so a typo in the feed file shows up in the
 /// request URL (and therefore in the venue's error) instead of silently becoming an
-/// empty string. Values are encoded because a FinTer symbol contains `/` and `:`.
+/// empty string. Values are encoded because a vendor symbol contains `/` and `:`
+/// (`X:BTC-USD` becomes `X%3ABTC-USD`).
 pub fn expand_template(template: &str, vars: &TemplateVars<'_>) -> String {
     // `{apikey}` becomes an empty string when the feed declares no key: a URL ending in
     // `?apikey=` makes the vendor's own error name the missing credential, while a
@@ -1848,6 +1895,56 @@ mod tests {
             assert!(feeds[0].get("poll_ms").is_none() || feeds[0]["poll_ms"].is_null());
             assert_eq!(feeds[1]["id"], "other");
             assert_eq!(feeds[1]["url"], "wss://other.example/s");
+        });
+    }
+
+    #[test]
+    fn a_mapping_on_a_non_mapped_format_survives_an_edit() {
+        with_feeds_file(|path| {
+            // The regression: a `mapping` on a `native` feed was dropped on load and
+            // then deleted from the operator's file by the next in-app save.
+            let original = r#"{
+                "feeds": [
+                    {"id": "native", "label": "Native desk feed", "kind": "ws",
+                     "url": "wss://feed.example/stream", "channels": ["ticker", "trades"],
+                     "mapping": {"rows": "data", "price": "last", "note": "kept by hand"}}
+                ]
+            }"#;
+            std::fs::write(path, original).expect("seed file");
+
+            // Loading keeps it, so the registry can report what the file declares.
+            let loaded = reload();
+            let declared = loaded.get("native").expect("feed");
+            assert_eq!(declared.format, PayloadFormat::Native);
+            let mapping = declared.mapping.as_ref().expect("mapping kept on load");
+            assert_eq!(mapping.rows.as_deref(), Some("data"));
+            assert_eq!(mapping.price.as_deref(), Some("last"));
+
+            // An edit keeps it in the file, even though the form has no mapping field
+            // for a `native` feed: the entry is written back as it was read.
+            let mut edit = draft("Native desk feed", "wss://feed.example/stream");
+            edit.channels = vec![FeedChannel::Ticker, FeedChannel::Trades];
+            let updated = update_feed("native", &edit).expect("updated");
+            assert_eq!(
+                updated
+                    .mapping
+                    .as_ref()
+                    .and_then(|mapping| mapping.rows.as_deref()),
+                Some("data")
+            );
+
+            let written: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("file")).expect("json");
+            let mapping = &written["feeds"][0]["mapping"];
+            assert_eq!(mapping["rows"], "data");
+            assert_eq!(mapping["price"], "last");
+            // Including a key this build does not know: the raw object round-trips.
+            assert_eq!(mapping["note"], "kept by hand");
+            assert_eq!(written["feeds"][0]["label"], "Native desk feed");
+            assert_eq!(
+                written["feeds"][0]["channels"],
+                serde_json::json!(["ticker", "trades"])
+            );
         });
     }
 
