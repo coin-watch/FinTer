@@ -163,21 +163,23 @@ The retired `gateway` value is not a source any more: a stored or exported `"gat
 
 An unknown value does not fall back to anything: `local_market::resolve_source` logs `FINTER_MARKET_SOURCE=... is not one of auto|local|feed:<id>; ignoring it` and moves on, so the stored setting decides and the built-in `local` decides when that is unset too. A typo cannot disable market data, but it cannot override a saved choice either. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
 
-### Market data in Settings → Network & Server
+### Market data in Settings → APIs Management
 
-The same choices are available in the app, and **local ccxt is the out-of-the-box default**: a fresh install reads market data from the venues with no backend, no account and no API key.
+`Settings → APIs Management` is the **only** connection screen — one page, one nav entry, and nothing anywhere else in the app configures a market-data source or a transport. The page reads top to bottom in the order the questions get asked — **Market data** (where prices come from), your **exchange API keys**, and one line for the **account backend** — because reaching a vendor needs a key and this is where keys live, so a source and its credential are set up in one place. **local ccxt is the out-of-the-box default**: a fresh install reads market data from the venues with no backend, no account and no API key.
 
-- **The status block** answers "what is serving my market data right now?" in one glance: the active source as a headline (`Local ccxt` or `Custom feed · <id>`), a badge for where that choice came from (`Default`, `Settings`, `Forced`), the transport on the line under it (`WebSocket · venue via ccxt`), and one footnote. An environment override adds one line here — `Forced by FINTER_MARKET_SOURCE=feed:desk — the stored source is ignored` — instead of repeating itself under every control. When the stored choice is a feed, the same block offers **Use venue default**, so going back to local ccxt never requires deleting anything.
-- **Transport** offers `WebSocket` and `REST polling` for local ccxt; a feed declares its own. `FINTER_MARKET_TRANSPORT` pinning one is stated in the status block.
-- **Data sources** is the list of every feed declared in `feeds.json` — everything in it was added by you, and the venue source is the default behind it. With nothing added it shows one line saying market data already comes from the venue, and the same section states once, under the list, that every source decodes one of the five payload formats, with a link to [Custom data feeds](#custom-data-feeds).
-- **Feeds** are one row each: the label, a transport badge (`WebSocket` / `REST polling`), a payload badge (`native`, `ccxt`, `polygon`, `databento`, `mapped`) and `Active` on the selected row; then the URL in monospace, and one muted line holding the id, its channels, `poll_ms` when the feed sets one, and any header names as `Authorization: <redacted>` — a header value is never rendered. **Use** appears only on rows that are not active; every row has **Edit** and **Remove**. Removing the feed that is currently selected puts the source back on `Local ccxt` and says so.
-- **Add data source** is an action in that section's header, and the form opens under the rows, inside the same section: a fixed label column; the type choice (`WebSocket feed`, `REST feed`); the **Format** chips (`native`, `ccxt`, `polygon`, `databento`, `mapped`) with the format's one-line description; label; URL; a **Vendor symbol** template; a **Dataset** row on a `databento` feed; channel chips; an optional poll interval; and header rows. One disclosure follows, labelled **Per-channel URLs (optional)**: the four `rest` overrides (`ticker`, `trades`, `orderbook`, `ohlcv`) and, for `mapped`, the decoder **Mapping** document. Leave an override empty and a `rest` feed reuses the URL for that channel. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor. `timeframe` is the one key with no control here — set it in `feeds.json`.
-- **Editing** a feed reopens the same form prefilled. The transport is fixed while editing (a different transport is a different source), header values stay `<redacted>` and are carried over untouched unless you remove one, and the save rewrites that entry in place: the id never changes, other feeds are untouched, keys FinTer does not own survive, and `timeframe`, `dataset` and a `mapping` the form does not decode all ride along untouched. An entry the registry skipped — an unknown `format`, a bad URL, a `rest` feed with no templates — never reaches this list at all, because the list is built from the feeds that validated; fix that entry in the file.
-- **Account backend** is its own group, not a market source: the API origin (`serverUrl`) with `Edit URL`, `Save`, `Cancel` and `Forget`, described in one line as sign-in, cloud sync, credits, alerts and news. It serves no market data, so it has no "use for market data" choice to make and no effect on a pane.
+**Market data** is one group holding one decision:
 
-The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. The stored choice is applied **at startup, before the first pane is built** — a saved feed is what the chart subscribes to on the next launch, not only after the Settings page has been opened — and a change in the page is applied immediately, so the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns. A stored or exported `gateway` from an older build is folded onto the venue once, with a log line, so an upgrade never leaves panes empty.
+- **One status line**, one sentence: `Prices come from the venue through ccxt.`, or the selected feed's label and format — `Polygon crypto (polygon).`. That sentence is the whole answer to "what is serving my market data right now?".
+- **One row per source, venue first.** `Exchange venue` carries the `built in` badge, because it is the default behind everything and cannot be removed, and a `Use` action while another source is serving. Under it, one row per feed declared in `feeds.json`: the label, the `format` (`native`, `ccxt`, `polygon`, `databento`, `mapped`) and either `key saved` or `needs a key`, with `Use` and `Remove`. The row serving the panes carries an `in use` pill and no `Use` action. Removing the feed that is selected puts the source back on the venue and says so.
+- **One tiny form.** `Add feed` opens it under the rows: provider chips first — `Polygon`, `Databento`, `Custom`. A preset answers the rest itself (endpoint, channels, format, dataset), so the only field left is `API key`, followed by one note naming the endpoint and the channels it filled in. `Custom` asks for the per-feed fields instead, behind one **Advanced** disclosure: label, URL, format chips with the format's one-line description, channel chips, a **Vendor symbol** template, a **Dataset** row on `databento`, and a **Mapping** document on `mapped`. The URL's scheme decides the transport — `ws`/`wss` is a socket, `http`/`https` is polled — and a `rest` feed reuses that one URL for every channel it ticked. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor.
+- **The key is saved in the store, not in `feeds.json`.** A feed's API key is an encrypted credential in the same AES-256-GCM store your exchange keys use, filed as `feed:<feed id>`; the header its vendor wants is composed when the feed connects. A preset saved without a key still adds the feed and lists it as `needs a key`, but leaves the source where it was — the vendor refuses the handshake until a key is stored — while a `Custom` feed is selected the moment it is added.
+- **What the form leaves alone:** poll cadence (`poll_ms`), per-channel URL overrides (the `rest` block), the `timeframe` map and any custom `headers`. Those are `feeds.json` keys — set them in the file (see [the field table](#custom-data-feeds)).
+- **Then your exchange API keys**, the group that was already on this page and has not moved: the `Add key` form and the vault card, same encryption, same file.
+- **The account backend is the last line of the page**, not a market source: the API origin (`serverUrl`) with `Edit URL`, `Forget` when an origin is stored, and `Save`/`Cancel` while it is being edited, described in one muted line as sign-in, credits, alerts, news — no market data. It has no "use for market data" choice to make and no effect on a pane.
 
-Point it at a different backend in **Settings → Network & Server**, or set the environment variable before launch:
+The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. The stored choice is applied **at startup, before the first pane is built** — a saved feed is what the chart subscribes to on the next launch, not only after the Settings page has been opened — and a change in the page (`Use`, `Remove`, a saved feed) is applied immediately, so the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns. The transport has no control on the page: a feed names its own transport with its URL, the venue prefers a socket, and `marketTransport` or `FINTER_MARKET_TRANSPORT` is the only way to ask for the REST pollers. A stored or exported `gateway` from an older build is folded onto the venue once, with a log line, so an upgrade never leaves panes empty.
+
+Point it at a different backend in **Settings → APIs Management** (the last line of the page, `Edit URL`), or set the environment variable before launch:
 
 ```sh
 FINTER_API_URL="http://localhost:5173" cargo run
@@ -190,8 +192,9 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | `FINTER_API_URL` | Backend API origin for account features and defaults. Unset means guest mode; a signed-in session with no explicit origin falls back to the hosted staging origin. |
 | `FINTER_REST_URL` | Origin used instead of `FINTER_API_URL` for the backend's REST content calls — credits, market cap and news. It is never read for market data, and there is no market-data gateway URL to set. |
 | `FINTER_MARKET_SOURCE` | Market-data source: `local` (built-in default, the venue through ccxt), `auto` (the same, folded onto `local`) or `feed:<id>` / `feed` (a custom feed in `feeds.json`). Overrides the same setting in the app. See above. |
-| `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`. Forced REST still polls the venue, it just does not subscribe. Overrides the same setting in the app. |
+| `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`, which polls the venue instead of subscribing. Overrides the stored `marketTransport`; the settings page has no control that sets one. |
 | `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
+| `FINTER_CREDENTIALS_FILE` | Path to the encrypted credential file. Defaults to `<config>/finter/api_providers.json`. Exchange keys and feed keys live in that one file, so this keeps a checkout's credentials apart from the installed app's; the tests use it too. |
 | `FINTER_LOCAL_TICKER_MS` | Venue ticker poll interval in ms (default 4000, clamped to 250–300000). Ignored by a declared feed, which has its own cadence. |
 | `FINTER_LOCAL_ORDERBOOK_MS` | Venue order-book poll interval in ms (default 2000). Feed pollers are not affected. |
 | `FINTER_LOCAL_TRADES_MS` | Venue trade-tape poll interval in ms (default 2000). Feed pollers are not affected. |
@@ -238,26 +241,30 @@ Declare feeds in `feeds.json` — `~/.config/finter/feeds.json`, or the path in 
 }
 ```
 
+That `headers` line is a token of your own — a `Bearer` in front of a proxy. A vendor **API key** is not declared there any more: save it for the feed in `Settings → APIs Management`, which keeps it in the encrypted credential store and adds the header the format wants (see [the field table](#custom-data-feeds)).
+
 | Field | Meaning |
 | --- | --- |
 | `id` | Slug (`a–z`, `0–9`, `-`), unique, non-empty. Selected with `FINTER_MARKET_SOURCE=feed:<id>`. |
 | `label` | Optional display name; defaults to the id. |
 | `kind` | `ws` (a socket) or `rest` (polled HTTP). |
-| `url` | On a `ws` feed: the socket FinTer connects to, for every channel. On a `rest` feed: not requested at all — every channel is read from its `rest.<channel>` template, and the settings form copies this URL into each ticked channel when you leave that override empty. The scheme must match the kind (`ws`/`wss`, `http`/`https`); anything else is refused. |
+| `url` | On a `ws` feed: the socket FinTer connects to, for every channel. On a `rest` feed: not requested at all — every channel is read from its `rest.<channel>` template, and the add form writes this URL as the template for each channel it ticked, so a `rest` feed needs no `rest` block in the file. The scheme must match the kind (`ws`/`wss`, `http`/`https`); anything else is refused. |
 | `channels` | Non-empty subset of `ticker`, `trades`, `orderbook`, `ohlcv`. Unknown names are logged and dropped. A pane only subscribes to the channels it needs. |
-| `headers` | Optional request/handshake headers. **Values are secrets**: they are never logged and never appear in `Debug` output. |
+| `headers` | Optional request/handshake headers. **Values are secrets**: they are never logged and never appear in `Debug` output. A vendor API key does not belong here any more — save it in the app and FinTer adds the header the feed's format wants. A header declared here still wins: a non-empty `apikey` or `Authorization` means the stored key is not consulted at all. |
 | `poll_ms` | Optional cadence for every channel, clamped to 250–300000 ms. Unset keeps the per-channel defaults (ticker 4 s, trades 2 s, order book 2 s, forming candle 4 s). |
 | `rest` | Per-channel HTTP endpoints (`ticker`, `trades`, `orderbook`, `ohlcv`). **Required on a `kind: "rest"` feed** — with no template the entry is skipped as *feed `<id>` is a `rest` feed with no `rest` templates*, because a `rest` feed is only ever polled through these. Optional on a `ws` feed, where the socket carries the channels and only `rest.ohlcv` is read, for chart history; a `rest` block that is present but yields no usable `http(s)` template is still refused. Templates may interpolate `{exchange}`, `{symbol}`, `{timeframe}`, `{limit}` and `{apikey}` (URL-encoded); `{symbol}` here is the pane's own pair, not the vendor symbol. |
 | `format` | Payload dialect: `native` (default), `ccxt`, `polygon`, `databento` or `mapped`. An unknown value skips that entry with the reason in the log — a typo never silently becomes `native`. |
 | `symbol` | The vendor's spelling of the pair, e.g. `{exchange}-{symbol}`. Only `{symbol}` (the pane's pair) and `{exchange}` are substituted; it does not rewrite `rest.*` templates, which interpolate the pane's pair themselves. Unset keeps the pane's pair, except on `polygon`, which implies its own crypto ticker — `X:BTC-USD`, with the slash rewritten to a dash. |
-| `timeframe` | Optional map from FinTer's timeframe to the vendor's (`{"1m":"1min","1h":"1hour"}`). Unset passes it through unchanged. Set it in `feeds.json`: the settings form has no field for it, and an in-app edit carries the existing map through untouched. |
-| `mapping` | Decoder paths for `format:"mapped"` only: `envelope`, `rows`, `open`/`high`/`low`/`close`/`volume`, `timestamp`, `price`/`amount`/`side`/`trade_id`, `bids`/`asks`, `level_price`/`level_quantity`. Dot paths, array indexes allowed (`"data.1.bids"`). Ignored with a warning on any other format, and preserved by an in-app edit — the form neither shows nor clears it. |
-| `dataset` | Optional vendor dataset a subscribe frame must name (Databento's `GLBX.MDP3`) — it is written into the live subscribe frame, and only a `databento` feed reads one. The settings form shows a **Dataset** row on that format alone and leaves the key out when the field is empty; on any other format there is no row and an in-app edit preserves the key. |
-| `apikey` (header) | A header named `apikey` is treated as a credential: it authenticates in-band vendors (Polygon's `auth` frame), expands `{apikey}` in server-side templates, and is still never logged or printed. |
+| `timeframe` | Optional map from FinTer's timeframe to the vendor's (`{"1m":"1min","1h":"1hour"}`). Unset passes it through unchanged. Set it in `feeds.json`: the form has no field for it and never writes one. |
+| `mapping` | Decoder paths for `format:"mapped"` only: `envelope`, `rows`, `open`/`high`/`low`/`close`/`volume`, `timestamp`, `price`/`amount`/`side`/`trade_id`, `bids`/`asks`, `level_price`/`level_quantity`. Dot paths, array indexes allowed (`"data.1.bids"`). Ignored with a warning on any other format; the form writes one only on a `mapped` feed (it is the **Mapping** field behind **Advanced**). |
+| `dataset` | Optional vendor dataset a subscribe frame must name (Databento's `GLBX.MDP3`) — it is written into the live subscribe frame, and only a `databento` feed reads one. The form offers a **Dataset** field on that format alone and leaves the key out when the field is empty; on any other format it writes none. |
+| `apikey` (header) | The legacy slot for a key, still honoured: a header named `apikey` authenticates in-band vendors (Polygon's `auth` frame), expands `{apikey}` in templates, and is never logged or printed. A key saved in the app never appears here — it is an encrypted credential (`feed:<id>`), and the header is composed at connect time. |
 
-The settings page writes this same file: **Add data source → REST feed** with **Per-channel URLs (optional)** open is the `rest` block below, one endpoint per channel, and editing a feed updates that entry in place. A file edited by hand stays readable to the app, and the app keeps every key it does not own.
+The add form writes a new entry: an `id` from the label (suffixed if taken), then label, kind, url, channels, and whichever of `format`, `symbol` and `dataset` it asked for (plus `mapping` on a `mapped` feed). It never writes `headers`, `poll_ms`, `rest` or `timeframe` — those keys are yours to set in the file — and it never writes a key. A file edited by hand stays readable to the app, and the app keeps every key it does not own. If you insist on a header in the file, declare it (or `apikey`) as in the field list above; a non-empty `apikey` or `Authorization` declared there wins over the key stored in the app.
 
-A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`. An id the file does not declare — or a bare `feed` when no entry is marked `default` — is logged as a warning and falls back to the venue (`local_market::resolve_feed`), so a stale `feed:<id>` never leaves a pane empty. The status block then reads `Local ccxt` with the `Forced` badge, because the variable still won, and the note under it names the variable that decided.
+A feed that already exists is not editable in the app — its row offers `Use` and `Remove` — so change its entry here (or remove it and add it again). The file is read at startup and after the app itself adds or removes a feed; nothing watches it, so restart FinTer to pick up a hand edit.
+
+A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`. An id the file does not declare — or a bare `feed` when no entry is marked `default` — is logged as a warning and falls back to the venue (`local_market::resolve_feed`), so a stale `feed:<id>` never leaves a pane empty. The status line then reads `Prices come from the venue through ccxt.`, because the variable still won.
 
 ### Feed formats
 
@@ -281,7 +288,7 @@ The contract every format is held to, because the panes are:
 - **a vendor's control frame is silence, not an error**: a Polygon `status`, an `LULD`/`NOI` message or a subscription ack carries no data and is not reported as a failure, while a data frame that decodes to nothing is logged as a feed problem.
 - **subscription frames come from the format**: a `native` feed receives `hello` and `{"op":"sub",...}`, a `polygon` feed its `{"action":"auth"}` then `{"action":"subscribe"}`, a `databento` feed its `subscribe` with the `dataset`, and a `ccxt`/`mapped` feed nothing it did not ask for.
 
-Polygon crypto over the socket — the `apikey` header authenticates the socket and expands into REST templates. The example leaves `symbol` out on purpose: the `polygon` format already implies its own crypto ticker, `X:BTC-USD`, and writing `X:{symbol}` here would produce `X:BTC/USDT`, which no Polygon endpoint knows:
+Polygon crypto over the socket — the key you saved in the app travels as the `apikey` header, authenticates the socket and expands `{apikey}` into REST templates. The example leaves `symbol` out on purpose: the `polygon` format already implies its own crypto ticker, `X:BTC-USD`, and writing `X:{symbol}` here would produce `X:BTC/USDT`, which no Polygon endpoint knows:
 
 ```json
 {
@@ -293,14 +300,15 @@ Polygon crypto over the socket — the `apikey` header authenticates the socket 
       "kind": "ws",
       "format": "polygon",
       "url": "wss://socket.polygon.io/crypto",
-      "channels": ["ticker", "trades", "orderbook", "ohlcv"],
-      "headers": { "apikey": "<your key>" }
+      "channels": ["ticker", "trades", "orderbook", "ohlcv"]
     }
   ]
 }
 ```
 
-Databento live records — the `dataset` names what the subscribe frame asks for, and the `Authorization` header rides the handshake. `symbol` is a substitute-and-send template only: whatever it expands to is sent as the dataset's raw symbol, so the pane's pair has to be spelled the way that dataset spells it.
+A key for a feed the app created with the `Polygon` preset is kept in the credential store and arrives as the `apikey` header: `feed_keys::headers_for` turns it into the header this format wants, so no `headers` entry is needed and the key never reaches `feeds.json`. A feed declared here by hand has no row action that attaches a key — add the feed through the preset, or declare the `apikey` header yourself.
+
+Databento live records — the `dataset` names what the subscribe frame asks for, and a key saved for the feed rides the handshake as `Authorization: Basic <base64 of the key>`. `symbol` is a substitute-and-send template only: whatever it expands to is sent as the dataset's raw symbol, so the pane's pair has to be spelled the way that dataset spells it.
 
 ```json
 {
@@ -313,8 +321,7 @@ Databento live records — the `dataset` names what the subscribe frame asks for
       "url": "wss://live.databento.com",
       "dataset": "GLBX.MDP3",
       "symbol": "{symbol}",
-      "channels": ["ohlcv", "trades", "orderbook"],
-      "headers": { "Authorization": "Basic <base64 api key>" }
+      "channels": ["ohlcv", "trades", "orderbook"]
     }
   ]
 }
@@ -464,7 +471,7 @@ A `rest` feed needs nothing but an HTTP server: answer `GET /ticker` with the ti
 
 ### Security notes
 
-- **Header values are secrets.** They are not logged, not shown in `Debug`, and not sent anywhere except the feed they are declared for. Prefer a token file or a short-lived credential over a long-lived one.
+- **A saved key is a secret; a declared header is too.** A feed's API key is not written to `feeds.json`: it is an encrypted credential (`feed:<id>`) in the same store as your exchange keys, and the header it travels in is composed when the feed connects. Header values you declare yourself are secrets as well — not logged, not shown in `Debug`, and not sent anywhere except the feed they are declared for. Prefer a token file or a short-lived credential over a long-lived one.
 - **A feed is trusted input, untrusted data.** Anything on the socket or the endpoint is validated and clamped before it reaches a pane: finite positive prices, non-negative sizes, capped books, capped frame sizes, and unknown channels dropped. A malicious feed can therefore mislead you about prices but cannot crash the terminal, allocate without bound, or write anything to disk.
 - **Feeds are not proxied.** FinTer connects straight to the URL you declare; nothing about the feed is uploaded, and no feed is contacted unless it is the selected source.
 - Layouts, sessions and API keys are unaffected: a feed only produces market data.
@@ -478,6 +485,8 @@ A `rest` feed needs nothing but an HTTP server: answer `GET /ticker` with the ti
 
 **Exchange API keys.** API keys, secrets, and passphrases are encrypted with AES-256-GCM before being written to `~/.config/finter/api_providers.json` (mode `0600`). The 256-bit key is generated on first use, stored in the OS keyring under `finter/api-credentials-key`, and only held in process memory while FinTer is running. Legacy plaintext credential files are encrypted in place on first load.
 
+**Feed API keys** use that same store, that same file and that same key: a declared feed's vendor key is filed as an `ExchangeCredential` under the exchange name `feed:<feed id>`, with the feed's label and nothing else. Nothing about the encryption, the mode or the atomic write is different, so a feed key cannot drift into a second, weaker store. Point the file elsewhere with `FINTER_CREDENTIALS_FILE`.
+
 **Layouts are local files. Settings can still sync per account.**
 
 | | Local / guest | Cloud account |
@@ -487,6 +496,7 @@ A `rest` feed needs nothing but an HTTP server: answer `GET /ticker` with the ti
 | Settings | `~/.config/finter/guest_settings.json` | Cached in `~/.config/finter/cloud_settings.json` and synced with the backend |
 | Session credentials | — | OS keyring (`finter/session`) |
 | Exchange API keys | AES-256-GCM in `api_providers.json`; key in OS keyring (`finter/api-credentials-key`) | AES-256-GCM in `api_providers.json`; key in OS keyring (`finter/api-credentials-key`) |
+| Feed API keys (`feed:<id>`) | Same file and same key, filed under the feed's id | Same file and same key; never synced |
 
 Use **Layouts → right-click → Open Folder…** to choose the workspace root. Every file and subfolder in that folder is shown. Layouts are `<name>.finter.json` files and open as trading layouts; other text files open in the built-in editor as tabs alongside layouts (`Ctrl/Cmd+S` saves), images are previewed, and binary files show their size. Use **New File** to create any file name or extension, or **New Layout** for a `.finter.json` trading layout. Right-click a file or folder for open, rename, duplicate, move, reveal, copy-path, and delete actions. Logging out does not move or delete local files.
 
@@ -498,7 +508,7 @@ Tab preferences (which layouts open on startup) are local-only and stored in `~/
 
 FinTer does not ship API keys, application credentials, user data, session tokens, database dumps, compiled artifacts, or vendored dependency build directories. Authentication tokens are obtained at runtime and stored through the OS keyring where available. When a keyring is unavailable, the fallback session file lives in the per-user configuration directory and is restricted to the current user on Unix systems.
 
-Exchange API credentials are never stored in plaintext. They are encrypted with AES-256-GCM and written to `~/.config/finter/api_providers.json` with owner-only permissions; the key is kept in the OS keyring. If the OS keyring is unavailable, FinTer cannot encrypt new credentials or decrypt existing ones, and it reports the failure instead of silently downgrading to an unprotected key file.
+Exchange API credentials are never stored in plaintext, and a feed's key is an exchange credential: both are encrypted with AES-256-GCM and written to `~/.config/finter/api_providers.json` (or the path in `FINTER_CREDENTIALS_FILE`) with owner-only permissions, while the 256-bit encryption key stays in the OS keyring. If the OS keyring is unavailable, FinTer cannot encrypt new credentials or decrypt existing ones, and it reports the failure instead of silently downgrading to an unprotected key file.
 
 Release builds are signed for each platform so operating-system security gates do not block them: macOS builds are signed with a Developer ID, hardened at runtime, notarized, and stapled; Windows builds are Authenticode-signed and timestamped; Linux AppImages ship AppStream metadata and an optional GPG signature. See [Platform security and release signing](docs/PLATFORM-SECURITY.md) for the required secrets, verification commands, and the release signing policy.
 

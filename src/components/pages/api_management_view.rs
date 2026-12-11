@@ -27,9 +27,21 @@ pub struct ApiManagementView {
     delete_confirm_id: Option<String>,
 }
 
+/// The credentials this view owns: exchange API keys.
+///
+/// A data feed's key lives in the same encrypted store, filed under `feed:<feed id>`, but
+/// it is not an exchange account and has its own row in the Market data section. Listing it
+/// here would show a vendor key as a tradable exchange.
+fn exchange_credentials() -> Vec<api_management::ExchangeCredential> {
+    api_management::load()
+        .into_iter()
+        .filter(|cred| !cred.exchange.starts_with("feed:"))
+        .collect()
+}
+
 impl ApiManagementView {
     pub fn new(_cx: &mut Context<Self>) -> Self {
-        let creds = api_management::load();
+        let creds = exchange_credentials();
         let default_exchange = creds
             .first()
             .map(|c| c.exchange.clone())
@@ -241,7 +253,7 @@ impl ApiManagementView {
         if let Err(e) = api_management::save_exchange_credential(cred) {
             self.feedback_message = Some((true, format!("Failed to save credential: {e}")));
         } else {
-            self.credentials = api_management::load();
+            self.credentials = exchange_credentials();
             self.is_editing = false;
             self.editing_id = None;
             self.feedback_message = Some((
@@ -257,7 +269,7 @@ impl ApiManagementView {
         if let Err(e) = api_management::delete_exchange_credential(id) {
             self.feedback_message = Some((true, format!("Failed to delete key: {e}")));
         } else {
-            self.credentials = api_management::load();
+            self.credentials = exchange_credentials();
             self.delete_confirm_id = None;
             self.feedback_message = Some((false, "Exchange API key deleted.".to_string()));
         }

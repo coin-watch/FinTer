@@ -11,7 +11,9 @@ signed-in session with no configured origin falls back to the hosted CoinWatch
 staging origin (`https://staging.coinwat.ch`). Override it with `FINTER_API_URL`,
 or `FINTER_REST_URL` for the content endpoints (credits, market cap, news).
 There is no market-data gateway URL to configure: market data comes from a venue
-through ccxt or from a feed declared in `feeds.json`.
+through ccxt or from a feed declared in `feeds.json`. A feed's API key is not in
+that file either: it lives in the credential store the exchange keys use
+(`src/data/feed_keys.rs`).
 
 ## Layout
 
@@ -24,7 +26,9 @@ through ccxt or from a feed declared in `feeds.json`.
   (`native`, `ccxt`, `polygon`, `databento`, `mapped`); market data never goes
   through the backend.
 - `src/components` — GPUI views; `pages/` has dashboard, home, settings, login,
-  profile, API management.
+  profile, API management. `pages/settings.rs` is the one connection screen
+  (APIs Management: market data, exchange keys, the backend origin line) — there
+  is no separate page for market-data sources or transports.
 - `gpui-patched/`, `gpui-component-patched/` — vendored patched dependencies.
 - `.worktrees/` — parallel feature worktrees (chart types, drawings, indicators,
   interaction, perf, review). Check before editing chart/feed code.
@@ -56,6 +60,10 @@ builds Binance spot and USD-M only.
   work on visible bars.
 - Layouts are user files: preserve unknown fields, never upload contents.
 - Tokens belong in the OS keyring; never log or persist secrets in plaintext.
+- Feed keys live in the credential store, not in `feeds.json`: save and forget them
+  through `src/data/feed_keys.rs` (an `ExchangeCredential` under `feed:<id>`), and
+  let `feed_keys::headers_for` compose the vendor's header. A declared `headers`
+  entry still wins, so never write a key into the file from new code.
 - Patched GPUI crates are forks. Edit only when required, keep it minimal, and
   document it in the matching patches file.
 - Updater must keep: opt-in metadata URL, bounded download, required SHA-256,

@@ -4,6 +4,60 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## One connection screen, and a feed key in the credential store
+
+The Network & Server page is deleted — page, nav entry, status block, transport control, and
+the form's header and per-channel URL rows with it. APIs Management is now the only
+connection screen, and it reads top to bottom as three questions: **Market data** (where
+prices come from), your **exchange API keys** (the group that was already there), and one
+last line for the **account backend origin**. Reaching a vendor needs a key anyway, so the
+source and the credential that reaches it belong on one surface instead of two.
+
+- **One place to connect.** Market data is one group: one status line (`Prices come from the
+  venue through ccxt.`, or the selected feed's label and format), the built-in venue row
+  (`built in`, with `Use`), one row per feed from `feeds.json` (label, `format`, and `key
+  saved` or `needs a key`, with `Use` and `Remove`), then one tiny form under them. The form
+  is provider chips — `Polygon`, `Databento`, `Custom` — and, for the two presets, a single
+  `API key` field: the preset supplies the endpoint, channels, format and dataset. `Custom`
+  keeps the per-feed fields, behind one `Advanced` disclosure. There is no page-wide prose,
+  no origin badge, and no control whose only job is to explain another control.
+- **One place a secret lives.** A feed's API key is no longer a plaintext header in
+  `feeds.json`. It is an `ExchangeCredential` in the store the exchange keys already use,
+  filed under the exchange name `feed:<feed id>`: AES-256-GCM, the 256-bit key in the OS
+  keyring, `api_providers.json` at mode `0600`, the same atomic write and the same
+  plaintext-file migration. `feed_keys::headers_for` is the only place that knows a vendor's
+  wire shape — `apikey` for Polygon (which also feeds the in-band auth frame and `{apikey}`
+  expansion), `Authorization: Basic <base64 key>` for Databento, `X-API-KEY` for everything
+  else — so `feeds.json` needs no `headers` entry for a key and a format change cannot leave
+  a stale header behind. A declared header still wins (so a plaintext `apikey` an older
+  build wrote keeps working exactly as it did), an empty key sends no header at all, and the
+  key is filled in by the form's one key field. The save path carries the step that lifts a
+  plaintext `apikey` header into the store (`migrate_plaintext_key`); a feed that already
+  exists is not re-saved by the page, so its header stays declared until the operator stores
+  a key and removes it. Nothing here logs a key, and nothing writes one back to
+  `feeds.json`.
+- **The transport is honoured, not offered.** `FINTER_MARKET_TRANSPORT` still selects `ws`
+  or `rest` and still overrides the stored `marketTransport`; `ws` is still the default. The
+  control that set it is gone, because a feed names its own transport with its URL and the
+  venue already prefers a socket.
+- **New variable.** `FINTER_CREDENTIALS_FILE` overrides the credential file path, for tests
+  and for keeping a checkout's credentials apart from the installed app's. Both kinds of key
+  move with it, since they share one file.
+
+What this entry replaces: the two-role split described below (a *Market Data* group holding
+the status block and the transport, an *Account Backend* group beside it). The roles are
+still separate — the backend still carries no market data — but they are no longer separate
+configurations.
+
+Not verified on screen: nothing in this entry was run in a display — no build, no click
+through the page — so the pixels are unconfirmed (row order, pill alignment, the form's
+spacing). The behaviour above is read from `src/components/pages/settings.rs`,
+`src/data/feed_keys.rs` and `src/data/feed_stream.rs`. Worth a pass in Settings → APIs
+Management in Guest Mode: one status line and the venue row with no feeds added; a Polygon
+preset saved without a key (`needs a key`, the source unchanged); one saved with a key (`key
+saved`, `Use` works); removing the selected feed (the source returns to the venue); and
+`api_providers.json` holding ciphertext rather than the key.
+
 ## No CoinWatch in the market-data path, and one normalization layer for every vendor
 
 FinTer reads market data from places it can name: a venue through ccxt, or a feed you
@@ -18,7 +72,9 @@ alerts, news and market cap; it just never answers a pane.
   log line, instead of leaving an empty pane on upgrade.
 - **The settings page separates the two roles.** *Market Data* holds the status block, the
   transport and the feed list; *Account Backend* holds the API origin with `Edit URL` and
-  `Forget`. There is no "use this for market data" control left to misread.
+  `Forget`. There is no "use this for market data" control left to misread. (Both roles are
+  now on one screen — see *One connection screen, and a feed key in the credential store*
+  above — and the status block and transport control described here are gone.)
 - **A feed names the dialect it speaks.** `feeds.json` gained `format` (`native`, `ccxt`,
   `polygon`, `databento`, `mapped`), `symbol` (vendor-symbol template such as `X:{symbol}`),
   `timeframe` (a map to the vendor's spelling), `mapping` (decoder paths, `mapped` only) and
@@ -79,6 +135,8 @@ a hand-written entry's unknown keys surviving an edit. Not verified: the pixels 
 display in this environment.
 
 ## Settings → Network & Server reads as one page instead of a pile of paragraphs
+
+> **Superseded.** The page described here no longer exists: connections are one screen under APIs Management, and a feed's key lives in the credential store. See *One connection screen, and a feed key in the credential store* above.
 
 The page answered every question except the first one: *what is serving my market data
 right now?* It opened with prose, spread the same explanation under several controls,

@@ -1521,9 +1521,20 @@ impl FeedPreset {
         !matches!(self, FeedPreset::Custom)
     }
 
-    /// True when the form shows the one API-key field.
+    /// True when the form shows the API-key field.
+    ///
+    /// Every type shows it: a `Custom` endpoint may sit behind a key too, and a row that
+    /// says "needs a key" with no control to set one is a dead end.
     const fn has_key_field(self) -> bool {
-        self.is_preset()
+        true
+    }
+
+    /// True when the vendor refuses an unauthenticated connection.
+    ///
+    /// Only the two presets do. A `Custom` endpoint may be public, so a custom feed is
+    /// selected the moment it is added.
+    const fn requires_key(self) -> bool {
+        matches!(self, FeedPreset::Polygon | FeedPreset::Databento)
     }
 
     /// True when the fields a preset would answer are edited by hand.
@@ -2297,23 +2308,24 @@ fn market_data_section(
     ));
 
     for feed in registry.feeds() {
-        // A key the file still carries as a plaintext header is a saved key: the
-        // handshake uses it, and a save moves it into the store.
-        let key_state = feed_key_state(
-            crate::data::feed_keys::has(&feed.id),
-            feed.apikey().is_some(),
-        );
-        let badges = vec![
-            market_pill(feed.format.as_str(), MarketBadge::Row, cx),
-            market_pill(
+        let mut badges = vec![market_pill(feed.format.as_str(), MarketBadge::Row, cx)];
+        // Only a vendor that authenticates has a key state worth reporting; a key the file
+        // still carries as a plaintext header counts as saved, because the handshake
+        // reads it.
+        if format_requires_key(feed.format) {
+            let key_state = feed_key_state(
+                crate::data::feed_keys::has(&feed.id),
+                feed.apikey().is_some(),
+            );
+            badges.push(market_pill(
                 key_state,
                 match key_state {
                     "key saved" => MarketBadge::Choice,
                     _ => MarketBadge::Row,
                 },
                 cx,
-            ),
-        ];
+            ));
+        }
         let row_active = active_feed.as_deref() == Some(feed.id.as_str());
         let value = feed_source_value(&feed.id);
         let mut actions = Vec::new();
@@ -2749,80 +2761,6 @@ fn market_add_form(
     .into_any_element()
 }
 
-/// True for the header whose value is the vendor key.
-fn is_apikey_header(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("apikey")
-}
-
-/// The draft that writes a feed back exactly as it is, minus its `apikey` header.
-///
-/// Everything the file holds is carried through — cadence, REST templates, the timeframe
-/// map, a mapping on any format, the dataset — because the only thing this save is
-/// allowed to change is where the key lives.
-fn draft_without_apikey(
-    spec: &crate::data::feed_sources::FeedSpec,
-) -> crate::data::feed_sources::FeedDraft {
-    crate::data::feed_sources::FeedDraft {
-        label: spec.label.clone(),
-        kind: Some(spec.kind),
-        url: spec.url.clone(),
-        channels: spec.channels.clone(),
-        poll_ms: spec.poll_ms,
-        headers: spec
-            .header_pairs()
-            .iter()
-            .filter(|(name, _)| !is_apikey_header(name))
-            .cloned()
-            .collect(),
-        rest: spec.rest.clone(),
-        format: spec.format,
-        symbol: spec.symbol.clone().unwrap_or_default(),
-        timeframe: spec.timeframe.clone(),
-        mapping: spec.mapping.clone(),
-        dataset: spec.dataset.clone().unwrap_or_default(),
-    }
-}
-
-/// Move a plaintext `apikey` header out of `feeds.json` and into the credential store.
-///
-/// A feed written by an older build carries its vendor key in the header map, where it
-/// sits in the clear. The key belongs in the encrypted store now, so the next save of
-/// that feed lifts it out and drops the header — logged once for the feed, without the
-/// value — and the feed keeps working because the store answers the handshake first. The
-/// header is only removed once the key is safely stored: a failed write must leave a
-/// working feed rather than a keyless one.
-fn migrate_plaintext_key(spec: &crate::data::feed_sources::FeedSpec) -> Option<String> {
-    let key = spec.apikey()?.to_string();
-    if !crate::data::feed_keys::has(&spec.id)
-        && let Err(err) =
-            crate::data::feed_keys::save(&spec.id, &spec.label, spec.format, key.as_str())
-    {
-        tracing::warn!(
-            "feeds: could not move the plaintext apikey of `{}` into the credential store: {err}",
-            spec.id
-        );
-        return None;
-    }
-    match crate::data::feed_sources::update_feed(&spec.id, &draft_without_apikey(spec)) {
-        Ok(_) => {
-            tracing::info!(
-                "feeds: moved the plaintext apikey of `{}` into the credential store",
-                spec.id
-            );
-            Some(key)
-        }
-        Err(err) => {
-            // The key is stored, so the header is only redundant; say why it is still
-            // there instead of failing a save that did what it promised.
-            tracing::warn!(
-                "feeds: stored the apikey of `{}` but could not remove its header: {err}",
-                spec.id
-            );
-            None
-        }
-    }
-}
-
 /// Validate and save whatever the inline form currently holds.
 ///
 /// The feed is written first and the key second: a key without a feed would be a secret
@@ -2866,10 +2804,6 @@ fn save_source(
             spec.id
         ));
     }
-    // A feed that comes back with a plaintext `apikey` header (a hand-edited file) moves
-    // that key into the store here, so the header can go.
-    let moved = migrate_plaintext_key(&spec);
-
     // A feed is added to be used, so it becomes the source — unless it is a vendor preset
     // with no key stored: that feed cannot handshake yet, and pointing every pane at it
     // would replace working data with nothing. It is saved and listed instead.
@@ -2885,13 +2819,9 @@ fn save_source(
             Some(err) => (true, err.clone()),
             None => (
                 false,
-                match (moved, select) {
-                    (Some(_), _) => format!(
-                        "Added feed `{}` and moved its API key into the credential store.",
-                        spec.label
-                    ),
-                    (None, true) => format!("Added feed `{}` and selected it.", spec.label),
-                    (None, false) => format!(
+                match select {
+                    true => format!("Added feed `{}` and selected it.", spec.label),
+                    false => format!(
                         "Added feed `{}`. It needs a key before it can serve market data, so \
                          prices still come from the venue.",
                         spec.label
@@ -2911,7 +2841,13 @@ fn save_source(
 /// preset signs every connection with its key: without one the feed cannot handshake, so
 /// it is saved and listed — and left for the user to `Use` once the key is stored.
 fn select_after_saving(preset: FeedPreset, has_stored_key: bool) -> bool {
-    !preset.has_key_field() || has_stored_key
+    !preset.requires_key() || has_stored_key
+}
+
+/// True when a feed on this format cannot handshake without a key, so its row reports the
+/// key state. Other formats say nothing: a missing key is not a problem for them.
+fn format_requires_key(format: PayloadFormat) -> bool {
+    matches!(format, PayloadFormat::Polygon | PayloadFormat::Databento)
 }
 
 /// Delete a feed, its stored key, and reset the stored source if it was the selected one.
@@ -4211,22 +4147,20 @@ mod tests {
 
         // Every other row carries the state of its handshake credential, and nothing
         // more: a key the file still holds as a plaintext header is a saved key too,
-        // because the handshake uses it until a save moves it into the store.
+        // because the handshake reads it. Only a format that authenticates shows the
+        // badge at all.
         assert_eq!(super::feed_key_state(true, false), "key saved");
         assert_eq!(super::feed_key_state(false, false), "needs a key");
         assert_eq!(super::feed_key_state(false, true), "key saved");
     }
 
     #[test]
-    fn a_plaintext_apikey_header_moves_out_of_the_file() {
+    fn a_plaintext_apikey_header_is_still_a_working_key() {
         use crate::data::feed_sources;
 
-        assert!(super::is_apikey_header("apikey"));
-        assert!(super::is_apikey_header("  APIKey "));
-        assert!(!super::is_apikey_header("Authorization"));
-
-        // A feed written by an older build: its vendor key sits in the header map, in
-        // the clear, beside a header that is not a key at all.
+        // A feed written by hand may carry its vendor key in the header map. That keeps
+        // working — the handshake reads the header the file declares — and the row reports
+        // it as a saved key rather than nagging for one.
         let registry = feed_sources::parse_registry(
             r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws",
                  "url":"wss://desk.example/stream","channels":["ticker"],
@@ -4236,24 +4170,17 @@ mod tests {
         );
         let desk = registry.get("desk").expect("the feed parses");
         assert_eq!(desk.apikey(), Some("secret-key"));
+        assert_eq!(
+            super::feed_key_state(false, desk.apikey().is_some()),
+            "key saved"
+        );
 
-        // The draft a migration writes carries every other key through and drops the one
-        // that moves, so nothing else about the feed changes.
-        let draft = super::draft_without_apikey(desk);
-        assert_eq!(
-            draft.headers,
-            vec![("X-Team".to_string(), "desk".to_string())]
-        );
-        assert_eq!(draft.label, "Desk");
-        assert_eq!(draft.url, "wss://desk.example/stream");
-        assert_eq!(draft.poll_ms, Some(1500));
-        assert_eq!(draft.symbol, "X:{symbol}");
-        assert_eq!(
-            draft.rest.ticker.as_deref(),
-            Some("https://desk.example/tick")
-        );
-        assert_eq!(draft.format, PayloadFormat::Polygon);
-        assert_eq!(draft.kind, Some(crate::data::feed_sources::FeedKind::Ws));
+        // Only a format that authenticates reports a key state; a public endpoint has none
+        // to report.
+        assert!(super::format_requires_key(PayloadFormat::Polygon));
+        assert!(super::format_requires_key(PayloadFormat::Databento));
+        assert!(!super::format_requires_key(PayloadFormat::Native));
+        assert!(!super::format_requires_key(PayloadFormat::Mapped));
     }
 
     #[test]
@@ -4438,14 +4365,16 @@ mod tests {
         assert_eq!(FeedPreset::Databento.dataset(), "GLBX.MDP3");
         assert_eq!(FeedPreset::Databento.default_label(), "Databento");
 
-        // Only the presets ask for a key; only Custom asks for the rest.
+        // Every type can be given a key; only Custom asks for the rest.
         for preset in [FeedPreset::Polygon, FeedPreset::Databento] {
             assert!(preset.is_preset());
             assert!(preset.has_key_field());
+            assert!(preset.requires_key());
             assert!(!preset.advanced_visible());
         }
         assert!(!FeedPreset::Custom.is_preset());
-        assert!(!FeedPreset::Custom.has_key_field());
+        assert!(FeedPreset::Custom.has_key_field());
+        assert!(!FeedPreset::Custom.requires_key());
         assert!(FeedPreset::Custom.advanced_visible());
 
         // The chips are the two vendors and the way out, in that order.
