@@ -29,6 +29,18 @@
 //! `headers` exists so a feed can carry a bearer token. Values are therefore never
 //! logged and never reach a `Debug`/`Display` output: [`FeedSpec`] implements `Debug`
 //! by hand and prints every value as [`REDACTED`]. Header *names* are safe to log.
+//!
+//! # A vendor key does not belong in this file
+//!
+//! A feed that has to authenticate gets its key from the encrypted credential store
+//! instead: [`crate::data::feed_keys`] files it under `feed:<id>` in
+//! `api_providers.json` and composes the header the format wants (`apikey` for Polygon,
+//! `Authorization: Basic` for Databento, `X-API-KEY` otherwise), so such a feed needs no
+//! `headers` entry at all and the key never reaches `feeds.json`. A declared header still
+//! wins, which is the migration path: a feed that already carries a plaintext `apikey`
+//! keeps working verbatim — every reader here leaves it in the file untouched, and moving
+//! it into the store is an explicit user action on the settings page, never a silent
+//! rewrite.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

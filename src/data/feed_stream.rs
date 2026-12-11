@@ -18,6 +18,16 @@
 //! how a delta merges, and a transport change cannot alter how a Polygon trade is
 //! decoded.
 //!
+//! # Credentials
+//!
+//! The handshake presents the feed's own `headers` exactly as written. A feed that
+//! declares no usable `apikey`/`Authorization` header is authenticated with the key
+//! stored for it in the encrypted credential store ([`crate::data::feed_keys`]), which
+//! composes the header its format wants; a declared header always wins, so a feed that
+//! still carries a plaintext key keeps working while the operator migrates it. The key
+//! is resolved once per connection (and once per REST poll) and is never logged, so
+//! saving one is picked up by the next reconnect without a restart.
+//!
 //! # Frames
 //!
 //! A native feed still speaks the documented envelope:
@@ -53,8 +63,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 use crate::data::bridge::BridgeConfig;
+use crate::data::feed_keys;
 use crate::data::feed_sources::{self, FeedChannel, FeedKind, FeedSpec};
 use crate::data::local_feed::{self, PollContext};
 use crate::data::models::OhlcvCandle;
@@ -86,6 +98,91 @@ const SILENCE_WARN: Duration = Duration::from_secs(30);
 const WATCHDOG_TICK: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
+// Credentials
+// ---------------------------------------------------------------------------
+
+/// Header names that carry a credential. A feed that declares either one has said how it
+/// authenticates, and the stored key is never consulted.
+const APIKEY_HEADER: &str = "apikey";
+const AUTHORIZATION_HEADER: &str = "authorization";
+
+/// The credentials one feed session presents.
+///
+/// [`effective_headers`] is the whole policy: the feed's declared headers, plus — only
+/// when the feed declares no usable `apikey`/`Authorization` of its own — the key stored
+/// for it in the encrypted credential store, already composed into the header its format
+/// wants by [`feed_keys::headers_for`]. That is why a feed with a stored key needs no
+/// `headers` entry at all, and why a key never reaches `feeds.json`.
+///
+/// Deliberately no `Debug`: the pair it holds may be a credential, and the one value that
+/// has to travel in-band or into a `{apikey}` template is kept in [`Zeroizing`] so it is
+/// not left in freed memory.
+struct FeedAuth {
+    headers: Vec<(String, String)>,
+    apikey: Option<Zeroizing<String>>,
+}
+
+impl FeedAuth {
+    /// Resolve the credentials for one connection or one REST task.
+    ///
+    /// Called per connection rather than per frame: the store is read (and decrypted) once
+    /// per session, and a reconnect — or the next REST poll — sees a key saved in the
+    /// meantime.
+    fn resolve(spec: &FeedSpec) -> Self {
+        let headers = effective_headers(spec);
+        let apikey = headers
+            .iter()
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case(APIKEY_HEADER))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(|value| Zeroizing::new(value.to_string()));
+        Self { headers, apikey }
+    }
+
+    /// Header pairs for a handshake or a REST request, in the order they are applied.
+    fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// The key a format may put in an in-band auth frame or interpolate as `{apikey}`.
+    fn apikey(&self) -> Option<&str> {
+        self.apikey.as_deref().map(String::as_str)
+    }
+}
+
+/// The headers one session sends: the feed's own, then the stored key when the feed
+/// declares no credential of its own.
+///
+/// A declared header always wins, which is the back-compat rule and the migration path: a
+/// feed carrying a plaintext `apikey` keeps sending exactly that value until the operator
+/// moves it into the store. This function only builds the list it returns — it never
+/// writes, and nothing here can delete a declared header from `feeds.json`.
+fn effective_headers(spec: &FeedSpec) -> Vec<(String, String)> {
+    let mut headers = spec.header_pairs().to_vec();
+    // A declared `apikey` (the accessor's own rule) or a non-empty `Authorization` means
+    // the feed has already said how it authenticates.
+    let declares_authorization = headers.iter().any(|(name, value)| {
+        !value.trim().is_empty() && name.trim().eq_ignore_ascii_case(AUTHORIZATION_HEADER)
+    });
+    if spec.apikey().is_some() || declares_authorization {
+        return headers;
+    }
+    for (name, value) in feed_keys::headers_for(&spec.id, spec.format) {
+        // A declared pair with this name exists only when it was empty or unusable — the
+        // rule above already returned otherwise — so the stored value fills it in for this
+        // session while the file keeps what the operator wrote.
+        match headers
+            .iter_mut()
+            .find(|(existing, _)| existing.trim().eq_ignore_ascii_case(&name))
+        {
+            Some(slot) => slot.1 = value,
+            None => headers.push((name, value)),
+        }
+    }
+    headers
+}
+
+// ---------------------------------------------------------------------------
 // Frames
 // ---------------------------------------------------------------------------
 
@@ -113,16 +210,18 @@ fn frame_value(text: &str) -> Option<Value> {
 
 /// The decode context for one pane reading one feed.
 ///
-/// Carries the vendor's symbol spelling, the feed's API key (never logged), its
-/// dataset, the row limit the channel asked for, and — for a `mapped` feed only — the
-/// mapping it decodes through. Every decoder gets the same context, which is why a
-/// format cannot invent its own notion of "now" or of the pane's identity.
+/// Carries the vendor's symbol spelling, the session's API key (never logged: either the
+/// feed's declared header or the key stored for it), its dataset, the row limit the
+/// channel asked for, and — for a `mapped` feed only — the mapping it decodes through.
+/// Every decoder gets the same context, which is why a format cannot invent its own notion
+/// of "now" or of the pane's identity.
 fn decode_ctx<'a>(
     config: &'a BridgeConfig,
     spec: &'a FeedSpec,
     vendor_symbol: &'a str,
     limit: u32,
     now_ms: i64,
+    apikey: Option<&'a str>,
 ) -> normalize::DecodeCtx<'a> {
     let mut ctx = normalize::DecodeCtx::new(&config.exchange, &config.symbol, &config.timeframe)
         .with_vendor_symbol(vendor_symbol)
@@ -135,7 +234,7 @@ fn decode_ctx<'a>(
         // key is preserved in the file but never consulted here.
         ctx = ctx.with_mapping(mapping);
     }
-    if let Some(apikey) = spec.apikey() {
+    if let Some(apikey) = apikey {
         ctx = ctx.with_apikey(apikey);
     }
     if let Some(dataset) = spec.dataset.as_deref() {
@@ -147,23 +246,35 @@ fn decode_ctx<'a>(
 /// Frames a session sends to subscribe to `channel`, in this feed's own protocol.
 ///
 /// A native feed gets FinTer's `{"op":"sub"}`; a vendor gets its protocol's frame and
-/// never sees ours. The greeting is native-only for the same reason.
-fn subscribe_frames(ctx: &PollContext, spec: &FeedSpec, channel: FeedChannel) -> Vec<Value> {
+/// never sees ours. The greeting is native-only for the same reason. `apikey` is the
+/// session's credential, which is what a vendor that authenticates in-band puts in its
+/// auth frame.
+fn subscribe_frames(
+    ctx: &PollContext,
+    spec: &FeedSpec,
+    channel: FeedChannel,
+    apikey: Option<&str>,
+) -> Vec<Value> {
     let config = &ctx.config;
     let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
     let limit = channel_limit(config, channel);
     let now = units::now_ms();
-    let decode = decode_ctx(config, spec, &vendor_symbol, limit, now);
+    let decode = decode_ctx(config, spec, &vendor_symbol, limit, now, apikey);
     normalize::subscription_frames(spec.format, channel, &decode)
 }
 
 /// Re-subscribe after a sequence gap, in the feed's own protocol.
-fn resubscribe_frames(ctx: &PollContext, spec: &FeedSpec, channel: FeedChannel) -> Vec<Value> {
+fn resubscribe_frames(
+    ctx: &PollContext,
+    spec: &FeedSpec,
+    channel: FeedChannel,
+    apikey: Option<&str>,
+) -> Vec<Value> {
     let config = &ctx.config;
     let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
     let limit = channel_limit(config, channel);
     let now = units::now_ms();
-    let decode = decode_ctx(config, spec, &vendor_symbol, limit, now);
+    let decode = decode_ctx(config, spec, &vendor_symbol, limit, now, apikey);
     normalize::resync_frames(spec.format, channel, &decode)
 }
 
@@ -204,13 +315,16 @@ impl SentFrames {
 /// same string the decoders and the subscribe frames use: a Polygon template asks for
 /// `X:BTC-USD`, not for the pane's `BTC/USDT`. `{timeframe}` is the vendor's word for
 /// the pane's window, `{limit}` the row budget the channel gets from the pane, and
-/// `{exchange}`/`{apikey}` are passed through as declared. A feed with no `symbol` key
-/// resolves to the pane symbol, so a feed written before the key existed is unchanged.
+/// `{exchange}`/`{apikey}` are passed through as declared. The key comes from the
+/// session's [`FeedAuth`], so a stored key expands into `{apikey}` exactly like a
+/// declared header does. A feed with no `symbol` key resolves to the pane symbol, so a
+/// feed written before the key existed is unchanged.
 fn rest_url(
     spec: &FeedSpec,
     config: &BridgeConfig,
     channel: FeedChannel,
     template: &str,
+    apikey: Option<&str>,
 ) -> String {
     let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
     let vars = feed_sources::TemplateVars {
@@ -218,7 +332,7 @@ fn rest_url(
         symbol: &vendor_symbol,
         timeframe: spec.vendor_timeframe(&config.timeframe),
         limit: channel_limit(config, channel),
-        apikey: spec.apikey(),
+        apikey,
     };
     feed_sources::expand_template(template, &vars)
 }
@@ -550,12 +664,15 @@ async fn ws_session(
     spec: &FeedSpec,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
+    // One resolution per connection: a key saved while this pane runs reaches the feed on
+    // the next reconnect, and no frame on this connection re-reads the store.
+    let auth = FeedAuth::resolve(spec);
     let mut request = spec
         .url
         .as_str()
         .into_client_request()
         .map_err(|err| anyhow::anyhow!("invalid feed URL: {err}"))?;
-    for (name, value) in spec.header_pairs() {
+    for (name, value) in auth.headers() {
         let header_name =
             tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| anyhow::anyhow!("header `{name}` is not a valid name"))?;
@@ -576,7 +693,7 @@ async fn ws_session(
     // subscription must not subscribe twice on this connection.
     let mut sent = SentFrames::default();
     for channel in subscriptions(&ctx.config, spec) {
-        for text in sent.fresh(subscribe_frames(ctx, spec, channel)) {
+        for text in sent.fresh(subscribe_frames(ctx, spec, channel, auth.apikey())) {
             socket.send(Message::Text(text)).await?;
         }
     }
@@ -620,6 +737,7 @@ async fn ws_session(
                             &vendor_symbol,
                             0,
                             units::now_ms(),
+                            auth.apikey(),
                         );
                         match normalize::decode_ws(spec.format, &value, &decode) {
                             Ok(events) => {
@@ -639,7 +757,12 @@ async fn ws_session(
                         // connection already sent. A native `resync` is its own verb
                         // and therefore always goes out; a vendor's resubscribe is its
                         // subscribe frame again, which this connection has sent.
-                        for text in sent.fresh(resubscribe_frames(ctx, spec, channel)) {
+                        for text in sent.fresh(resubscribe_frames(
+                            ctx,
+                            spec,
+                            channel,
+                            auth.apikey(),
+                        )) {
                             let _ = socket.send(Message::Text(text)).await;
                         }
                     }
@@ -714,15 +837,18 @@ async fn rest_channel_loop(
     let mut state = FeedState::new(&spec.id);
     let mut attempts: u32 = 0;
     let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
-    // One URL for the life of this task: the template, the vendor's symbol, its word
-    // for the window and the row limit do not change between polls.
-    let url = rest_url(&spec, &ctx.config, channel, &template);
 
     loop {
         if cancel.is_cancelled() {
             return;
         }
-        match fetch_json(&client, &spec, &url).await {
+        // Resolved per poll, not per task: the URL itself carries `{apikey}` and the
+        // header is the credential, so a key saved while this pane runs is used on the
+        // next tick instead of after a restart. One small file read (and one cached
+        // decrypt) per HTTP request is the price of that.
+        let auth = FeedAuth::resolve(&spec);
+        let url = rest_url(&spec, &ctx.config, channel, &template, auth.apikey());
+        match fetch_json(&client, &url, &auth).await {
             Ok(value) if spec.format == PayloadFormat::Native => {
                 attempts = 0;
                 // Accept the envelope or a bare body; a bare body is the channel's
@@ -748,6 +874,7 @@ async fn rest_channel_loop(
                     &vendor_symbol,
                     channel_limit(&ctx.config, channel),
                     units::now_ms(),
+                    auth.apikey(),
                 );
                 match normalize::decode_rest(spec.format, channel, &value, &decode) {
                     Ok(events) => state.publish_events(events, &ctx),
@@ -778,9 +905,13 @@ async fn rest_channel_loop(
     }
 }
 
-async fn fetch_json(client: &reqwest::Client, spec: &FeedSpec, url: &str) -> anyhow::Result<Value> {
+/// One REST request with the session's credentials, decoded as JSON.
+///
+/// The headers are the session's ([`FeedAuth`]): a bare error text is all a caller ever
+/// sees, because a header value never reaches an error or a log line.
+async fn fetch_json(client: &reqwest::Client, url: &str, auth: &FeedAuth) -> anyhow::Result<Value> {
     let mut request = client.get(url).timeout(Duration::from_secs(15));
-    for (name, value) in spec.header_pairs() {
+    for (name, value) in auth.headers() {
         let header_name =
             tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| anyhow::anyhow!("header `{name}` is not a valid name"))?;
@@ -805,7 +936,12 @@ async fn fetch_json(client: &reqwest::Client, spec: &FeedSpec, url: &str) -> any
 // ---------------------------------------------------------------------------
 
 /// Candles from one REST body, whatever format the feed speaks.
-fn decode_history(spec: &FeedSpec, config: &BridgeConfig, value: &Value) -> Vec<OhlcvCandle> {
+fn decode_history(
+    spec: &FeedSpec,
+    config: &BridgeConfig,
+    value: &Value,
+    apikey: Option<&str>,
+) -> Vec<OhlcvCandle> {
     if spec.format == PayloadFormat::Native {
         // Native accepts the envelope or a bare body, exactly as before.
         let body = match native::parse_frame(value) {
@@ -821,6 +957,7 @@ fn decode_history(spec: &FeedSpec, config: &BridgeConfig, value: &Value) -> Vec<
         &vendor_symbol,
         config.ohlcv_limit.clamp(1, 5_000),
         units::now_ms(),
+        apikey,
     );
     match normalize::decode_rest(spec.format, FeedChannel::Ohlcv, value, &decode) {
         Ok(events) => events
@@ -842,6 +979,7 @@ fn decode_snapshot_tick(
     spec: &FeedSpec,
     config: &BridgeConfig,
     value: &Value,
+    apikey: Option<&str>,
 ) -> Option<UnifiedTick> {
     if spec.format == PayloadFormat::Native {
         let body = match native::parse_frame(value) {
@@ -852,7 +990,7 @@ fn decode_snapshot_tick(
         return native::ticks(&body, &identity).into_iter().next();
     }
     let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
-    let decode = decode_ctx(config, spec, &vendor_symbol, 1, units::now_ms());
+    let decode = decode_ctx(config, spec, &vendor_symbol, 1, units::now_ms(), apikey);
     match normalize::decode_rest(spec.format, FeedChannel::Ticker, value, &decode) {
         Ok(events) => events.into_iter().find_map(|event| match event {
             MarketEvent::Ticker(tick) => Some(tick),
@@ -881,10 +1019,11 @@ pub(crate) async fn fetch_history(
             spec.id
         );
     };
-    let url = rest_url(spec, config, FeedChannel::Ohlcv, template);
+    let auth = FeedAuth::resolve(spec);
+    let url = rest_url(spec, config, FeedChannel::Ohlcv, template, auth.apikey());
     let client = reqwest::Client::new();
-    let value = fetch_json(&client, spec, &url).await?;
-    let mut candles = decode_history(spec, config, &value);
+    let value = fetch_json(&client, &url, &auth).await?;
+    let mut candles = decode_history(spec, config, &value, auth.apikey());
     if let Some(until) = until {
         candles.retain(|candle| candle.timestamp < until);
     }
@@ -909,10 +1048,11 @@ pub(crate) async fn fetch_ticker(spec: &FeedSpec, config: &BridgeConfig) -> Opti
         );
         return None;
     };
-    let url = rest_url(spec, config, FeedChannel::Ticker, template);
+    let auth = FeedAuth::resolve(spec);
+    let url = rest_url(spec, config, FeedChannel::Ticker, template, auth.apikey());
     let client = reqwest::Client::new();
-    match fetch_json(&client, spec, &url).await {
-        Ok(value) => decode_snapshot_tick(spec, config, &value),
+    match fetch_json(&client, &url, &auth).await {
+        Ok(value) => decode_snapshot_tick(spec, config, &value, auth.apikey()),
         Err(err) => {
             warn!("feed {}: ticker snapshot failed: {err}", spec.id);
             None
@@ -1225,7 +1365,7 @@ mod tests {
                  "channels":["ticker","orderbook"]}]}"#,
         );
         let spec = registry.get("native").expect("feed");
-        let frames = subscribe_frames(&harness.ctx, spec, FeedChannel::Orderbook);
+        let frames = subscribe_frames(&harness.ctx, spec, FeedChannel::Orderbook, spec.apikey());
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["op"], "sub");
         assert_eq!(frames[0]["channel"], "orderbook");
@@ -1242,7 +1382,7 @@ mod tests {
                  "channels":["trades"],"headers":{"apikey":"secret-key"}}]}"#,
         );
         let spec = registry.get("poly").expect("feed");
-        let frames = subscribe_frames(&harness.ctx, spec, FeedChannel::Trades);
+        let frames = subscribe_frames(&harness.ctx, spec, FeedChannel::Trades, spec.apikey());
         assert_eq!(frames[0]["action"], "auth");
         assert_eq!(frames[1]["action"], "subscribe");
         assert!(
@@ -1250,7 +1390,7 @@ mod tests {
             "a vendor must never see FinTer's op vocabulary"
         );
         // And a resync re-sends the vendor's own frame, not a native one.
-        let resync = resubscribe_frames(&harness.ctx, spec, FeedChannel::Trades);
+        let resync = resubscribe_frames(&harness.ctx, spec, FeedChannel::Trades, spec.apikey());
         assert!(resync.iter().all(|frame| frame.get("op").is_none()));
     }
 
@@ -1262,7 +1402,7 @@ mod tests {
                  "channels":["trades"],"mapping":{"rows":"data"}}]}"#,
         );
         let spec = registry.get("vx").expect("feed");
-        assert!(subscribe_frames(&harness.ctx, spec, FeedChannel::Trades).is_empty());
+        assert!(subscribe_frames(&harness.ctx, spec, FeedChannel::Trades, None).is_empty());
     }
 
     #[test]
@@ -1375,13 +1515,13 @@ mod tests {
         let spec = registry.get("poly").expect("feed");
         let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
         assert_eq!(
-            rest_url(spec, &config, FeedChannel::Ohlcv, template),
+            rest_url(spec, &config, FeedChannel::Ohlcv, template, None),
             "https://api.example/aggs/X%3ABTC%2FUSD?n=500&key=",
             "the vendor's spelling, encoded, with the pane's row budget"
         );
         let template = spec.rest.ticker.as_deref().expect("ticker template");
         assert_eq!(
-            rest_url(spec, &config, FeedChannel::Ticker, template),
+            rest_url(spec, &config, FeedChannel::Ticker, template, None),
             "https://api.example/snap/X%3ABTC%2FUSD",
             "the ticker snapshot asks for the same pair"
         );
@@ -1391,7 +1531,7 @@ mod tests {
         let spec = registry.get("poly-default").expect("feed");
         let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
         assert_eq!(
-            rest_url(spec, &config, FeedChannel::Ohlcv, template),
+            rest_url(spec, &config, FeedChannel::Ohlcv, template, None),
             "https://api.example/aggs/X%3ABTC-USD?n=500"
         );
 
@@ -1400,7 +1540,7 @@ mod tests {
         let spec = registry.get("legacy").expect("feed");
         let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
         assert_eq!(
-            rest_url(spec, &config, FeedChannel::Ohlcv, template),
+            rest_url(spec, &config, FeedChannel::Ohlcv, template, None),
             "https://feed.example/candles?sym=BTC%2FUSD&tf=1m&n=500"
         );
     }
@@ -1420,7 +1560,7 @@ mod tests {
         let mut sent = SentFrames::default();
         let mut texts: Vec<String> = Vec::new();
         for channel in subscriptions(&harness.ctx.config, spec) {
-            texts.extend(sent.fresh(subscribe_frames(&harness.ctx, spec, channel)));
+            texts.extend(sent.fresh(subscribe_frames(&harness.ctx, spec, channel, spec.apikey())));
         }
         let frames: Vec<Value> = texts
             .iter()
@@ -1475,11 +1615,21 @@ mod tests {
         );
         let mut sent = SentFrames::default();
         let spec = registry.get("native").expect("feed");
-        let connect = sent.fresh(subscribe_frames(&harness.ctx, spec, FeedChannel::Ticker));
+        let connect = sent.fresh(subscribe_frames(
+            &harness.ctx,
+            spec,
+            FeedChannel::Ticker,
+            spec.apikey(),
+        ));
         assert_eq!(connect.len(), 1);
         // A native resync is its own verb, so a gap reaches the feed even though this
         // connection has already subscribed.
-        let resync = sent.fresh(resubscribe_frames(&harness.ctx, spec, FeedChannel::Ticker));
+        let resync = sent.fresh(resubscribe_frames(
+            &harness.ctx,
+            spec,
+            FeedChannel::Ticker,
+            spec.apikey(),
+        ));
         assert_eq!(resync.len(), 1);
         assert_ne!(resync[0], connect[0]);
         assert!(resync[0].contains("resync"), "{}", resync[0]);
@@ -1490,12 +1640,206 @@ mod tests {
         // needs a resync verb of its own instead of a second subscribe.
         let spec = registry.get("poly").expect("feed");
         let mut sent = SentFrames::default();
-        let connect = sent.fresh(subscribe_frames(&harness.ctx, spec, FeedChannel::Ticker));
+        let connect = sent.fresh(subscribe_frames(
+            &harness.ctx,
+            spec,
+            FeedChannel::Ticker,
+            spec.apikey(),
+        ));
         assert_eq!(connect.len(), 1);
         assert!(
-            sent.fresh(resubscribe_frames(&harness.ctx, spec, FeedChannel::Ticker))
-                .is_empty(),
+            sent.fresh(resubscribe_frames(
+                &harness.ctx,
+                spec,
+                FeedChannel::Ticker,
+                spec.apikey(),
+            ))
+            .is_empty(),
             "the subscribe frame is not sent twice on one connection"
         );
+    }
+
+    // -- credentials -------------------------------------------------------
+
+    #[test]
+    fn a_feed_with_no_key_anywhere_sends_no_credential() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly-key","label":"Polygon Desk","kind":"ws",
+                 "format":"polygon","url":"wss://a.example/x","channels":["trades"],
+                 "symbol":"X:{symbol}"}]}"#,
+        );
+        let spec = registry.get("poly-key").expect("feed");
+        feed_keys::with_test_credentials_file(|_| {
+            let auth = FeedAuth::resolve(spec);
+            assert!(auth.headers().is_empty(), "no header without a key");
+            assert!(auth.apikey().is_none(), "no in-band key either");
+            let frames = subscribe_frames(&context().ctx, spec, FeedChannel::Trades, auth.apikey());
+            assert_eq!(frames[0]["action"], "subscribe", "no key, no auth frame");
+        });
+    }
+
+    #[test]
+    fn a_stored_key_is_used_when_the_feed_declares_none() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly-key","label":"Polygon Desk","kind":"ws",
+                 "format":"polygon","url":"wss://a.example/x","channels":["trades"],
+                 "symbol":"X:{symbol}"}]}"#,
+        );
+        let spec = registry.get("poly-key").expect("feed");
+        feed_keys::with_test_credentials_file(|_| {
+            if !feed_keys::test_keyring_available() {
+                feed_keys::skip_test("a_stored_key_is_used_when_the_feed_declares_none");
+                return;
+            }
+            feed_keys::save(&spec.id, &spec.label, spec.format, "vendor-key").expect("save");
+
+            // A feed with a stored key needs no `headers` entry at all.
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(
+                auth.headers(),
+                vec![("apikey".to_string(), "vendor-key".to_string())].as_slice(),
+                "Polygon's key travels in its `apikey` header"
+            );
+            assert_eq!(auth.apikey(), Some("vendor-key"));
+
+            // And the socket authenticates in-band with it, exactly as a declared key
+            // would: the header is where the key lives, the auth frame is how it arrives.
+            let frames = subscribe_frames(&context().ctx, spec, FeedChannel::Trades, auth.apikey());
+            assert_eq!(frames[0]["action"], "auth");
+            assert_eq!(frames[0]["params"], "vendor-key");
+            assert_eq!(frames[1]["action"], "subscribe");
+        });
+    }
+
+    #[test]
+    fn a_rest_template_gets_the_stored_key() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly-rest","label":"Polygon REST","kind":"rest",
+                 "format":"polygon","url":"https://a.example","channels":["ohlcv"],
+                 "symbol":"X:{symbol}",
+                 "rest":{"ohlcv":"https://a.example/aggs/{symbol}?apiKey={apikey}"}}]}"#,
+        );
+        let spec = registry.get("poly-rest").expect("feed");
+        let mut config = config();
+        config.exchange = "polygon".to_string();
+        config.symbol = "BTC/USD".to_string();
+        let template = spec.rest.ohlcv.as_deref().expect("ohlcv template");
+
+        feed_keys::with_test_credentials_file(|_| {
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(
+                rest_url(spec, &config, FeedChannel::Ohlcv, template, auth.apikey()),
+                "https://a.example/aggs/X%3ABTC%2FUSD?apiKey=",
+                "without a key the template expands to nothing, as before"
+            );
+            if !feed_keys::test_keyring_available() {
+                feed_keys::skip_test("a_rest_template_gets_the_stored_key");
+                return;
+            }
+            feed_keys::save(&spec.id, &spec.label, spec.format, "rest-key").expect("save");
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(
+                rest_url(spec, &config, FeedChannel::Ohlcv, template, auth.apikey()),
+                "https://a.example/aggs/X%3ABTC%2FUSD?apiKey=rest-key",
+                "the next poll asks with the stored key, no restart"
+            );
+        });
+    }
+
+    #[test]
+    fn a_declared_header_still_wins_over_the_stored_key() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly-declared","label":"Polygon Declared","kind":"ws",
+                 "format":"polygon","url":"wss://a.example/x","channels":["trades"],
+                 "headers":{"X-Tenant":"desk","apikey":"declared-key"}}]}"#,
+        );
+        let spec = registry.get("poly-declared").expect("feed");
+        feed_keys::with_test_credentials_file(|_| {
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(
+                auth.headers(),
+                spec.header_pairs(),
+                "a declared header is used verbatim, in file order"
+            );
+            assert_eq!(auth.apikey(), Some("declared-key"));
+
+            if !feed_keys::test_keyring_available() {
+                feed_keys::skip_test("a_declared_header_still_wins_over_the_stored_key");
+                return;
+            }
+            // The migration case: a plaintext key still in the file while a stored key
+            // also exists. Back-compat means the declaration wins until the operator
+            // moves it, and nothing in this layer deletes it.
+            feed_keys::save(&spec.id, &spec.label, spec.format, "stored-key").expect("save");
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(auth.apikey(), Some("declared-key"), "the declaration wins");
+            assert_eq!(
+                auth.headers(),
+                spec.header_pairs(),
+                "nothing is appended to, or rewritten in, a declared credential"
+            );
+            assert_eq!(spec.header_pairs().len(), 2, "the file keeps both headers");
+            assert!(
+                feed_keys::has(&spec.id),
+                "the stored key stays saved, unused"
+            );
+        });
+    }
+
+    #[test]
+    fn a_feed_with_other_headers_still_gets_the_stored_key() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"ccxt-desk","label":"ccxt Desk","kind":"ws",
+                 "format":"ccxt","url":"wss://a.example/x","channels":["trades"],
+                 "headers":{"X-Tenant":"desk"}}]}"#,
+        );
+        let spec = registry.get("ccxt-desk").expect("feed");
+        feed_keys::with_test_credentials_file(|_| {
+            if !feed_keys::test_keyring_available() {
+                feed_keys::skip_test("a_feed_with_other_headers_still_gets_the_stored_key");
+                return;
+            }
+            feed_keys::save(&spec.id, &spec.label, spec.format, "ccxt-key").expect("save");
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(
+                auth.headers(),
+                vec![
+                    ("X-Tenant".to_string(), "desk".to_string()),
+                    ("X-API-KEY".to_string(), "ccxt-key".to_string()),
+                ]
+                .as_slice(),
+                "declared headers first, then the stored key's header"
+            );
+            // A ccxt key is a header only: it is not Polygon's in-band credential.
+            assert_eq!(auth.apikey(), None);
+        });
+    }
+
+    #[test]
+    fn an_empty_declared_header_is_filled_in_for_the_session() {
+        let registry = feed_sources::parse_registry(
+            r#"{"feeds":[{"id":"poly-empty","label":"Polygon Empty","kind":"ws",
+                 "format":"polygon","url":"wss://a.example/x","channels":["trades"],
+                 "headers":{"apikey":""}}]}"#,
+        );
+        let spec = registry.get("poly-empty").expect("feed");
+        feed_keys::with_test_credentials_file(|_| {
+            if !feed_keys::test_keyring_available() {
+                feed_keys::skip_test("an_empty_declared_header_is_filled_in_for_the_session");
+                return;
+            }
+            feed_keys::save(&spec.id, &spec.label, spec.format, "vendor-key").expect("save");
+            let auth = FeedAuth::resolve(spec);
+            assert_eq!(
+                auth.headers(),
+                vec![("apikey".to_string(), "vendor-key".to_string())].as_slice(),
+                "an empty pair is filled in on the wire, not duplicated"
+            );
+            assert_eq!(
+                spec.header_pairs(),
+                [("apikey".to_string(), String::new())].as_slice(),
+                "the file keeps what the operator wrote"
+            );
+        });
     }
 }

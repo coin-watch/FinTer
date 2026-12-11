@@ -1,10 +1,16 @@
 //! Local-only exchange API credentials.
 //!
 //! Credentials are encrypted with AES-256-GCM before being written to
-//! `~/.config/finter/api_providers.json` (mode 0600). The encryption key lives
-//! in the OS keyring and is only loaded into process memory while FinTer is
-//! running, so the on-disk file is ciphertext at rest. Nothing is synced to the
-//! remote server or included in cloud backups.
+//! `~/.config/finter/api_providers.json` (mode 0600), or to the file
+//! [`CREDENTIALS_FILE_ENV`] names. The encryption key lives in the OS keyring and
+//! is only loaded into process memory while FinTer is running, so the on-disk file
+//! is ciphertext at rest. Nothing is synced to the remote server or included in
+//! cloud backups.
+//!
+//! This is the one credential store. A declared data feed's vendor key is filed
+//! here too, as a record whose exchange is `feed:<feed id>`
+//! ([`crate::data::feed_keys`]), so a feed key inherits this encryption, this
+//! migration and these permissions instead of growing a store of its own.
 use anyhow::{Context, Result};
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
@@ -150,7 +156,21 @@ pub struct ApiProvider {
     pub passphrase: String,
 }
 
+/// Environment variable that points at a credential file instead of the config dir.
+///
+/// Tests use it so a run never writes the real `~/.config/finter`, and an operator can
+/// keep a checkout's credentials apart from the installed app's. Same shape as
+/// [`crate::data::feed_sources::FEEDS_FILE_ENV`]: the variable is used verbatim when it
+/// is non-empty, and the default path is unchanged when it is unset.
+pub const CREDENTIALS_FILE_ENV: &str = "FINTER_CREDENTIALS_FILE";
+
 fn credentials_file_path() -> Option<std::path::PathBuf> {
+    if let Ok(raw) = std::env::var(CREDENTIALS_FILE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
     dirs::config_dir().map(|p| p.join("finter/api_providers.json"))
 }
 
@@ -435,6 +455,16 @@ pub fn supported_api_exchanges() -> Vec<(SharedString, SharedString)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_credentials_file_can_be_pointed_elsewhere() {
+        // The override is what keeps a test run out of the real config dir; the default
+        // path is only used when the variable is unset or empty.
+        crate::data::feed_keys::with_test_credentials_file(|path| {
+            assert_eq!(credentials_file_path().as_deref(), Some(path));
+            assert!(!path.exists(), "nothing is written before the first save");
+        });
+    }
 
     #[test]
     fn test_credential_families_share_keys() {

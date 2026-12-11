@@ -11,6 +11,7 @@ pub mod credits;
 pub mod error;
 pub mod exchange_balance;
 pub mod feed;
+pub mod feed_keys;
 pub mod feed_sources;
 pub mod feed_stream;
 pub mod file_control;
