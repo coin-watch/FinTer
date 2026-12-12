@@ -408,7 +408,7 @@ fn venue_market_selection(
     };
     // Never borrow another product's symbol: when this product has none the pane keeps
     // its symbol and the desk reports the empty state.
-    let symbol = symbol_choices_for_market(exchange, market_type)
+    let symbol = symbol_choices_for_market(exchange, market_type, &current_symbol)
         .into_iter()
         .next()
         .unwrap_or(current_symbol);
@@ -824,7 +824,7 @@ fn pane_settings_menu(
                 menu,
                 &ctx.pane_id,
                 &ctx.symbol,
-                symbol_choices_for_market(&ctx.exchange, ctx.market_type),
+                symbol_choices_for_market(&ctx.exchange, ctx.market_type, &ctx.symbol),
             ),
             SettingField::Timeframe => menu_timeframe_section(menu, ctx),
             SettingField::ChartType => {
@@ -1075,19 +1075,82 @@ pub(crate) fn api_exchange_id(exchange: &str) -> String {
     }
 }
 
+/// Pairs a pane can pick before its venue's catalogue has loaded.
+///
+/// The symbol catalogue is process-cached and never persisted
+/// ([`crate::data::gateway_registry::GatewayRegistry::symbols_loaded`]), so a cold start,
+/// Guest Mode with no reachable catalogue, or an offline launch has none at all. Without
+/// a fallback the `Symbol` section of the primary module would read "No symbol in this
+/// product" on first launch and the user could not set a symbol. The list is spot-major
+/// because most panes are spot; every entry is filtered through
+/// [`crate::data::trade_store::symbol_fits_market`], so a futures pane is never offered a
+/// pair its product does not trade. This is the only copy of the list.
+const BOOTSTRAP_SYMBOLS: &[&str] = &[
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "BNB/USDT",
+    "XRP/USDT",
+    "DOGE/USDT",
+    "ADA/USDT",
+];
+
 /// Symbols of `exchange` that belong to `market_type`.
 ///
-/// Filtering is [`crate::data::trade_store::symbols_for_market`], the same rule
-/// the trade desk applies, so the menu cannot offer a futures symbol to a spot
-/// pane. An empty result is honest — the venue has no instrument in that
-/// product — and is never padded with another product's symbols.
+/// Two states, deliberately distinguished:
+///
+/// - **Catalogue not loaded yet** — a cold start, Guest Mode with no reachable catalogue,
+///   or offline. The pane's current symbol comes first, then [`BOOTSTRAP_SYMBOLS`], both
+///   filtered by product class, so the pane stays configurable.
+/// - **Catalogue loaded** — the venue answered, and its list is the truth. An empty
+///   result is then honest (the venue has no instrument in that product) and is never
+///   padded with another product's symbols.
+///
+/// Filtering is [`crate::data::trade_store::symbols_for_market`] /
+/// [`crate::data::trade_store::symbol_fits_market`], the rule the trade desk applies, so
+/// the menu cannot offer a futures symbol to a spot pane.
 fn symbol_choices_for_market(
     exchange: &str,
     market_type: crate::data::trade_store::DeskMarket,
+    current_symbol: &str,
 ) -> Vec<String> {
     let exchange = api_exchange_id(exchange);
-    let infos = crate::data::gateway_registry::GatewayRegistry::global().symbol_infos(&exchange);
-    crate::data::trade_store::symbols_for_market(&exchange, market_type, &infos)
+    let registry = crate::data::gateway_registry::GatewayRegistry::global();
+    let loaded = registry.symbols_loaded(&exchange);
+    let infos = registry.symbol_infos(&exchange);
+    symbol_choices(&exchange, market_type, current_symbol, loaded, &infos)
+}
+
+/// [`symbol_choices_for_market`]'s rule, over an explicit catalogue state.
+///
+/// Split out so both branches are unit tests rather than claims: the registry is
+/// process-wide and cannot be put into a "loaded but empty" state from a test.
+fn symbol_choices(
+    exchange: &str,
+    market_type: crate::data::trade_store::DeskMarket,
+    current_symbol: &str,
+    loaded: bool,
+    infos: &[SymbolInfo],
+) -> Vec<String> {
+    if loaded {
+        return crate::data::trade_store::symbols_for_market(exchange, market_type, infos);
+    }
+    let mut choices: Vec<String> = Vec::new();
+    let current = current_symbol.trim();
+    if !current.is_empty()
+        && crate::data::trade_store::symbol_fits_market(exchange, market_type, current)
+    {
+        choices.push(current.to_string());
+    }
+    for symbol in BOOTSTRAP_SYMBOLS {
+        if choices.iter().any(|offered| offered == symbol) {
+            continue;
+        }
+        if crate::data::trade_store::symbol_fits_market(exchange, market_type, symbol) {
+            choices.push((*symbol).to_string());
+        }
+    }
+    choices
 }
 
 /// Title-bar text for a pane module.
@@ -3352,8 +3415,8 @@ mod tests {
     // Import explicitly rather than `use super::*`: the parent pulls in
     // `gpui::test`, which would shadow the built-in `#[test]` attribute.
     use super::{
-        PrecisionInfo, SymbolInfo, chart_precision_from_infos, module_title, pane_source_of,
-        pinned_source, resolve_market, source_row,
+        BOOTSTRAP_SYMBOLS, PrecisionInfo, SymbolInfo, chart_precision_from_infos, module_title,
+        pane_source_of, pinned_source, resolve_market, source_row, symbol_choices,
     };
 
     /// The bridge source a saved pane config resolves to, read exactly like the panes
@@ -3735,6 +3798,79 @@ mod tests {
         // Nothing saved: the process preference still decides, exactly as before.
         assert_eq!(pane_source_of(None), None);
         assert_eq!(market_source_of(None), MarketSource::Auto);
+    }
+
+    /// Requirement: the `Symbol` section works before a venue's catalogue has loaded.
+    ///
+    /// The catalogue is process-cached and never persisted, so a cold start, Guest Mode
+    /// with no reachable catalogue or an offline launch has none. The pane's own symbol
+    /// comes first, then the bootstrap list, and both are filtered by product class — a
+    /// spot pane is never offered a perpetual. A catalogue that *has* loaded stays the
+    /// truth: an empty one keeps the honest "No symbol in this product".
+    #[test]
+    fn the_symbol_section_survives_an_unloaded_catalogue() {
+        use crate::data::models::SymbolInfo;
+        use crate::data::trade_store::DeskMarket;
+
+        // Not loaded: the pane's own pair first, then the bootstrap list.
+        let unloaded = symbol_choices("binance", DeskMarket::Spot, "ETH/BTC", false, &[]);
+        assert_eq!(unloaded.first().map(String::as_str), Some("ETH/BTC"));
+        assert!(unloaded.contains(&"BTC/USDT".to_string()), "{unloaded:?}");
+        assert_eq!(
+            unloaded.len(),
+            1 + BOOTSTRAP_SYMBOLS.len(),
+            "every bootstrap pair fits a spot pane: {unloaded:?}"
+        );
+        // The current symbol is never offered twice.
+        let current_is_bootstrap =
+            symbol_choices("binance", DeskMarket::Spot, "BTC/USDT", false, &[]);
+        assert_eq!(current_is_bootstrap.len(), BOOTSTRAP_SYMBOLS.len());
+        assert_eq!(
+            current_is_bootstrap.first().map(String::as_str),
+            Some("BTC/USDT")
+        );
+        assert_eq!(
+            current_is_bootstrap
+                .iter()
+                .filter(|s| *s == "BTC/USDT")
+                .count(),
+            1
+        );
+
+        // The product class is honoured: a spot-only pair is not offered to a futures
+        // pane, so a derivatives desk shows nothing rather than the wrong instrument.
+        assert!(
+            symbol_choices("binance", DeskMarket::Futures, "BTC/USDT", false, &[]).is_empty(),
+            "a spot pair must never be offered to a futures pane on a spot venue"
+        );
+        // On a derivative venue every plain pair *is* a futures instrument, so the
+        // pane's own symbol leads the same list.
+        let futures_venue =
+            symbol_choices("binanceusdm", DeskMarket::Futures, "BTC/USDT", false, &[]);
+        assert_eq!(futures_venue.first().map(String::as_str), Some("BTC/USDT"));
+        assert_eq!(futures_venue.len(), BOOTSTRAP_SYMBOLS.len());
+        // A derivative-shaped current pair is dropped from a spot pane's list, which
+        // keeps the spot bootstrap instead of offering the wrong instrument.
+        let spot_pane = symbol_choices("binance", DeskMarket::Spot, "BTC/USDT:USDT", false, &[]);
+        assert!(
+            !spot_pane.contains(&"BTC/USDT:USDT".to_string()),
+            "a perpetual is not a spot instrument: {spot_pane:?}"
+        );
+        assert_eq!(spot_pane, BOOTSTRAP_SYMBOLS);
+
+        // Loaded but empty: the venue answered and has nothing in this product. That is
+        // the honest empty state, and the bootstrap must not paper over it.
+        assert!(symbol_choices("binance", DeskMarket::Spot, "BTC/USDT", true, &[]).is_empty());
+
+        // Loaded: the catalogue is the list, whatever the pane was showing.
+        let infos = [
+            SymbolInfo::from_symbol("ETH/USDT"),
+            SymbolInfo::from_symbol("BTC/USDT"),
+        ];
+        assert_eq!(
+            symbol_choices("binance", DeskMarket::Spot, "SOL/USDT", true, &infos),
+            vec!["ETH/USDT".to_string(), "BTC/USDT".to_string()]
+        );
     }
 
     /// Requirement: the picker and the pane agree about a source that cannot

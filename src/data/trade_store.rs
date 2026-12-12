@@ -340,6 +340,18 @@ fn symbol_in_class(exchange: &str, market: DeskMarket, symbol: &str, symbol_type
     desk_market_for_symbol(exchange, symbol, symbol_type).symbol_class() == market.symbol_class()
 }
 
+/// Whether `symbol` fits `market`'s product class on `exchange`, from the symbol alone.
+///
+/// The same rule [`symbols_for_market`] filters a catalogue with — the class of the
+/// symbol's inferred product, and never a derivative shape as spot — applied without a
+/// catalogue row, exactly what [`desk_market_of`] already does for a symbol the catalog
+/// does not list. The pane popup needs it while a venue's catalogue has not loaded, so it
+/// can offer a pane's own pair and its bootstrap list without handing a spot-only symbol
+/// to a futures pane.
+pub fn symbol_fits_market(exchange: &str, market: DeskMarket, symbol: &str) -> bool {
+    symbol_in_class(exchange, market, symbol, "")
+}
+
 /// Symbols of `infos` that belong to `market`, in catalog order.
 ///
 /// Empty means the venue has no symbol in that product; callers must show an
@@ -1151,6 +1163,50 @@ impl TradeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A symbol is judged by its inferred product class, so the popup can offer a
+    /// pane's own pair before its venue's catalogue has loaded — and still refuse a
+    /// spot-only pair to a futures pane.
+    #[test]
+    fn a_symbol_fits_the_product_class_of_its_market() {
+        // Spot pairs fit a spot desk on a spot venue, and a derivative-shaped pair
+        // never does, whatever the fallback types it.
+        assert!(symbol_fits_market("binance", DeskMarket::Spot, "BTC/USDT"));
+        assert!(!symbol_fits_market(
+            "binance",
+            DeskMarket::Spot,
+            "BTC/USDT:USDT"
+        ));
+        // Margin is the spot product on a margin account.
+        assert!(symbol_fits_market(
+            "binance",
+            DeskMarket::Margin,
+            "ETH/USDT"
+        ));
+        // A derivative venue infers its own product from the pane's pair…
+        assert!(symbol_fits_market(
+            "binanceusdm",
+            DeskMarket::Futures,
+            "BTC/USDT"
+        ));
+        // …and a spot pair does not fit a futures desk on a spot venue.
+        assert!(!symbol_fits_market(
+            "binance",
+            DeskMarket::Futures,
+            "BTC/USDT"
+        ));
+        // A settle-colon pair is a perpetual on a venue that trades one, and never spot.
+        assert!(symbol_fits_market(
+            "bybit",
+            DeskMarket::Futures,
+            "BTC/USDT:USDT"
+        ));
+        assert!(!symbol_fits_market(
+            "bybit",
+            DeskMarket::Spot,
+            "BTC/USDT:USDT"
+        ));
+    }
 
     #[test]
     fn test_trade_store_execution_and_close() {
