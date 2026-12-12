@@ -192,6 +192,18 @@ impl HomePage {
                                     (data.config.as_object_mut(), config.as_object())
                                 {
                                     current.extend(update.clone());
+                                    // The popup only offers sources the catalog resolves, but
+                                    // a feed can vanish between the render and the click. Drop
+                                    // such a `source` here rather than saving it: a pane that
+                                    // names a feed nothing declares would have no data and no
+                                    // way back. `exchange` still names its venue.
+                                    if let Some(reason) =
+                                        crate::data::pane_config::retain_valid_source(current)
+                                    {
+                                        tracing::warn!(
+                                            "pane {pane_id}: {reason} The pane keeps its venue."
+                                        );
+                                    }
                                 } else {
                                     data.config = config.clone();
                                 }

@@ -14,10 +14,22 @@ use gpui::{AnyWindowHandle, App, Global, WeakEntity};
 use crate::components::pages::home::HomePage;
 use crate::data::pane_control::{ParsedUiAction, UiAction, UiActionResult, parse_axis};
 use crate::data::pane_layout::{
-    build_preset, config_for, ensure_agent_pane, find_agent_pane, find_pane, infer_base_config,
-    is_agent_type, normalize_layout, normalize_module_type, MAX_PANES, MAX_RATIO, MIN_RATIO,
+    MAX_PANES, MAX_RATIO, MIN_RATIO, build_preset, config_for, ensure_agent_pane, find_agent_pane,
+    find_pane, infer_base_config, is_agent_type, normalize_layout, normalize_module_type,
 };
 use crate::data::pane_tree::{Axis, ModuleData, PaneNode};
+
+/// Why an Agent action's config names a source nothing can serve.
+///
+/// The popup can only offer sources the catalog resolves, but an Agent writes raw keys:
+/// `{"source":"feed:desk"}` for a feed the operator deleted would leave the pane with
+/// no data and no explanation. Validated through the same
+/// [`crate::data::pane_config::validate_source`] the popup writes through, and reported in
+/// the action's receipt instead of being written.
+fn source_error(config: &serde_json::Value) -> Option<String> {
+    let object = config.as_object()?;
+    crate::data::pane_config::validate_source(object).err()
+}
 
 /// One open dashboard, reachable from any window.
 #[derive(Clone)]
@@ -368,6 +380,9 @@ pub fn apply_action_to_grid(
             } else {
                 config.clone()
             };
+            if let Some(error) = source_error(&effective) {
+                return UiActionResult::failure(name, error);
+            }
             let config = config_for(&module_type, &base, &effective);
             let mut updated = tree.clone();
             let mut applied = false;
@@ -389,6 +404,9 @@ pub fn apply_action_to_grid(
         }
         UiAction::UpdateConfig { config, .. } => {
             let pane_id = resolved_pane.clone().unwrap_or_default();
+            if let Some(error) = source_error(config) {
+                return UiActionResult::failure(name, error);
+            }
             let mut updated = tree.clone();
             let config = config.clone();
             let mut applied = false;
@@ -421,6 +439,9 @@ pub fn apply_action_to_grid(
         } => {
             let pane_id = resolved_pane.clone().unwrap_or_default();
             let axis = parse_axis(axis.as_deref()).unwrap_or(Axis::Vertical);
+            if let Some(error) = source_error(config) {
+                return UiActionResult::failure(name, error);
+            }
             let right_data = match module_type.as_deref() {
                 Some(raw) if !raw.trim().is_empty() => {
                     let kind = normalize_module_type(raw);
@@ -647,5 +668,44 @@ mod tests {
         registry.register(detached_target("Macro"));
         registry.remove("Macro");
         assert!(registry.targets.is_empty());
+    }
+
+    /// Requirement: the Agent write path validates `source` exactly like the popup.
+    ///
+    /// A `set_module`/`update_config`/`split` config naming a feed nobody declared is
+    /// refused with a reason, so it is reported in the receipt instead of being saved
+    /// and leaving a pane with no data. A declared feed and any venue pass.
+    #[test]
+    fn an_agent_config_with_an_undeclared_feed_is_reported() {
+        use crate::data::feed_sources::with_test_feeds_file;
+        use serde_json::json;
+
+        // No source at all: every action from before sources existed is still valid.
+        assert_eq!(source_error(&json!({"exchange": "binance"})), None);
+        assert_eq!(source_error(&json!(null)), None);
+
+        with_test_feeds_file(|path| {
+            std::fs::write(
+                path,
+                r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws","url":"wss://feed.example/s","channels":["ticker","ohlcv"]}]}"#,
+            )
+            .expect("feed file");
+            crate::data::feed_sources::reload();
+
+            assert_eq!(
+                source_error(&json!({"source": "feed:desk", "exchange": "binance"})),
+                None
+            );
+            assert_eq!(source_error(&json!({"source": "venue:okx"})), None);
+
+            let error = source_error(&json!({"source": "feed:gone"}))
+                .expect("an undeclared feed must be refused");
+            assert!(error.contains("gone"), "{error}");
+
+            // The same rejection after the feed is removed.
+            std::fs::write(path, r#"{"feeds":[]}"#).expect("empty feed file");
+            crate::data::feed_sources::reload();
+            assert!(source_error(&json!({"source": "feed:desk"})).is_some());
+        });
     }
 }

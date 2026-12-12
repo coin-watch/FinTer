@@ -102,7 +102,17 @@ pub fn infer_base_config(tree: &PaneNode) -> Value {
     let source = chart_config.or(market_config);
     if let Some(source) = source {
         if let Some(object) = fallback.as_object_mut() {
-            for key in ["exchange", "symbol", "timeframe", "interval", "type"] {
+            // `source` travels with the market context: a dashboard priced by a declared
+            // feed must hand that feed to a preset it builds, or the new panes would
+            // silently read the venue instead.
+            for key in [
+                "source",
+                "exchange",
+                "symbol",
+                "timeframe",
+                "interval",
+                "type",
+            ] {
                 if let Some(value) = source.get(key) {
                     object.insert(key.to_string(), value.clone());
                 }
@@ -115,12 +125,20 @@ pub fn infer_base_config(tree: &PaneNode) -> Value {
     let timeframe = string_field(&fallback, "timeframe")
         .or_else(|| string_field(&fallback, "interval"))
         .unwrap_or_else(|| "1h".into());
-    json!({
+    let mut base = json!({
         "exchange": exchange,
         "symbol": symbol,
         "timeframe": timeframe,
         "interval": timeframe,
-    })
+    });
+    // The transport is part of the market context, not a per-pane preference: a preset
+    // built from this dashboard must read the same source its chart reads.
+    if let Some(source) = fallback.get("source")
+        && let Some(object) = base.as_object_mut()
+    {
+        object.insert("source".to_string(), source.clone());
+    }
+    base
 }
 
 fn collect_market_configs(node: &PaneNode, chart: &mut Option<Value>, market: &mut Option<Value>) {
@@ -161,7 +179,16 @@ pub fn config_for(module_type: &str, base: &Value, overrides: &Value) -> Value {
     }
 
     let mut out = Map::new();
-    for key in ["exchange", "symbol", "timeframe", "interval", "type"] {
+    // The market context a preset inherits. `source` is part of it: a dashboard priced by
+    // a declared feed must produce panes that read that feed.
+    for key in [
+        "source",
+        "exchange",
+        "symbol",
+        "timeframe",
+        "interval",
+        "type",
+    ] {
         if let Some(value) = base.get(key) {
             out.insert(key.to_string(), value.clone());
         }
@@ -170,6 +197,12 @@ pub fn config_for(module_type: &str, base: &Value, overrides: &Value) -> Value {
         for (key, value) in object {
             out.insert(key.clone(), value.clone());
         }
+    }
+    // A `source` that names a feed nothing declares is dropped rather than saved
+    // ([`crate::data::pane_config`]): the pane keeps the venue from `exchange` and the
+    // mismatch is logged, which is what an unsupported saved `market_type` already gets.
+    if let Some(reason) = crate::data::pane_config::retain_valid_source(&mut out) {
+        tracing::warn!("{reason} The pane keeps its venue.");
     }
 
     if !out.contains_key("exchange") {
@@ -785,6 +818,80 @@ mod tests {
         assert_eq!(agent_ids(&tree), vec!["caller-agent".to_string()]);
         let found = find_agent_pane(&tree, None).expect("agent pane");
         assert_eq!(found.1.config["conversation_id"], "c1");
+    }
+
+    /// The market context a preset inherits carries the pane's `source`, and an
+    /// unresolvable one is dropped instead of being written into a new layout.
+    ///
+    /// A dashboard priced by a declared feed must produce panes that read that feed;
+    /// a feed the operator has since deleted must not travel into a new layout, and
+    /// the pane keeps the venue `exchange` names.
+    #[test]
+    fn a_source_survives_config_for_and_a_dead_feed_does_not() {
+        use crate::data::feed_sources::with_test_feeds_file;
+
+        with_test_feeds_file(|path| {
+            std::fs::write(
+                path,
+                r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws","url":"wss://feed.example/s","channels":["ticker","ohlcv"]}]}"#,
+            )
+            .expect("feed file");
+            crate::data::feed_sources::reload();
+
+            // A declared feed is inherited by every market module.
+            let base = json!({
+                "source": "feed:desk",
+                "exchange": "binance",
+                "symbol": "BTC/USDT",
+                "timeframe": "1h",
+                "interval": "1h",
+            });
+            let config = config_for("chart", &base, &json!({}));
+            assert_eq!(config["source"], "feed:desk");
+            assert_eq!(config["exchange"], "binance", "a feed keeps its venue");
+
+            // A feed id that is no longer declared is dropped, and the venue stays.
+            let mut tree = build_preset("trading", &base, &json!({})).unwrap();
+            std::fs::write(path, r#"{"feeds":[]}"#).expect("empty feed file");
+            crate::data::feed_sources::reload();
+            normalize_layout(&mut tree, &base).unwrap();
+            for pane in tree.describe_panes() {
+                assert!(
+                    pane.config.get("source").is_none(),
+                    "{} kept a dead feed",
+                    pane.module_type
+                );
+                assert_eq!(pane.config["exchange"], "binance");
+            }
+
+            // And the dashboard's source travels into a preset built from it.
+            std::fs::write(
+                path,
+                r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws","url":"wss://feed.example/s","channels":["ticker","ohlcv"]}]}"#,
+            )
+            .expect("feed file");
+            crate::data::feed_sources::reload();
+            let mut chart = PaneNode::Pane {
+                id: "c".into(),
+                data: ModuleData {
+                    module_type: Some("chart".into()),
+                    config: json!({"source": "feed:desk", "exchange": "bybit", "symbol": "ETH/USDT"}),
+                },
+            };
+            let base = infer_base_config(&chart);
+            assert_eq!(base["source"], "feed:desk");
+            chart = pane("chart", &base, &json!({}));
+            let installed = find_pane(
+                &chart,
+                match &chart {
+                    PaneNode::Pane { id, .. } => id,
+                    _ => panic!(),
+                },
+            )
+            .expect("pane");
+            assert_eq!(installed.config["source"], "feed:desk");
+            assert_eq!(installed.config["exchange"], "bybit");
+        });
     }
 
     #[test]

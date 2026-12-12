@@ -32,10 +32,17 @@ pub struct TickerPanel {
 }
 
 impl TickerPanel {
+    /// A ticker pane for one market.
+    ///
+    /// `source` is the pane's chosen transport ([`crate::data::source_catalog`]): a venue
+    /// through ccxt, or a declared feed by id. It is passed in rather than assumed,
+    /// because this panel owns its own bridge — a ticker pane pointed at a feed has to
+    /// read the feed, exactly like the panes that build their bridge in the renderer.
     pub fn new(
         exchange: &str,
         symbol: &str,
         market_type: crate::data::trade_store::DeskMarket,
+        source: crate::data::local_market::MarketSource,
         cx: &mut Context<Self>,
     ) -> Self {
         // Coalesce external updates; weak access ends the task on panel close.
@@ -49,6 +56,7 @@ impl TickerPanel {
         }).detach();
         let mut config = BridgeConfig::default_dev(exchange, symbol);
         config.set_market_type(market_type);
+        config.source = source;
         config.timeframe = "1h".to_string();
         // The sparkline reuses the standard 500-candle snapshot.
         config.ohlcv_limit = 500;

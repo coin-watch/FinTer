@@ -464,6 +464,10 @@ Every action accepts `dashboard`. Emit one fenced block per action:
 ```
 
 ```ui
+{"action":"update_config","pane":"#1","config":{"source":"feed:desk-aggregator","exchange":"binance","symbol":"BTC/USDT","interval":"15m"}}
+```
+
+```ui
 {"action":"apply_preset","preset":"trading","config":{"exchange":"binance","symbol":"BTC/USDT","timeframe":"15m"}}
 ```
 
@@ -492,6 +496,7 @@ Rules:
 - Supported module types: chart, ticker, orderbook, trades, watchlist, positions, execution, marketcap, newsfeed, time, feargreed, agent, empty. Unknown names become empty panes.
 - A dashboard keeps at most one agent pane. It cannot be closed, replaced, or swapped while it is the only one, and `set_layout`/`apply_preset` preserve it.
 - Market panes inherit exchange/symbol/timeframe from the dashboard when omitted; chart panes also get an interval. Do not invent symbols.
+- `source` picks the market-data transport: `"venue:<adapter_id>"` (e.g. `venue:binanceusdm`) reads the venue through ccxt, `"feed:<feed_id>"` reads a feed the operator declared in feeds.json. Omit it to keep the venue the dashboard already uses. A feed keeps `exchange` — it uses that venue's symbol spelling — so never drop `exchange` when you set a feed. A feed id that is not declared is refused, with the receipt naming it: do not retry it. Selecting `venue:` also sets `exchange`.
 - After the blocks, say in one or two sentences what changed. The receipts are the authoritative record; never claim a change the receipts do not confirm.
 - A reply may combine `ui`, `terminal`, `trade`, and `chart` blocks.
 

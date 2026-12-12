@@ -4,6 +4,56 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## The pane settings popup is data-driven, and every pane can pick its own source
+
+The pane settings popup used to decide a pane's sections with a `match` on the pane's
+`module_type`, copied into the renderer, and its `Exchange` list was a hardcoded set of venue
+ids with a nine-entry literal behind it. A declared feed could not be selected per pane at
+all, even though the bridge has always understood `feed:<id>`, and `positions`/`watchlist`
+were reduced to a product picker.
+
+- **One table, one popup.** `src/data/module_settings.rs` is the declarative table behind the
+  popup: each market module names the channels it needs and the sections it gets — chart
+  `[Module Type, Source, Exchange, Type, Symbol, Timeframe, Chart Type]` on `ohlcv`; ticker,
+  order book, trades and trade desk `[.., Symbol]` on their own channel (`ticker` for the
+  desk); watchlist `[Module Type, Source, Exchange, Type]`; positions `[Module Type, Exchange,
+  Type]` on no channel at all, because positions read the position store and own no bridge.
+  The popup walks that list; a module with no row gets no market section. Tests fail the
+  build if a market module has no row, so `src/data/products.rs`'s `PANE_MODULES` and
+  `pane_layout::is_market_module` cannot drift from the table.
+- **One runtime source catalog.** `src/data/source_catalog.rs` registers every source: the
+  venues this build can open (from the venue inventory, labelled by the product catalog — the
+  hardcoded fallback list is gone) and every feed in `feeds.json`, read fresh so a feed added
+  or removed on the settings page appears without a restart. Each source reports capabilities:
+  channels, history, products, intervals, cadence and payload dialect.
+- **A pane's source is stored, per pane.** `source` is `venue:<adapter_id>` or `feed:<id>`.
+  A layout with only `exchange` loads and behaves exactly as before: the popup shows that
+  `exchange` as its venue, and the pane's bridge keeps following the app-wide source until a
+  source is picked for it, so an upgrade never starts ignoring a configured feed. Picking a
+  venue also writes `exchange`; picking a feed keeps `exchange`, `symbol` and `market_type`,
+  because a feed is a transport and still spells the pair through the venue. Unknown keys are
+  never dropped from a layout.
+- **Honest about what a source serves.** A source that does not declare a module's channel is
+  listed **disabled** with the channels it does declare, and a pane already pointed at one
+  renders the same sentence instead of a spinner. A feed-only `Source` row reads out its
+  cadence (`poll_ms`, or the per-channel default it actually falls back to).
+- **Timeframe, at last.** The popup has an interval section for chart panes: the venue list
+  (shared with the chart toolbar, now defined once) or a feed's `timeframe` map keys. Writing
+  one sets both `interval` and `timeframe`, so the file cannot say two different things.
+- **One write path.** `src/data/pane_config.rs` is where `source` and the interval pair are
+  written and validated. The popup, the Agent's `set_module`/`update_config`/`split`, the
+  preset builder and `pane_layout::config_for`/`infer_base_config` all go through it: an
+  undeclared feed id is refused (a receipt for the Agent, a dropped key plus a log line for a
+  whole layout), never saved silently. `source` is part of the market context a preset
+  inherits, and the Agent's prompt documents the key so its layouts and the popup agree.
+
+Not verified on screen: no build was displayed, so the popup's pixels are unconfirmed (the
+order of the two source groups, the disabled-row wording, the cadence line, the pane's empty
+state). Worth a click-through: a feed declaring only `ticker`/`trades` against a chart pane
+(row disabled, pane says which channels it declares), the same feed on a ticker pane (works),
+picking a feed and then a venue from the same popup, and a chart's interval list under a feed
+with a `timeframe` map.
+
 ## One connection screen, and a feed key in the credential store
 
 The Network & Server page is deleted — page, nav entry, status block, transport control, and

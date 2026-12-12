@@ -266,6 +266,21 @@ A feed that already exists is not editable in the app — its row offers `Use` a
 
 A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`. An id the file does not declare — or a bare `feed` when no entry is marked `default` — is logged as a warning and falls back to the venue (`local_market::resolve_feed`), so a stale `feed:<id>` never leaves a pane empty. The status line then reads `Prices come from the venue through ccxt.`, because the variable still won.
 
+### Choosing a source per pane
+
+Every market pane can be pointed at its own source from the pane's settings popup (⚙ in the pane title bar), not only from the app-wide setting. The `Source` section lists the venues this build can open, then one row per feed declared in `feeds.json`; picking one writes the pane's `source` key:
+
+| `source` | Meaning |
+| --- | --- |
+| `venue:<adapter_id>` | The venue through ccxt (`venue:binanceusdm`). Also sets `exchange`, so the file keeps naming the venue it reads. |
+| `feed:<feed_id>` | A declared feed. `exchange`, `symbol` and `market_type` are kept: a feed is a transport, so it still spells the pair through the venue (`vendor_symbol`), and the product family still classifies the pane. |
+
+A layout with no `source` key keeps behaving exactly as it did: the popup shows its `exchange` as the venue, and the pane keeps following the app-wide source (`FINTER_MARKET_SOURCE` / the stored `marketSource`) until a source is picked for it — an upgrade never starts ignoring a configured feed. `source` is part of the market context a preset inherits, so an Agent-built layout on a feed stays on that feed.
+
+The popup offers only what a source can actually serve. A module declares the channels it needs — chart `ohlcv`, ticker and trade desk `ticker`, order book `orderbook`, trades `trades`; the watchlist and positions own no bridge — and a source that does not declare them is shown **disabled**, labelled with the channels it does declare (`Desk feed · declares ticker, trades`). A pane already pointed at such a source renders the same sentence instead of an empty spinner. A feed that declares a `timeframe` map offers those intervals; a venue offers the same list as the chart toolbar.
+
+The Agent's `ui` actions accept the same `source` value and validate it the same way: an undeclared feed id is refused with a receipt naming it rather than written into the layout.
+
 ### Feed formats
 
 `format` says what the endpoint emits. Every format is decoded into the same canonical shapes, so every pane reads the same types whoever answered.
