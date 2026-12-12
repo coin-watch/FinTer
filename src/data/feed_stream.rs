@@ -256,7 +256,7 @@ fn subscribe_frames(
     apikey: Option<&str>,
 ) -> Vec<Value> {
     let config = &ctx.config;
-    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let vendor_symbol = spec.vendor_symbol(spec.venue_for(&config.exchange), &config.symbol);
     let limit = channel_limit(config, channel);
     let now = units::now_ms();
     let decode = decode_ctx(config, spec, &vendor_symbol, limit, now, apikey);
@@ -271,7 +271,7 @@ fn resubscribe_frames(
     apikey: Option<&str>,
 ) -> Vec<Value> {
     let config = &ctx.config;
-    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let vendor_symbol = spec.vendor_symbol(spec.venue_for(&config.exchange), &config.symbol);
     let limit = channel_limit(config, channel);
     let now = units::now_ms();
     let decode = decode_ctx(config, spec, &vendor_symbol, limit, now, apikey);
@@ -326,9 +326,9 @@ fn rest_url(
     template: &str,
     apikey: Option<&str>,
 ) -> String {
-    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let vendor_symbol = spec.vendor_symbol(spec.venue_for(&config.exchange), &config.symbol);
     let vars = feed_sources::TemplateVars {
-        exchange: &config.exchange,
+        exchange: spec.venue_for(&config.exchange),
         symbol: &vendor_symbol,
         timeframe: spec.vendor_timeframe(&config.timeframe),
         limit: channel_limit(config, channel),
@@ -697,7 +697,8 @@ async fn ws_session(
             socket.send(Message::Text(text)).await?;
         }
     }
-    let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
+    let vendor_symbol =
+        spec.vendor_symbol(spec.venue_for(&ctx.config.exchange), &ctx.config.symbol);
 
     let mut state = FeedState::new(&spec.id);
     let mut last_frame = Instant::now();
@@ -836,7 +837,8 @@ async fn rest_channel_loop(
     let interval = spec.interval_for(channel);
     let mut state = FeedState::new(&spec.id);
     let mut attempts: u32 = 0;
-    let vendor_symbol = spec.vendor_symbol(&ctx.config.exchange, &ctx.config.symbol);
+    let vendor_symbol =
+        spec.vendor_symbol(spec.venue_for(&ctx.config.exchange), &ctx.config.symbol);
 
     loop {
         if cancel.is_cancelled() {
@@ -950,7 +952,7 @@ fn decode_history(
         };
         return native::candles(&body);
     }
-    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let vendor_symbol = spec.vendor_symbol(spec.venue_for(&config.exchange), &config.symbol);
     let decode = decode_ctx(
         config,
         spec,
@@ -989,7 +991,7 @@ fn decode_snapshot_tick(
         let identity = DecodeCtx::new(&config.exchange, &config.symbol, &config.timeframe);
         return native::ticks(&body, &identity).into_iter().next();
     }
-    let vendor_symbol = spec.vendor_symbol(&config.exchange, &config.symbol);
+    let vendor_symbol = spec.vendor_symbol(spec.venue_for(&config.exchange), &config.symbol);
     let decode = decode_ctx(config, spec, &vendor_symbol, 1, units::now_ms(), apikey);
     match normalize::decode_rest(spec.format, FeedChannel::Ticker, value, &decode) {
         Ok(events) => events.into_iter().find_map(|event| match event {

@@ -24,6 +24,16 @@
 //! feeds. Nothing here panics: the file may be absent, empty, unparseable, or full of
 //! unknown channels.
 //!
+//! # A feed may publish its own universe
+//!
+//! An entry may name the `venue` it serves, the `product` family it carries, the
+//! `symbols` it can answer for and the `asset_class` of that family. Absent, every one of
+//! them keeps the older behaviour: the pane's `exchange` stays the market's identity and
+//! the venue's catalog decides the products and symbols. Declared, they are the feed's
+//! own universe — what the pane popup offers and what the runtime spells its requests
+//! with ([`FeedSpec::venue_for`]) — so a Polygon-equity or Databento-futures feed is
+//! never offered Binance `BTC/USDT`.
+//!
 //! # Headers are secrets
 //!
 //! `headers` exists so a feed can carry a bearer token. Values are therefore never
@@ -51,6 +61,7 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use crate::data::normalize::{Mapping, PayloadFormat, polygon};
+use crate::data::products::{AssetClass, MarketType};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -256,6 +267,28 @@ pub struct FeedSpec {
     pub mapping: Option<Mapping>,
     /// Vendor dataset a subscribe frame names (Databento's `GLBX.MDP3`).
     pub dataset: Option<String>,
+    /// The venue this feed serves, when it names one.
+    ///
+    /// Absent keeps the older behaviour: the pane's `exchange` is the market's identity,
+    /// and the feed merely carries its transport. Declared, it is what the pane header
+    /// says and what `{exchange}` interpolates, so the label cannot claim a venue the
+    /// data does not come from.
+    pub venue: Option<String>,
+    /// The product family this feed carries, when it names one.
+    ///
+    /// It is the same [`MarketType`] vocabulary the venue matrix uses, so one product
+    /// taxonomy covers both sources; the popup's `Type` section shows this alone rather
+    /// than the venue's matrix.
+    pub product: Option<MarketType>,
+    /// Asset class of that family. `None` means the vendor's default (`crypto`), which is
+    /// what an entry written before the key existed declares implicitly.
+    pub asset_class: Option<AssetClass>,
+    /// The instruments this feed can serve, as the operator wrote them.
+    ///
+    /// The `symbol` template still decides the vendor spelling; this list decides which
+    /// pane symbols exist at all, so a pane pointed at an instrument the feed does not
+    /// carry says so instead of showing another instrument's data.
+    pub symbols: Vec<String>,
     /// Header pairs in file order. Crate-visible only: values are secrets.
     pub(crate) headers: Vec<(String, String)>,
 }
@@ -296,6 +329,34 @@ impl FeedSpec {
                 _ => symbol.to_string(),
             },
         }
+    }
+
+    /// The venue this feed serves, defaulting to the pane's own `exchange`.
+    ///
+    /// This is the single place the declared universe overrides the pane: `{exchange}`
+    /// interpolation, product inference and the pane header all read it, so a feed that
+    /// names `databento-glbx` is never described as Binance while serving Databento.
+    pub fn venue_for<'a>(&'a self, pane_exchange: &'a str) -> &'a str {
+        self.venue.as_deref().unwrap_or(pane_exchange)
+    }
+
+    /// The asset class of [`FeedSpec::product`], defaulting to the vendor's (`crypto`).
+    pub fn asset_class(&self) -> AssetClass {
+        self.asset_class.unwrap_or_default()
+    }
+
+    /// Whether `symbol` is one of the instruments this feed declares.
+    ///
+    /// `true` when the entry declares no list: a feed that names no symbols serves
+    /// whatever the pane asks for, exactly as it did before the key existed.
+    pub fn serves_symbol(&self, symbol: &str) -> bool {
+        if self.symbols.is_empty() {
+            return true;
+        }
+        let symbol = symbol.trim();
+        self.symbols
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(symbol))
     }
 
     /// The vendor's timeframe word for one of the pane's.
@@ -349,6 +410,10 @@ impl std::fmt::Debug for FeedSpec {
             .field("format", &self.format)
             .field("symbol", &self.symbol)
             .field("timeframe", &self.timeframe)
+            .field("venue", &self.venue)
+            .field("product", &self.product)
+            .field("asset_class", &self.asset_class)
+            .field("symbols", &self.symbols)
             .field("mapping", &self.mapping)
             .field("dataset", &self.dataset)
             .field("headers", &headers)
@@ -572,6 +637,14 @@ pub struct FeedDraft {
     pub mapping: Option<Mapping>,
     /// Vendor dataset, carried through an edit unchanged.
     pub dataset: String,
+    /// The venue this feed serves, or empty to keep the pane's `exchange`.
+    pub venue: String,
+    /// The product family it carries, or `None` to keep the venue's matrix.
+    pub product: Option<MarketType>,
+    /// Asset class of that family, or `None` for the vendor's default.
+    pub asset_class: Option<AssetClass>,
+    /// The instruments it can serve, in order. Empty keeps the venue's catalog.
+    pub symbols: Vec<String>,
 }
 
 /// Add a feed to the file, validate the result and publish it.
@@ -635,7 +708,7 @@ pub fn add_feed(draft: &FeedDraft) -> Result<FeedSpec, String> {
 /// deletes what the file's owner put there. Owned keys are removed before the draft's
 /// values go in, so clearing a field (headers, an override, the cadence) really clears
 /// it instead of leaving the previous value behind.
-const OWNED_KEYS: [&str; 13] = [
+const OWNED_KEYS: [&str; 17] = [
     "id",
     "label",
     "kind",
@@ -649,6 +722,10 @@ const OWNED_KEYS: [&str; 13] = [
     "timeframe",
     "mapping",
     "dataset",
+    "venue",
+    "product",
+    "asset_class",
+    "symbols",
 ];
 
 /// Build the entry FinTer owns for `draft`, keeping every key it does not.
@@ -739,6 +816,38 @@ fn feed_entry(
             "dataset".into(),
             serde_json::Value::String(dataset.to_string()),
         );
+    }
+    // The declared universe. Each key is written only when the form says something, so
+    // clearing a field really clears it (the key is gone again, and absent means the
+    // older behaviour) and a feed written before these keys existed keeps its file.
+    let venue = draft.venue.trim();
+    if !venue.is_empty() {
+        base.insert(
+            "venue".into(),
+            serde_json::Value::String(venue.to_ascii_lowercase()),
+        );
+    }
+    if let Some(product) = draft.product {
+        base.insert(
+            "product".into(),
+            serde_json::Value::String(product.as_str().to_string()),
+        );
+    }
+    if let Some(class) = draft.asset_class.filter(|class| !class.is_crypto()) {
+        base.insert(
+            "asset_class".into(),
+            serde_json::Value::String(class.as_str().to_string()),
+        );
+    }
+    let symbols: Vec<serde_json::Value> = draft
+        .symbols
+        .iter()
+        .map(|symbol| symbol.trim())
+        .filter(|symbol| !symbol.is_empty())
+        .map(|symbol| serde_json::Value::String(symbol.to_string()))
+        .collect();
+    if !symbols.is_empty() {
+        base.insert("symbols".into(), serde_json::Value::Array(symbols));
     }
     let templates = rest_block(draft, kind);
     if !templates.is_empty() {
@@ -1044,6 +1153,18 @@ struct RawFeed {
     mapping: Option<serde_json::Value>,
     #[serde(default)]
     dataset: Option<String>,
+    /// The venue this feed serves. Absent keeps the pane's `exchange`.
+    #[serde(default)]
+    venue: Option<String>,
+    /// The product family it carries, in the catalog's own vocabulary.
+    #[serde(default)]
+    product: Option<String>,
+    /// Asset class of that family (`crypto` when absent).
+    #[serde(default)]
+    asset_class: Option<String>,
+    /// The instruments it can serve, as written.
+    #[serde(default)]
+    symbols: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1241,6 +1362,84 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
         .filter(|dataset| !dataset.is_empty())
         .map(str::to_string);
 
+    // The universe, when the entry publishes one. Each key is either a usable value or a
+    // reason to skip the entry — a typo in `product` must not silently leave a feed on the
+    // venue's matrix, which is the whole point of declaring one.
+    let venue = raw
+        .venue
+        .as_deref()
+        .map(str::trim)
+        .filter(|venue| !venue.is_empty())
+        .map(|venue| {
+            if is_venue_id(venue) {
+                Ok(venue.to_ascii_lowercase())
+            } else {
+                Err(format!(
+                    "feed `{id}` has an unusable `venue` `{}`: expected a venue id such as \
+                     `binance` or `databento-glbx` ([a-z0-9._-])",
+                    truncate_for_log(venue)
+                ))
+            }
+        })
+        .transpose()?;
+    let product = raw
+        .product
+        .as_deref()
+        .map(str::trim)
+        .filter(|product| !product.is_empty())
+        .map(|product| {
+            MarketType::from_str(product).ok_or_else(|| {
+                format!(
+                    "feed `{id}` declares `product` `{}`, which is not one of {}",
+                    truncate_for_log(product),
+                    MarketType::ALL
+                        .iter()
+                        .map(|product| product.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        })
+        .transpose()?;
+    let asset_class = raw
+        .asset_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|class| !class.is_empty())
+        .map(|class| {
+            AssetClass::from_str(class).ok_or_else(|| {
+                format!(
+                    "feed `{id}` declares `asset_class` `{}`, which is not one of {}",
+                    truncate_for_log(class),
+                    AssetClass::ALL
+                        .iter()
+                        .map(|class| class.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        })
+        .transpose()?;
+    let mut symbols: Vec<String> = Vec::new();
+    for symbol in raw.symbols.into_iter().flatten() {
+        let symbol = symbol.trim();
+        if symbol.is_empty() {
+            return Err(format!(
+                "feed `{id}` declares an empty entry in `symbols`; remove it or name the \
+                 instrument"
+            ));
+        }
+        if let Some(duplicate) = symbols
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(symbol))
+        {
+            return Err(format!(
+                "feed `{id}` declares `{symbol}` twice in `symbols` (also as `{duplicate}`)"
+            ));
+        }
+        symbols.push(symbol.to_string());
+    }
+
     let mut headers: Vec<(String, String)> = Vec::new();
     for (name, value) in raw.headers.into_iter().flatten() {
         let name = name.trim().to_string();
@@ -1280,6 +1479,10 @@ fn validate_feed(entry: &serde_json::Value) -> Result<FeedSpec, String> {
         timeframe,
         mapping,
         dataset,
+        venue,
+        product,
+        asset_class,
+        symbols,
         headers,
     })
 }
@@ -1357,6 +1560,24 @@ fn is_slug(id: &str) -> bool {
     }
     id.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A venue id: lowercase alphanumerics plus `.`, `_` and `-`.
+///
+/// Deliberately looser than [`is_slug`]: a feed may name a vendor venue (`databento-glbx`)
+/// that no adapter in this build declares, and it may carry the adapter's own dotted
+/// suffix. It is still an id, not a sentence: no spaces, no path, no `{placeholder}`.
+fn is_venue_id(venue: &str) -> bool {
+    if venue.is_empty() || venue.len() > MAX_ID_LEN {
+        return false;
+    }
+    let first = venue.chars().next().unwrap_or(' ');
+    let last = venue.chars().next_back().unwrap_or(first);
+    first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && venue
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn url_scheme(url: &str) -> Option<&str> {
@@ -1691,6 +1912,10 @@ mod tests {
             timeframe: BTreeMap::new(),
             mapping: None,
             dataset: String::new(),
+            venue: String::new(),
+            product: None,
+            asset_class: None,
+            symbols: Vec::new(),
         }
     }
 
@@ -1715,6 +1940,131 @@ mod tests {
             assert!(reload().resolve("my-aggregator").is_none());
             // Removing a feed that is not there is a no-op, not an error.
             assert!(!remove_feed("my-aggregator").expect("no-op"));
+        });
+    }
+
+    /// Requirement: a feed may publish its own universe, and an entry that does not is
+    /// read exactly as it was before the keys existed.
+    #[test]
+    fn a_declared_universe_round_trips_through_the_file() {
+        with_feeds_file(|path| {
+            let mut universe = draft("Vendor", "wss://feed.example/stream");
+            universe.venue = "databento-glbx".to_string();
+            universe.product = Some(MarketType::Future);
+            universe.asset_class = Some(AssetClass::Commodity);
+            universe.symbols = vec!["ES/USD".to_string(), "NQ/USD".to_string()];
+            universe.timeframe = BTreeMap::from([
+                ("1m".to_string(), "1".to_string()),
+                ("1h".to_string(), "60".to_string()),
+            ]);
+            let saved = add_feed(&universe).expect("feed saved");
+
+            let on_disk = std::fs::read_to_string(path).expect("file");
+            assert!(
+                on_disk.contains(r#""venue": "databento-glbx""#),
+                "{on_disk}"
+            );
+            assert!(on_disk.contains(r#""product": "future""#), "{on_disk}");
+            assert!(
+                on_disk.contains(r#""asset_class": "commodity""#),
+                "{on_disk}"
+            );
+            assert!(on_disk.contains(r#""symbols""#), "{on_disk}");
+            assert!(
+                on_disk.contains(r#""ES/USD""#) && on_disk.contains(r#""NQ/USD""#),
+                "{on_disk}"
+            );
+
+            // Read back through the registry, and through the accessors the panes use.
+            assert_eq!(saved.venue.as_deref(), Some("databento-glbx"));
+            assert_eq!(saved.product, Some(MarketType::Future));
+            assert_eq!(saved.asset_class(), AssetClass::Commodity);
+            assert_eq!(saved.symbols, vec!["ES/USD", "NQ/USD"]);
+            assert!(saved.serves_symbol("nq/usd"), "case-insensitive");
+            assert!(!saved.serves_symbol("BTC/USDT"));
+            // The single accessor the runtime reads: the declared venue, else the pane's.
+            assert_eq!(saved.venue_for("binance"), "databento-glbx");
+
+            // An edit through the app carries them unchanged.
+            let mut edited = universe.clone();
+            edited.label = "Vendor renamed".to_string();
+            let updated = update_feed(&saved.id, &edited).expect("feed updated");
+            assert_eq!(updated.venue.as_deref(), Some("databento-glbx"));
+            assert_eq!(updated.product, Some(MarketType::Future));
+            assert_eq!(updated.symbols, vec!["ES/USD", "NQ/USD"]);
+        });
+    }
+
+    #[test]
+    fn a_feed_without_a_universe_writes_no_universe_key() {
+        with_feeds_file(|path| {
+            let saved = add_feed(&draft("Plain", "wss://feed.example/stream")).expect("feed saved");
+            assert_eq!(saved.venue, None);
+            assert_eq!(saved.product, None);
+            assert_eq!(saved.asset_class(), AssetClass::Crypto);
+            assert!(saved.symbols.is_empty());
+            // Absent means "the pane and the venue decide", so nothing is invented for a
+            // feed that never declared a universe.
+            assert!(saved.serves_symbol("ANY/USDT"));
+            assert_eq!(saved.venue_for("binance"), "binance");
+            let on_disk = std::fs::read_to_string(path).expect("file");
+            for key in ["venue", "product", "asset_class", "symbols"] {
+                assert!(
+                    !on_disk.contains(key),
+                    "`{key}` must not be written: {on_disk}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn an_unusable_universe_is_refused_with_a_reason() {
+        with_feeds_file(|_| {
+            let rejected = |mut draft: FeedDraft| -> String {
+                draft.label = "Bad".to_string();
+                match add_feed(&draft) {
+                    Ok(spec) => panic!("`{}` should have been refused", spec.id),
+                    Err(reason) => reason,
+                }
+            };
+
+            // An unknown product is a reason to skip *this* entry, naming the vocabulary.
+            let mut unknown = draft("Bad", "wss://feed.example/stream");
+            unknown.product = None;
+            let mut entry = feed_entry(&unknown, "bad", serde_json::Map::new());
+            entry["product"] = serde_json::json!("perpetual-swap");
+            let reason = validate_feed(&entry).expect_err("an unknown product is refused");
+            assert!(reason.contains("perpetual-swap"), "{reason}");
+            assert!(reason.contains("spot, swap, future"), "{reason}");
+
+            // An empty or unusable venue id is refused rather than silently ignored.
+            for venue in ["", "not a venue", "databento glbx", ".hidden"] {
+                let mut bad = draft("Bad", "wss://feed.example/stream");
+                bad.venue = venue.to_string();
+                if venue.is_empty() {
+                    // An empty field means "no declared venue", which is the older
+                    // behaviour rather than an error.
+                    add_feed(&bad).expect("empty venue is simply absent");
+                    continue;
+                }
+                let reason = rejected(bad);
+                assert!(reason.contains("venue"), "`{venue}`: {reason}");
+            }
+
+            // A symbol written twice is refused: the list is a universe, not a bag.
+            let mut duplicate = draft("Bad", "wss://feed.example/stream");
+            duplicate.symbols = vec!["BTC/USDT".to_string(), "btc/usdt".to_string()];
+            let reason = rejected(duplicate);
+            assert!(reason.contains("twice"), "{reason}");
+
+            // An unknown asset class names the class vocabulary.
+            let mut bad_class = draft("Bad", "wss://feed.example/stream");
+            bad_class.product = Some(MarketType::Spot);
+            let mut entry = feed_entry(&bad_class, "bad", serde_json::Map::new());
+            entry["asset_class"] = serde_json::json!("weather");
+            let reason = validate_feed(&entry).expect_err("an unknown asset class is refused");
+            assert!(reason.contains("weather"), "{reason}");
+            assert!(reason.contains("equity"), "{reason}");
         });
     }
 

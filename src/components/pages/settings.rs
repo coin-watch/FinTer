@@ -1559,6 +1559,13 @@ struct FeedFormValues<'a> {
     /// The vendor dataset a subscribe frame names. Only read for
     /// [`PayloadFormat::Databento`].
     dataset: &'a str,
+    /// The venue this feed serves. Empty keeps the pane's `exchange`.
+    venue: &'a str,
+    /// The product family it carries. `None` keeps the venue's matrix.
+    product: Option<crate::data::products::MarketType>,
+    /// The instruments it can serve, as typed (comma or space separated). Empty keeps the
+    /// venue's catalog.
+    symbols: &'a str,
 }
 
 /// The feed a form filled with these values would write, or the first thing wrong.
@@ -1620,6 +1627,11 @@ fn feed_draft_from_form(
     } else {
         String::new()
     };
+    // The declared universe. Venue and symbols are free text here and validated by the
+    // registry, which is where the file's rules live: a duplicate symbol or an unusable
+    // venue id comes back as the registry's own reason, shown inline, rather than as a
+    // second opinion this form invented.
+    let symbols = parse_symbol_list(form.symbols);
     Ok(FeedDraft {
         label: label.to_string(),
         kind: Some(form.kind),
@@ -1633,7 +1645,26 @@ fn feed_draft_from_form(
         timeframe: BTreeMap::new(),
         mapping,
         dataset,
+        venue: form.venue.trim().to_string(),
+        product: form.product,
+        // A file-only key: the form has no control for it, so an added feed carries the
+        // vendor's default and a hand-written class keeps working untouched.
+        asset_class: None,
+        symbols,
     })
+}
+
+/// Split the Symbols field into instruments.
+///
+/// Commas or whitespace, both accepted, because a pair never contains either; a trailing
+/// comma is not an error. Duplicates are left for the registry to refuse, so the operator
+/// reads one rule instead of two.
+fn parse_symbol_list(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|symbol| !symbol.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// A text control the inline form owns.
@@ -1741,6 +1772,12 @@ struct MarketUiState {
     symbol: SharedString,
     /// Vendor dataset (Databento), e.g. `GLBX.MDP3`.
     dataset: SharedString,
+    /// The venue this feed serves, empty to keep the pane's `exchange`.
+    venue: SharedString,
+    /// The product family it carries; `None` keeps the venue's matrix.
+    product: Option<crate::data::products::MarketType>,
+    /// The instruments it can serve, comma or space separated.
+    symbols: SharedString,
     /// The mapping JSON, as the user typed it. Parsed on Save only.
     mapping_json: SharedString,
     /// The account backend line's inline origin editor.
@@ -1759,6 +1796,9 @@ struct MarketUiState {
     /// The Dataset control. Only shown for [`PayloadFormat::Databento`], created with
     /// the rest so switching formats cannot leave a half-built row behind.
     dataset_input: Option<FormInput>,
+    /// The Venue and Symbols controls, created with the rest for the same reason.
+    venue_input: Option<FormInput>,
+    symbols_input: Option<FormInput>,
     mapping_input: Option<FormInput>,
     backend_input: Option<FormInput>,
     /// First validation error from the feed registry, shown inline.
@@ -1780,6 +1820,9 @@ impl Default for MarketUiState {
             channels: [true; 4],
             symbol: SharedString::default(),
             dataset: SharedString::default(),
+            venue: SharedString::default(),
+            product: None,
+            symbols: SharedString::default(),
             mapping_json: SharedString::default(),
             editing_backend: false,
             backend_url: SharedString::default(),
@@ -1789,6 +1832,8 @@ impl Default for MarketUiState {
             url_input: None,
             symbol_input: None,
             dataset_input: None,
+            venue_input: None,
+            symbols_input: None,
             mapping_input: None,
             backend_input: None,
             error: None,
@@ -1832,6 +1877,14 @@ impl MarketUiState {
             let input = form_input(window, cx, "GLBX.MDP3", |state| &mut state.dataset);
             self.dataset_input = Some(input);
         }
+        if self.venue_input.is_none() {
+            let input = form_input(window, cx, "binance", |state| &mut state.venue);
+            self.venue_input = Some(input);
+        }
+        if self.symbols_input.is_none() {
+            let input = form_input(window, cx, "BTC/USDT, ETH/USDT", |state| &mut state.symbols);
+            self.symbols_input = Some(input);
+        }
         if self.mapping_input.is_none() {
             let input = form_input_multiline(
                 window,
@@ -1862,6 +1915,8 @@ impl MarketUiState {
             (self.url_input.as_ref(), self.url.clone()),
             (self.symbol_input.as_ref(), self.symbol.clone()),
             (self.dataset_input.as_ref(), self.dataset.clone()),
+            (self.venue_input.as_ref(), self.venue.clone()),
+            (self.symbols_input.as_ref(), self.symbols.clone()),
             (self.mapping_input.as_ref(), self.mapping_json.clone()),
             (self.backend_input.as_ref(), self.backend_url.clone()),
         ];
@@ -1884,6 +1939,9 @@ impl MarketUiState {
         self.channels = [true; 4];
         self.symbol = SharedString::default();
         self.dataset = SharedString::default();
+        self.venue = SharedString::default();
+        self.product = None;
+        self.symbols = SharedString::default();
         self.mapping_json = SharedString::default();
         self.error = None;
     }
@@ -1940,6 +1998,23 @@ impl MarketUiState {
                 preset.dataset()
             } else {
                 self.dataset.as_ref()
+            },
+            // A preset is one vendor's endpoint, not a universe: it leaves these three
+            // keys to the file, so a hidden field can never reach `feeds.json`.
+            venue: if preset.is_preset() {
+                ""
+            } else {
+                self.venue.as_ref()
+            },
+            product: if preset.is_preset() {
+                None
+            } else {
+                self.product
+            },
+            symbols: if preset.is_preset() {
+                ""
+            } else {
+                self.symbols.as_ref()
             },
         })
     }
@@ -2498,6 +2573,86 @@ fn market_add_form(state: Entity<MarketUiState>, cx: &mut App) -> AnyElement {
                 "How this vendor spells the pair. `{symbol}` is the pane's pair \
                  (BTC/USDT); empty keeps the format's default — Polygon's X:BTC-USD, or \
                  the pair itself.",
+                cx,
+            ));
+        }
+
+        // The declared universe. All three are optional and all three mean the same
+        // thing when empty: the pane's `exchange` and the venue's catalog decide, which
+        // is what every feed written before these keys did.
+        let (venue_input, symbols_input) = {
+            let ui = state.read(cx);
+            (
+                ui.venue_input.as_ref().map(|input| input.input.clone()),
+                ui.symbols_input.as_ref().map(|input| input.input.clone()),
+            )
+        };
+        if let (Some(venue_input), Some(symbols_input)) = (venue_input, symbols_input) {
+            form = form.child(market_form_row(
+                "Venue",
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(320.))
+                    .child(gpui_component::input::Input::new(&venue_input).small()),
+                cx,
+            ));
+            form = form.child(market_form_note(
+                "The venue this feed serves, e.g. `binance` or a vendor venue such as \
+                 `databento-glbx`. Empty keeps the pane's exchange, so the feed is a \
+                 transport only; set it and the pane, its header and its `{exchange}` \
+                 templates read this venue instead.",
+                cx,
+            ));
+
+            let product = state.read(cx).product;
+            let product_state = state.clone();
+            let mut product_chips = vec![market_choice(
+                SharedString::from("add-feed-product-any"),
+                "Any",
+                product.is_none(),
+                move |_, cx| {
+                    product_state.update(cx, |state, _| state.product = None);
+                    cx.refresh_windows();
+                },
+            )];
+            for value in crate::data::products::MarketType::ALL {
+                let chip_state = state.clone();
+                product_chips.push(market_choice(
+                    SharedString::from(format!("add-feed-product-{}", value.as_str())),
+                    value.as_str(),
+                    product == Some(value),
+                    move |_, cx| {
+                        chip_state.update(cx, |state, _| state.product = Some(value));
+                        cx.refresh_windows();
+                    },
+                ));
+            }
+            form = form.child(market_form_row(
+                "Product",
+                market_choice_row(product_chips),
+                cx,
+            ));
+            form = form.child(market_form_note(
+                "The product family this feed carries: spot, swap or future. Empty keeps \
+                 the venue's matrix. Set it and the pane's Type section offers this one \
+                 family instead of the venue's products.",
+                cx,
+            ));
+
+            form = form.child(market_form_row(
+                "Symbols",
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(gpui_component::input::Input::new(&symbols_input).small()),
+                cx,
+            ));
+            form = form.child(market_form_note(
+                "The instruments this feed serves, comma or space separated \
+                 (BTC/USDT, ETH/USDT). Empty keeps the venue's catalog. Set them and a \
+                 pane can only pick one of these; one outside the list says so instead of \
+                 showing another instrument's data.",
                 cx,
             ));
         }
@@ -4252,6 +4407,9 @@ mod tests {
                 symbol: "",
                 mapping_json: "",
                 dataset: "",
+                venue: "",
+                product: None,
+                symbols: "",
             }
         };
         // `FeedDraft` has no `Debug` on purpose (it carries header secrets), so a rejected
@@ -4307,6 +4465,63 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_form_carries_the_declared_universe() {
+        use super::{FeedFormValues, feed_draft_from_form, parse_symbol_list};
+        use crate::data::feed_sources::{FeedChannel, FeedKind};
+        use crate::data::products::MarketType;
+
+        let form = |venue: &'static str,
+                    product: Option<MarketType>,
+                    symbols: &'static str|
+         -> FeedFormValues<'static> {
+            FeedFormValues {
+                label: "Vendor",
+                kind: FeedKind::Ws,
+                url: "wss://feed.example/stream",
+                channels: vec![FeedChannel::Ticker],
+                format: PayloadFormat::Native,
+                symbol: "",
+                mapping_json: "",
+                dataset: "",
+                venue,
+                product,
+                symbols,
+            }
+        };
+
+        // Venue and product are trimmed and written; the symbol list accepts commas or
+        // whitespace, so both of the ways an operator writes it work.
+        let draft = feed_draft_from_form(form(
+            " Databento-glbx ",
+            Some(MarketType::Future),
+            "ES/USD, NQ/USD  CL/USD",
+        ))
+        .expect("valid form");
+        assert_eq!(draft.venue, "Databento-glbx", "lowercased on write");
+        assert_eq!(draft.product, Some(MarketType::Future));
+        assert_eq!(
+            draft.symbols,
+            vec!["ES/USD", "NQ/USD", "CL/USD"],
+            "a pair never contains a comma or a space"
+        );
+        // The file-only asset class is never invented by the form.
+        assert_eq!(draft.asset_class, None);
+
+        // Empty means "the pane and the venue decide", which is the older behaviour.
+        let bare = feed_draft_from_form(form("", None, "  ,  ")).expect("valid form");
+        assert!(bare.venue.is_empty());
+        assert_eq!(bare.product, None);
+        assert!(bare.symbols.is_empty());
+
+        // The splitter alone, so a stray comma is not an instrument.
+        assert_eq!(
+            parse_symbol_list("BTC/USDT,,ETH/USDT,"),
+            ["BTC/USDT", "ETH/USDT"]
+        );
+        assert!(parse_symbol_list("").is_empty());
+    }
+
+    #[test]
     fn a_feed_form_carries_a_dataset_only_for_databento() {
         use super::{FeedFormValues, feed_draft_from_form};
         use crate::data::feed_sources::{FeedChannel, FeedKind};
@@ -4324,6 +4539,9 @@ mod tests {
                 symbol: "",
                 mapping_json,
                 dataset,
+                venue: "",
+                product: None,
+                symbols: "",
             }
         };
 

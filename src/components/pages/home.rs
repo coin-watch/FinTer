@@ -1,9 +1,8 @@
-use gpui_component::ActiveTheme;
 use crate::components::ui::pane_grid::renderer::PaneGridRenderer;
 use crate::data::models::SettingsData;
 use crate::data::pane_tree::PaneNode;
 use gpui::*;
-
+use gpui_component::ActiveTheme;
 
 pub struct GlobalHomeView {
     pub view: gpui::WeakEntity<HomePage>,
@@ -24,11 +23,14 @@ impl HomePage {
         if !cx.has_global::<crate::components::ui::pane_grid::renderer::PendingGridEvents>() {
             cx.set_global(crate::components::ui::pane_grid::renderer::PendingGridEvents::default());
         }
-        
+
         let pane_grid = cx.new(|_cx| PaneGridRenderer::new());
         let subscription = cx.subscribe(
             &pane_grid,
-            |this: &mut HomePage, _, event: &crate::components::ui::pane_grid::renderer::PaneGridEvent, cx| {
+            |this: &mut HomePage,
+             _,
+             event: &crate::components::ui::pane_grid::renderer::PaneGridEvent,
+             cx| {
                 this.handle_grid_event(event, cx);
             },
         );
@@ -57,11 +59,18 @@ impl HomePage {
             fn migrate_depth(node: &mut PaneNode) {
                 match node {
                     PaneNode::Pane { data, .. } => {
-                        if data.module_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("depth")) {
+                        if data
+                            .module_type
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case("depth"))
+                        {
                             data.module_type = Some("empty".into());
                         }
                     }
-                    PaneNode::Split { a, b, .. } => { migrate_depth(a); migrate_depth(b); }
+                    PaneNode::Split { a, b, .. } => {
+                        migrate_depth(a);
+                        migrate_depth(b);
+                    }
                 }
             }
             migrate_depth(&mut tree);
@@ -191,7 +200,36 @@ impl HomePage {
                                 if let (Some(current), Some(update)) =
                                     (data.config.as_object_mut(), config.as_object())
                                 {
+                                    // A source change is more than one key: a feed
+                                    // publishes its own venue, product, symbols and
+                                    // intervals, so the rest of the config is reconciled
+                                    // through the same rule the popup previews. Every
+                                    // writer funnels through here — the popup, the Agent,
+                                    // a preset — so the invariant cannot be skirted, and a
+                                    // merge that does not name a source is left alone.
+                                    // Only a merge that *names* a source can change it: the
+                                    // `exchange` section writes the venue alone, and
+                                    // reading that as a source change would drag a feed
+                                    // pane back to ccxt.
+                                    let named = update
+                                        .get(crate::data::source_catalog::SOURCE_KEY)
+                                        .and_then(|value| value.as_str())
+                                        .and_then(crate::data::source_catalog::MarketSourceId::parse);
+                                    let before =
+                                        crate::data::source_catalog::MarketSourceId::from_pane_config(current);
                                     current.extend(update.clone());
+                                    if let Some(after) = named
+                                        && before.as_ref() != Some(&after)
+                                        && let Some(module) =
+                                            crate::data::products::ModuleKind::from_pane_type(
+                                                data.module_type.as_deref().unwrap_or_default(),
+                                            )
+                                    {
+                                        let change = crate::data::pane_config::reconcile_source(
+                                            current, &after, module,
+                                        );
+                                        current.extend(change.config);
+                                    }
                                     // The popup only offers sources the catalog resolves, but
                                     // a feed can vanish between the render and the click. Drop
                                     // such a `source` here rather than saving it: a pane that
@@ -267,8 +305,11 @@ impl HomePage {
         }
     }
 
-
-    pub fn handle_pane_event(&mut self, event: &crate::components::ui::pane_grid::renderer::PaneGridEvent, cx: &mut Context<Self>) {
+    pub fn handle_pane_event(
+        &mut self,
+        event: &crate::components::ui::pane_grid::renderer::PaneGridEvent,
+        cx: &mut Context<Self>,
+    ) {
         self.handle_grid_event(event, cx);
     }
 
@@ -330,7 +371,13 @@ impl HomePage {
                 let matches = match scope.as_str() {
                     "" | "all" => matches!(
                         kind.as_str(),
-                        "chart" | "ticker" | "orderbook" | "trades" | "tape" | "watchlist" | "execution"
+                        "chart"
+                            | "ticker"
+                            | "orderbook"
+                            | "trades"
+                            | "tape"
+                            | "watchlist"
+                            | "execution"
                     ),
                     "charts" | "chart" => kind == "chart",
                     "tickers" | "ticker" => kind == "ticker",
@@ -388,18 +435,26 @@ impl HomePage {
             grid.sound_alerts_enabled = sound_alerts;
             for state in grid.chart_views.borrow().values() {
                 let timezone = timezone.clone();
-                state.entity.update(cx, |chart, _| chart.set_timezone(timezone));
+                state
+                    .entity
+                    .update(cx, |chart, _| chart.set_timezone(timezone));
             }
             for state in grid.newsfeed_views.borrow().values() {
                 let timezone = timezone.clone();
-                state.entity.update(cx, |panel, _| panel.set_timezone(timezone));
+                state
+                    .entity
+                    .update(cx, |panel, _| panel.set_timezone(timezone));
             }
             for state in grid.clock_views.borrow().values() {
                 let timezone = timezone.clone();
-                state.entity.update(cx, |panel, _| panel.set_timezone(timezone));
+                state
+                    .entity
+                    .update(cx, |panel, _| panel.set_timezone(timezone));
             }
             for state in grid.tape_views.borrow().values() {
-                state.entity.update(cx, |tape, _| tape.set_global_sound_enabled(sound_alerts));
+                state
+                    .entity
+                    .update(cx, |tape, _| tape.set_global_sound_enabled(sound_alerts));
             }
             cx.notify();
         });
@@ -419,7 +474,9 @@ impl Render for HomePage {
             .size_full()
             .bg(cx.theme().colors.background)
             .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, cx| {
-                cx.set_global(GlobalHomeView { view: current_home.clone() });
+                cx.set_global(GlobalHomeView {
+                    view: current_home.clone(),
+                });
             })
             .child(self.pane_grid.clone())
     }

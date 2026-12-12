@@ -178,13 +178,30 @@ impl PollContext {
 /// [`local_market::resolve_symbol`], which prefers the pair over the product inside
 /// one family.
 pub(crate) fn product_for(config: &BridgeConfig) -> MarketType {
-    config
+    if let Some(market_type) = config
         .market_type
         .as_deref()
         .and_then(MarketType::parse_gateway)
-        .unwrap_or_else(|| {
-            crate::data::products::infer_product(&config.exchange, &config.symbol, None)
-        })
+    {
+        return market_type;
+    }
+    // A pane with no saved product: a declared feed answers first, with the family it
+    // publishes, and otherwise the symbol shape decides — against the venue the feed
+    // declares when it names one, because that is the venue whose pairs the data is in.
+    // The registry hands out an `Arc`, so keeping it keeps the spec alive.
+    let registry = crate::data::feed_sources::registry();
+    let feed = match config.market_route() {
+        crate::data::local_market::MarketRoute::Feed(id) => registry.get(&id),
+        crate::data::local_market::MarketRoute::Local => None,
+    };
+    if let Some(product) = feed.as_ref().and_then(|spec| spec.product) {
+        return product;
+    }
+    let exchange = match feed.as_ref() {
+        Some(spec) => spec.venue_for(&config.exchange),
+        None => config.exchange.as_str(),
+    };
+    crate::data::products::infer_product(exchange, &config.symbol, None)
 }
 
 // ---------------------------------------------------------------------------

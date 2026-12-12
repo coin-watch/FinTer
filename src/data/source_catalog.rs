@@ -57,8 +57,10 @@ use serde_json::{Map, Value};
 
 use crate::data::feed_sources::{self, FeedChannel, FeedSpec};
 use crate::data::local_market::MarketSource;
+use crate::data::models::SymbolInfo;
 use crate::data::normalize::PayloadFormat;
-use crate::data::products::{self, MarketType};
+use crate::data::products::{self, AssetClass, MarketType, ModuleKind};
+use crate::data::trade_store::{self, DeskMarket};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -440,7 +442,7 @@ pub fn feed_capabilities(spec: &FeedSpec) -> SourceCapabilities {
 /// map, and — when it declares none — the same standard list, because such a feed passes
 /// the pane's interval through unchanged. A feed that is no longer declared falls back to
 /// the provider ([`resolve`]), so it offers the provider's list.
-pub fn timeframes(source: Option<&MarketSourceId>) -> Option<Vec<String>> {
+pub fn timeframes_for(source: Option<&MarketSourceId>) -> Option<Vec<String>> {
     let standard = || TIMEFRAMES.iter().map(|tf| (*tf).to_string()).collect();
     match resolve(source).effective {
         MarketSourceId::Ccxt => Some(standard()),
@@ -448,6 +450,20 @@ pub fn timeframes(source: Option<&MarketSourceId>) -> Option<Vec<String>> {
             .map(|capabilities| capabilities.timeframes.unwrap_or_else(standard))
             .or_else(|| Some(standard())),
     }
+}
+
+/// The interval vocabulary a feed *declares*, when it declares one.
+///
+/// [`timeframes_for`] answers "what should the picker offer", which falls back to the
+/// provider's list. This answers "what can this source not translate", so a reconciliation
+/// only rewrites an interval the feed genuinely lacks: the provider and a feed without a
+/// `timeframe` map pass any interval through.
+pub fn declared_timeframes(source: Option<&MarketSourceId>) -> Option<Vec<String>> {
+    let spec = feed_spec(source)?;
+    if spec.timeframe.is_empty() {
+        return None;
+    }
+    Some(ordered_timeframes(spec.timeframe.keys()))
 }
 
 /// Why `source` cannot serve a module that requires `required`, in one sentence.
@@ -589,6 +605,303 @@ pub fn venues() -> Vec<Venue> {
         })
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// One option provider per popup field
+// ---------------------------------------------------------------------------
+
+/// One selectable value of a popup field, and whether the source decided it.
+///
+/// Every field the popup renders reads its rows from exactly one `*_for` function below.
+/// The renderer therefore carries no per-source rule: it draws `label`, writes `value`,
+/// and — when [`FieldOption::fixed_by`] names a feed — draws the row checked and
+/// disabled with a note naming that feed, so the user sees a source decision instead of
+/// a one-item list pretending to be a choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldOption {
+    /// The value written into the pane's config.
+    pub value: String,
+    /// Menu text.
+    pub label: String,
+    /// The feed that fixes this field to this one value, if any.
+    ///
+    /// `None` on every ordinary row, and on a feed that leaves the field to the venue.
+    pub fixed_by: Option<String>,
+}
+
+impl FieldOption {
+    /// An ordinary, selectable row.
+    pub fn choice(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+            fixed_by: None,
+        }
+    }
+
+    /// True when the source, not the user, decided this value.
+    pub fn is_fixed(&self) -> bool {
+        self.fixed_by.is_some()
+    }
+}
+
+/// A feed's label when it fixes a field, or `None`.
+///
+/// A feed that declares a field *and* leaves exactly one option on the table is a fix:
+/// one row that looked selectable would hide the fact that the feed carries one product,
+/// one symbol or one venue.
+fn pin(options: &mut [FieldOption], feed: Option<&FeedSpec>, declared: bool) {
+    if !declared || options.len() != 1 {
+        return;
+    }
+    if let Some(spec) = feed {
+        options[0].fixed_by = Some(spec.label.clone());
+    }
+}
+
+/// The feed a (resolved) source names, when it is declared.
+fn feed_spec(source: Option<&MarketSourceId>) -> Option<FeedSpec> {
+    let MarketSourceId::Feed(id) = resolve(source).effective else {
+        return None;
+    };
+    feed_sources::registry().get(&id).cloned()
+}
+
+/// The venue a pane's data actually comes from.
+///
+/// A feed that names a `venue` is spelled and described with it; every other case keeps
+/// the pane's `exchange`, which is the market's identity. Panes, titles and REST templates
+/// all read this, so the header cannot claim a venue the data does not come from.
+pub fn effective_exchange(source: Option<&MarketSourceId>, exchange: &str) -> String {
+    match feed_spec(source) {
+        Some(spec) => spec.venue_for(exchange).to_string(),
+        None => exchange.to_string(),
+    }
+}
+
+/// The product family a feed declares, when it declares one.
+///
+/// The one accessor a *runtime* resolver needs: a feed that carries a single family
+/// decides the pane's product, whatever the venue's matrix says, because the data is the
+/// feed's. `None` on the provider and on a feed that leaves the family to the venue.
+pub fn declared_product(source: Option<&MarketSourceId>) -> Option<MarketType> {
+    feed_spec(source).and_then(|spec| spec.product)
+}
+
+/// The `Exchange` rows for a source.
+///
+/// The provider offers every venue this build can open ([`venues`]). A feed that declares
+/// a `venue` offers that one alone, fixed: it is the venue its vendor vocabulary, catalog
+/// and product family belong to, so pointing the pane at a different exchange would only
+/// mislabel the data. A feed that declares none keeps the venue list, because it reaches
+/// whatever venue the pane names.
+pub fn exchanges_for(source: Option<&MarketSourceId>) -> Vec<FieldOption> {
+    let spec = feed_spec(source);
+    let mut options: Vec<FieldOption> = match spec.as_ref().and_then(|spec| spec.venue.as_ref()) {
+        Some(venue) => vec![FieldOption::choice(
+            venue.clone(),
+            products::exchange_display_name(venue),
+        )],
+        None => venues()
+            .into_iter()
+            .map(|venue| FieldOption::choice(venue.id, venue.label))
+            .collect(),
+    };
+    let declared = spec.as_ref().is_some_and(|spec| spec.venue.is_some());
+    pin(&mut options, spec.as_ref(), declared);
+    options
+}
+
+/// The `Type` rows for a source.
+///
+/// The provider offers the venue matrix filtered through the module capability matrix
+/// ([`crate::data::product_menu::product_entries`]). A feed that declares a `product`
+/// offers that family alone, labelled with its asset class when the vendor is not crypto
+/// (`Equity · Spot`), because that is what it carries; the module's support is reported in
+/// the row instead of silently substituting another product. A feed that declares none
+/// keeps the matrix, exactly as before the key existed.
+pub fn products_for(
+    source: Option<&MarketSourceId>,
+    exchange: &str,
+    module: ModuleKind,
+) -> Vec<FieldOption> {
+    let spec = feed_spec(source);
+    let exchange = effective_exchange(source, exchange);
+    let declared_product = spec.as_ref().and_then(|spec| spec.product);
+    let mut options: Vec<FieldOption> = match declared_product {
+        Some(product) => {
+            let market = DeskMarket::from_product(product);
+            let asset_class = spec
+                .as_ref()
+                .map(FeedSpec::asset_class)
+                .unwrap_or(AssetClass::Crypto);
+            let mut label = if asset_class.is_crypto() {
+                product.default_label().to_string()
+            } else {
+                format!("{asset_class} · {}", product.default_label())
+            };
+            // The module's own capability matrix decides whether this family is usable,
+            // so a feed that carries spot cannot look like a product a positions pane
+            // trades. The row is still offered — it is what the feed carries — and says
+            // so instead of the pane silently landing on a family that does not exist.
+            let advertised = products::ExchangeProduct {
+                product,
+                label: product.default_label(),
+                history: false,
+                asset_class,
+            };
+            if !products::support_for(&advertised, module).is_usable() {
+                label.push_str(" · not usable by this module");
+            }
+            vec![FieldOption::choice(market.as_str(), label)]
+        }
+        None => crate::data::product_menu::product_entries(&exchange, module)
+            .into_iter()
+            .map(|entry| FieldOption::choice(entry.market.as_str(), entry.label))
+            .collect(),
+    };
+    let declared = declared_product.is_some();
+    pin(&mut options, spec.as_ref(), declared);
+    options
+}
+
+/// The `Symbol` rows for a source.
+///
+/// A feed that declares `symbols` offers exactly those, in the order the operator wrote
+/// them: they are the instruments it answers for, and the pane symbol is one of them or
+/// the pane says so ([`outside_universe_reason`]). The provider — and a feed that declares
+/// no list — offers the venue's catalogue, with the pane's current symbol and the
+/// bootstrap list first when the catalogue has not loaded, which is what keeps a cold
+/// start or an offline Guest Mode configurable.
+pub fn symbols_for(
+    source: Option<&MarketSourceId>,
+    exchange: &str,
+    product: DeskMarket,
+    current: &str,
+) -> Vec<FieldOption> {
+    let spec = feed_spec(source);
+    let exchange = effective_exchange(source, exchange);
+    if let Some(spec) = spec.as_ref()
+        && !spec.symbols.is_empty()
+    {
+        let mut options: Vec<FieldOption> = spec
+            .symbols
+            .iter()
+            .map(|symbol| FieldOption::choice(symbol.clone(), symbol.clone()))
+            .collect();
+        pin(&mut options, Some(spec), true);
+        return options;
+    }
+    catalogue_symbols(&exchange, product, current)
+        .into_iter()
+        .map(|symbol| FieldOption::choice(symbol.clone(), symbol))
+        .collect()
+}
+
+/// Why a pane's symbol is outside the universe its source declares, in one sentence.
+///
+/// `None` means it is inside (or the source declares no universe). The pane renders this
+/// instead of data: another instrument's prices are worse than an honest empty state.
+pub fn outside_universe_reason(source: Option<&MarketSourceId>, symbol: &str) -> Option<String> {
+    let spec = feed_spec(source)?;
+    if spec.serves_symbol(symbol) {
+        return None;
+    }
+    let listed = spec
+        .symbols
+        .iter()
+        .map(|symbol| format!("`{symbol}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Feed `{}` does not carry `{symbol}`; it serves {listed}.",
+        spec.label
+    ))
+}
+
+/// Symbols of `exchange` in `product`, as the picker offers them.
+///
+/// Two states, deliberately distinguished:
+///
+/// - **Catalogue not loaded yet** — a cold start, Guest Mode with no reachable catalogue,
+///   or offline. The pane's current symbol comes first, then [`BOOTSTRAP_SYMBOLS`], both
+///   filtered by product class, so the pane stays configurable.
+/// - **Catalogue loaded** — the venue answered, and its list is the truth. An empty result
+///   is then honest (the venue has no instrument in that product) and is never padded with
+///   another product's symbols.
+///
+/// Filtering is [`trade_store::symbols_for_market`] / [`trade_store::symbol_fits_market`],
+/// the rule the trade desk applies, so the menu cannot offer a futures symbol to a spot
+/// pane.
+pub fn catalogue_symbols(exchange: &str, product: DeskMarket, current: &str) -> Vec<String> {
+    let exchange = api_exchange_id(exchange);
+    let registry = crate::data::gateway_registry::GatewayRegistry::global();
+    symbol_choices(
+        &exchange,
+        product,
+        current,
+        registry.symbols_loaded(&exchange),
+        &registry.symbol_infos(&exchange),
+    )
+}
+
+/// [`catalogue_symbols`]'s rule, over an explicit catalogue state.
+///
+/// Split out so both branches are unit tests rather than claims: the registry is
+/// process-wide and cannot be put into a "loaded but empty" state from a test.
+pub fn symbol_choices(
+    exchange: &str,
+    product: DeskMarket,
+    current: &str,
+    loaded: bool,
+    infos: &[SymbolInfo],
+) -> Vec<String> {
+    if loaded {
+        return trade_store::symbols_for_market(exchange, product, infos);
+    }
+    let mut choices: Vec<String> = Vec::new();
+    let current = current.trim();
+    if !current.is_empty() && trade_store::symbol_fits_market(exchange, product, current) {
+        choices.push(current.to_string());
+    }
+    for symbol in BOOTSTRAP_SYMBOLS {
+        if choices.iter().any(|offered| offered == symbol) {
+            continue;
+        }
+        if trade_store::symbol_fits_market(exchange, product, symbol) {
+            choices.push((*symbol).to_string());
+        }
+    }
+    choices
+}
+
+/// Normalize an exchange id to the spelling the catalog and ccxt ask for.
+///
+/// Gate.io was renamed to Gate in ccxt, so the legacy `gateio` id — still present in older
+/// saved layouts — must be asked for as `gate`. One spelling rule, one place: the popup,
+/// the bridge and the catalogue lookup all read it.
+pub fn api_exchange_id(exchange: &str) -> String {
+    let exchange = exchange.trim().to_lowercase();
+    match exchange.as_str() {
+        "gateio" => "gate".to_string(),
+        _ => exchange,
+    }
+}
+
+/// The symbols every venue lists, offered while its catalogue has not loaded.
+///
+/// Guest Mode, a cold start and an offline launch have no catalogue, and a popup with no
+/// symbol at all would leave the primary module unconfigurable. Kept in exactly one place,
+/// next to the rule that reads it.
+pub const BOOTSTRAP_SYMBOLS: [&str; 7] = [
+    "BTC/USDT",
+    "ETH/USDT",
+    "SOL/USDT",
+    "BNB/USDT",
+    "XRP/USDT",
+    "DOGE/USDT",
+    "ADA/USDT",
+];
 
 /// The declared interval keys, in the pane's own vocabulary order.
 ///
@@ -876,6 +1189,251 @@ mod tests {
         });
     }
 
+    // -- one option provider per field --------------------------------------
+
+    /// A feed that publishes its whole universe: one venue, one product, two symbols and
+    /// two intervals.
+    fn universe_feed_file() -> &'static str {
+        r#"{"feeds":[{"id":"vendor","label":"Vendor","kind":"ws","url":"wss://feed.example/s",
+            "channels":["ticker","trades","orderbook"],"venue":"databento-glbx",
+            "product":"future","asset_class":"commodity","symbols":["ES/USD","NQ/USD"],
+            "timeframe":{"1m":"1","1h":"60"}}]}"#
+    }
+
+    #[test]
+    fn every_field_reads_its_options_from_the_source() {
+        with_test_feeds_file(|path| {
+            std::fs::write(path, universe_feed_file()).expect("feed file");
+            feed_sources::reload();
+            let provider = MarketSourceId::Ccxt;
+            let feed = MarketSourceId::feed("vendor");
+
+            // Exchange: the provider offers the build's venues; a feed that names one
+            // offers that alone, fixed, and says who fixed it.
+            let exchanges = exchanges_for(Some(&provider));
+            assert!(exchanges.len() > 1, "the provider reaches every venue");
+            assert!(exchanges.iter().all(|option| !option.is_fixed()));
+            let pinned = exchanges_for(Some(&feed));
+            assert_eq!(pinned.len(), 1);
+            assert_eq!(pinned[0].value, "databento-glbx");
+            assert_eq!(pinned[0].fixed_by.as_deref(), Some("Vendor"));
+            // A vendor venue is labelled by the catalog's fallback, not by a raw id.
+            assert_eq!(pinned[0].label, "Databento-glbx");
+
+            // Product: the provider's matrix for the module; the feed's one family,
+            // labelled with its asset class because the vendor is not crypto.
+            let products = products_for(Some(&provider), "binanceusdm", ModuleKind::Chart);
+            assert!(products.iter().any(|option| option.value == "futures"));
+            let pinned = products_for(Some(&feed), "binanceusdm", ModuleKind::Chart);
+            assert_eq!(pinned.len(), 1);
+            assert_eq!(pinned[0].value, "futures");
+            assert_eq!(pinned[0].label, "commodity · Futures");
+            assert_eq!(pinned[0].fixed_by.as_deref(), Some("Vendor"));
+
+            // Symbol: the provider's catalogue fallback; the feed's own list, in the
+            // operator's order.
+            let symbols = symbols_for(Some(&provider), "binance", DeskMarket::Spot, "BTC/USDT");
+            assert!(symbols.iter().any(|option| option.value == "BTC/USDT"));
+            let symbols = symbols_for(Some(&feed), "binance", DeskMarket::Futures, "BTC/USDT");
+            assert_eq!(
+                symbols
+                    .iter()
+                    .map(|option| option.value.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["ES/USD", "NQ/USD"]
+            );
+            assert!(
+                symbols.iter().all(|option| !option.is_fixed()),
+                "two rows, a real choice"
+            );
+
+            // Timeframe: the feed's map keys are the vocabulary, and only a feed that
+            // declares one can refuse an interval.
+            assert_eq!(
+                timeframes_for(Some(&feed)),
+                Some(vec!["1m".to_string(), "1h".to_string()])
+            );
+            assert_eq!(
+                declared_timeframes(Some(&feed)),
+                Some(vec!["1m".to_string(), "1h".to_string()])
+            );
+            assert_eq!(declared_timeframes(Some(&provider)), None);
+        });
+    }
+
+    #[test]
+    fn a_single_declared_value_is_a_decision_not_a_choice() {
+        with_test_feeds_file(|path| {
+            std::fs::write(
+                path,
+                r#"{"feeds":[{"id":"one","label":"One","kind":"ws","url":"wss://f.example/s",
+                    "channels":["ticker"],"venue":"polygon","product":"spot",
+                    "symbols":["AAPL/USD"]}]}"#,
+            )
+            .expect("feed file");
+            feed_sources::reload();
+            let feed = MarketSourceId::feed("one");
+
+            // One venue, one product and one symbol: all three are fixed, and each row
+            // carries the feed that decided it.
+            for options in [
+                exchanges_for(Some(&feed)),
+                products_for(Some(&feed), "polygon", ModuleKind::Ticker),
+                symbols_for(Some(&feed), "polygon", DeskMarket::Spot, "AAPL/USD"),
+            ] {
+                assert_eq!(options.len(), 1, "{options:?}");
+                assert_eq!(options[0].fixed_by.as_deref(), Some("One"), "{options:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_feed_without_a_universe_leaves_every_field_to_the_venue() {
+        with_test_feeds_file(|path| {
+            std::fs::write(path, feed_file(true, true)).expect("feed file");
+            feed_sources::reload();
+            let feed = MarketSourceId::feed("desk");
+
+            // No `venue`, `product` or `symbols`: the pane's exchange stays the identity
+            // and the venue's matrix and catalog answer, exactly as before the keys.
+            assert_eq!(
+                exchanges_for(Some(&feed)).len(),
+                exchanges_for(None).len(),
+                "the venue list is offered"
+            );
+            assert!(
+                exchanges_for(Some(&feed))
+                    .iter()
+                    .all(|option| !option.is_fixed())
+            );
+            assert_eq!(
+                products_for(Some(&feed), "binanceusdm", ModuleKind::Chart),
+                products_for(None, "binanceusdm", ModuleKind::Chart)
+            );
+            assert_eq!(
+                symbols_for(Some(&feed), "binance", DeskMarket::Spot, "BTC/USDT"),
+                symbols_for(None, "binance", DeskMarket::Spot, "BTC/USDT")
+            );
+            assert_eq!(
+                effective_exchange(Some(&feed), "binance"),
+                "binance",
+                "the pane's exchange is the market identity"
+            );
+            assert_eq!(declared_product(Some(&feed)), None);
+        });
+    }
+
+    #[test]
+    fn the_declared_venue_is_the_one_the_runtime_and_the_header_use() {
+        with_test_feeds_file(|path| {
+            std::fs::write(path, universe_feed_file()).expect("feed file");
+            feed_sources::reload();
+            let feed = MarketSourceId::feed("vendor");
+
+            assert_eq!(effective_exchange(Some(&feed), "binance"), "databento-glbx");
+            assert_eq!(effective_exchange(None, "binance"), "binance");
+            assert_eq!(
+                effective_exchange(Some(&MarketSourceId::feed("gone")), "binance"),
+                "binance",
+                "a removed feed reads as the provider, so the pane keeps its venue"
+            );
+            assert_eq!(
+                declared_product(Some(&feed)),
+                Some(MarketType::Future),
+                "the family the feed carries"
+            );
+        });
+    }
+
+    #[test]
+    fn a_symbol_outside_the_feed_universe_says_so() {
+        with_test_feeds_file(|path| {
+            std::fs::write(path, universe_feed_file()).expect("feed file");
+            feed_sources::reload();
+            let feed = MarketSourceId::feed("vendor");
+
+            assert_eq!(outside_universe_reason(Some(&feed), "ES/USD"), None);
+            let reason = outside_universe_reason(Some(&feed), "BTC/USDT")
+                .expect("a symbol the feed does not carry");
+            assert!(reason.contains("BTC/USDT"), "{reason}");
+            assert!(reason.contains("`ES/USD`, `NQ/USD`"), "{reason}");
+            assert!(reason.contains("Vendor"), "the feed is named: {reason}");
+            // The provider serves whatever its venue lists, and a feed without a list
+            // serves whatever the pane names.
+            assert_eq!(outside_universe_reason(None, "BTC/USDT"), None);
+        });
+    }
+
+    /// Requirement: the `Symbol` section works before a venue's catalogue has loaded.
+    ///
+    /// The catalogue is process-cached and never persisted, so a cold start, Guest Mode
+    /// with no reachable catalogue or an offline launch has none. The pane's own symbol
+    /// comes first, then the bootstrap list, and both are filtered by product class — a
+    /// spot pane is never offered a perpetual. A catalogue that *has* loaded stays the
+    /// truth: an empty one keeps the honest "No symbol in this product".
+    #[test]
+    fn the_symbol_section_survives_an_unloaded_catalogue() {
+        // Not loaded: the pane's own pair first, then the bootstrap list.
+        let unloaded = symbol_choices("binance", DeskMarket::Spot, "ETH/BTC", false, &[]);
+        assert_eq!(unloaded.first().map(String::as_str), Some("ETH/BTC"));
+        assert!(unloaded.contains(&"BTC/USDT".to_string()), "{unloaded:?}");
+        assert_eq!(
+            unloaded.len(),
+            1 + BOOTSTRAP_SYMBOLS.len(),
+            "every bootstrap pair fits a spot pane: {unloaded:?}"
+        );
+        // The current symbol is never offered twice.
+        let current_is_bootstrap =
+            symbol_choices("binance", DeskMarket::Spot, "BTC/USDT", false, &[]);
+        assert_eq!(current_is_bootstrap.len(), BOOTSTRAP_SYMBOLS.len());
+        assert_eq!(
+            current_is_bootstrap.first().map(String::as_str),
+            Some("BTC/USDT")
+        );
+        assert_eq!(
+            current_is_bootstrap
+                .iter()
+                .filter(|symbol| *symbol == "BTC/USDT")
+                .count(),
+            1
+        );
+
+        // The product class is honoured: a spot-only pair is not offered to a futures
+        // pane, so a derivatives desk shows nothing rather than the wrong instrument.
+        assert!(
+            symbol_choices("binance", DeskMarket::Futures, "BTC/USDT", false, &[]).is_empty(),
+            "a spot pair must never be offered to a futures pane on a spot venue"
+        );
+        // On a derivative venue every plain pair *is* a futures instrument, so the pane's
+        // own symbol leads the same list.
+        let futures_venue =
+            symbol_choices("binanceusdm", DeskMarket::Futures, "BTC/USDT", false, &[]);
+        assert_eq!(futures_venue.first().map(String::as_str), Some("BTC/USDT"));
+        assert_eq!(futures_venue.len(), BOOTSTRAP_SYMBOLS.len());
+        // A derivative-shaped current pair is dropped from a spot pane's list, which keeps
+        // the spot bootstrap instead of offering the wrong instrument.
+        let spot_pane = symbol_choices("binance", DeskMarket::Spot, "BTC/USDT:USDT", false, &[]);
+        assert!(
+            !spot_pane.contains(&"BTC/USDT:USDT".to_string()),
+            "a perpetual is not a spot instrument: {spot_pane:?}"
+        );
+        assert_eq!(spot_pane, BOOTSTRAP_SYMBOLS);
+
+        // Loaded but empty: the venue answered and has nothing in this product. That is
+        // the honest empty state, and the bootstrap must not paper over it.
+        assert!(symbol_choices("binance", DeskMarket::Spot, "BTC/USDT", true, &[]).is_empty());
+
+        // Loaded: the catalogue is the list, whatever the pane was showing.
+        let infos = [
+            SymbolInfo::from_symbol("ETH/USDT"),
+            SymbolInfo::from_symbol("BTC/USDT"),
+        ];
+        assert_eq!(
+            symbol_choices("binance", DeskMarket::Spot, "SOL/USDT", true, &infos),
+            vec!["ETH/USDT".to_string(), "BTC/USDT".to_string()]
+        );
+    }
+
     #[test]
     fn the_venues_are_markets_not_sources() {
         let venues = venues();
@@ -964,27 +1522,27 @@ mod tests {
 
             // No source at all, and the provider: the standard venue vocabulary.
             let standard: Vec<String> = TIMEFRAMES.iter().map(|tf| (*tf).to_string()).collect();
-            assert_eq!(timeframes(None), Some(standard.clone()));
+            assert_eq!(timeframes_for(None), Some(standard.clone()));
             assert_eq!(
-                timeframes(Some(&MarketSourceId::Ccxt)),
+                timeframes_for(Some(&MarketSourceId::Ccxt)),
                 Some(standard.clone())
             );
             // A feed with no map passes the pane's interval through, so the same list
             // applies.
             assert_eq!(
-                timeframes(Some(&MarketSourceId::feed("desk"))),
+                timeframes_for(Some(&MarketSourceId::feed("desk"))),
                 Some(standard.clone())
             );
             // A feed that is gone falls back to the provider, so it offers its list.
             assert_eq!(
-                timeframes(Some(&MarketSourceId::feed("gone"))),
+                timeframes_for(Some(&MarketSourceId::feed("gone"))),
                 Some(standard)
             );
 
             std::fs::write(path, feed_file(true, true)).expect("feed file");
             feed_sources::reload();
             assert_eq!(
-                timeframes(Some(&MarketSourceId::feed("desk"))),
+                timeframes_for(Some(&MarketSourceId::feed("desk"))),
                 Some(vec!["1m".to_string(), "1h".to_string()])
             );
         });

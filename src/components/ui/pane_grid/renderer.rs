@@ -271,6 +271,13 @@ fn resolve_market(
     Option<crate::data::trade_store::MarketFallback>,
 ) {
     use crate::data::trade_store::{DeskMarket, MarketFallback};
+    // A feed that publishes one product family decides the pane's family: the venue's
+    // matrix describes the venue's catalog, and the data here is the feed's.
+    if let Some(product) =
+        crate::data::source_catalog::declared_product(pane_source_of(config).as_ref())
+    {
+        return (DeskMarket::from_product(product), None);
+    }
     let saved = config_str(config, "market_type", "");
     let parsed_saved = DeskMarket::try_from_str(&saved);
     let requested = parsed_saved.unwrap_or_else(|| infer_market_type(exchange, symbol));
@@ -307,7 +314,7 @@ fn infer_market_type(exchange: &str, symbol: &str) -> crate::data::trade_store::
     if DeskMarket::is_dedicated_futures_exchange(exchange) {
         return DeskMarket::Futures;
     }
-    let exchange = api_exchange_id(exchange);
+    let exchange = crate::data::source_catalog::api_exchange_id(exchange);
     let infos = crate::data::gateway_registry::GatewayRegistry::global().symbol_infos(&exchange);
     if let Some(info) = infos
         .iter()
@@ -392,22 +399,39 @@ fn pane_source_state(
 /// the pane ends up on. Shared by the `Exchange` and `Source` sections, so picking a
 /// venue means the same thing whichever section it was picked from.
 fn venue_market_selection(
+    source: Option<&crate::data::source_catalog::MarketSourceId>,
     exchange: &str,
     current_market: crate::data::trade_store::DeskMarket,
     current_symbol: String,
 ) -> (crate::data::trade_store::DeskMarket, String) {
     use crate::data::trade_store::DeskMarket;
-    let market_type = if DeskMarket::desk_markets_for(exchange).contains(&current_market) {
+    let offered = crate::data::source_catalog::products_for(
+        source,
+        exchange,
+        crate::data::products::ModuleKind::Chart,
+    );
+    let market_type = if offered.is_empty() {
+        if DeskMarket::desk_markets_for(exchange).contains(&current_market) {
+            current_market
+        } else {
+            DeskMarket::default_for_exchange(exchange)
+        }
+    } else if offered
+        .iter()
+        .any(|option| option.value == current_market.as_str())
+    {
         current_market
     } else {
-        DeskMarket::default_for_exchange(exchange)
+        DeskMarket::from_str(&offered[0].value)
     };
     // Never borrow another product's symbol: when this product has none the pane keeps
     // its symbol and the desk reports the empty state.
-    let symbol = symbol_choices_for_market(exchange, market_type, &current_symbol)
-        .into_iter()
-        .next()
-        .unwrap_or(current_symbol);
+    let symbol =
+        crate::data::source_catalog::symbols_for(source, exchange, market_type, &current_symbol)
+            .into_iter()
+            .next()
+            .map(|option| option.value)
+            .unwrap_or(current_symbol);
     (market_type, symbol)
 }
 
@@ -418,13 +442,15 @@ fn venue_market_selection(
 /// feed and simply spells its pair through the new venue.
 fn update_exchange_config(
     pane_id: String,
+    source: Option<crate::data::source_catalog::MarketSourceId>,
     exchange: String,
     current_market: crate::data::trade_store::DeskMarket,
     current_symbol: String,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (market_type, symbol) = venue_market_selection(&exchange, current_market, current_symbol);
+    let (market_type, symbol) =
+        venue_market_selection(source.as_ref(), &exchange, current_market, current_symbol);
     let mut config = serde_json::Map::new();
     config.insert("exchange".to_string(), serde_json::Value::String(exchange));
     config.insert("symbol".to_string(), serde_json::Value::String(symbol));
@@ -437,19 +463,25 @@ fn update_exchange_config(
 
 /// Apply a source selection from the pane settings popup's `Source` section.
 ///
-/// The source is the provider (`ccxt`) or a declared feed, and that is all it writes: the
-/// venue stays in `exchange`, because a feed still spells the pair through it
-/// ([`crate::data::feed_sources::FeedSpec`]) and the product family still classifies the
-/// pane.
+/// The source is the provider (`ccxt`) or a declared feed. Writing it is not one key: a
+/// feed publishes its own universe, so the pane's `exchange`/`market_type`/`symbol`/
+/// `interval` are reconciled through [`crate::data::pane_config::reconcile_source`] — the
+/// same pure rule the Agent path uses — and only when a value the new source cannot serve
+/// has to move. The sentences describing the adjustment are the ones the section already
+/// showed on the row before the click, so nothing is written silently.
 fn update_source_config(
     pane_id: String,
     source: crate::data::source_catalog::MarketSourceId,
+    module: crate::data::products::ModuleKind,
+    config: &serde_json::Map<String, serde_json::Value>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mut config = serde_json::Map::new();
-    crate::data::pane_config::set_source(&mut config, &source);
-    update_pane_config_map(pane_id, config, window, cx);
+    let mut patch = serde_json::Map::new();
+    crate::data::pane_config::set_source(&mut patch, &source);
+    let change = crate::data::pane_config::reconcile_source(config, &source, module);
+    patch.extend(change.config);
+    update_pane_config_map(pane_id, patch, window, cx);
 }
 
 fn timezone_choices() -> &'static [(&'static str, &'static str)] {
@@ -585,25 +617,51 @@ fn menu_module_type_section(mut menu: PopupMenu, pane_id: &str, current_type: &s
 /// Futures`), never with the raw adapter id (`BINANCEUSDM`), so the venue reads the same
 /// here, in the pane title and in the trade desk.
 fn menu_exchange_section(mut menu: PopupMenu, ctx: &PaneSettingsContext) -> PopupMenu {
+    let options = crate::data::source_catalog::exchanges_for(ctx.source.as_ref());
     menu = menu.separator().label("Exchange");
-    for venue in crate::data::source_catalog::venues() {
-        let pane_id = ctx.pane_id.clone();
-        let selected = ctx.exchange.eq_ignore_ascii_case(&venue.id);
-        let current_symbol = ctx.symbol.clone();
-        let current_market = ctx.market_type;
+    for option in &options {
+        let selected = ctx.exchange.eq_ignore_ascii_case(&option.value);
+        let item = gpui_component::menu::PopupMenuItem::new(option.label.clone())
+            .checked(selected)
+            // A feed that names its venue decides it: the row is shown so the decision is
+            // visible, and disabled because there is nothing to choose.
+            .disabled(option.is_fixed());
+        menu = menu.item(if option.is_fixed() {
+            item
+        } else {
+            let pane_id = ctx.pane_id.clone();
+            let source = ctx.source.clone();
+            let venue = option.value.clone();
+            let current_symbol = ctx.symbol.clone();
+            let current_market = ctx.market_type;
+            item.on_click(move |_event, window, cx| {
+                update_exchange_config(
+                    pane_id.clone(),
+                    source.clone(),
+                    venue.clone(),
+                    current_market,
+                    current_symbol.clone(),
+                    window,
+                    cx,
+                );
+            })
+        });
+    }
+    menu_fixed_note(menu, &options)
+}
+
+/// A read-only line naming the feed that fixed the section above it.
+///
+/// One sentence per section, not per row: when every row is a source decision the menu is
+/// a statement, and a one-item list that looked selectable would hide that.
+fn menu_fixed_note(
+    mut menu: PopupMenu,
+    options: &[crate::data::source_catalog::FieldOption],
+) -> PopupMenu {
+    if let Some(feed) = options.iter().find_map(|option| option.fixed_by.clone()) {
         menu = menu.item(
-            gpui_component::menu::PopupMenuItem::new(venue.label.clone())
-                .checked(selected)
-                .on_click(move |_event, window, cx| {
-                    update_exchange_config(
-                        pane_id.clone(),
-                        venue.id.clone(),
-                        current_market,
-                        current_symbol.clone(),
-                        window,
-                        cx,
-                    );
-                }),
+            gpui_component::menu::PopupMenuItem::new(format!("Fixed by feed `{feed}`"))
+                .disabled(true),
         );
     }
     menu
@@ -617,73 +675,79 @@ fn menu_exchange_section(mut menu: PopupMenu, ctx: &PaneSettingsContext) -> Popu
 /// section. Selecting one writes the persisted `market_type` key.
 fn menu_product_type_section(
     mut menu: PopupMenu,
-    pane_id: &str,
-    exchange: &str,
+    ctx: &PaneSettingsContext,
     module: crate::data::products::ModuleKind,
-    current_market: crate::data::trade_store::DeskMarket,
 ) -> PopupMenu {
-    let entries = crate::data::product_menu::product_entries(exchange, module);
-    if entries.is_empty() {
+    let options =
+        crate::data::source_catalog::products_for(ctx.source.as_ref(), &ctx.exchange, module);
+    if options.is_empty() {
         return menu;
     }
     menu = menu.separator().label("Type");
-    for entry in entries {
-        let pane_id = pane_id.to_string();
-        let selected = entry.market == current_market;
-        let value = entry.market.as_str().to_string();
-        menu = menu.item(
-            gpui_component::menu::PopupMenuItem::new(entry.label)
-                .checked(selected)
-                .on_click(move |_event, window, cx| {
-                    update_pane_config(
-                        pane_id.clone(),
-                        "market_type",
-                        serde_json::Value::String(value.clone()),
-                        window,
-                        cx,
-                    );
-                }),
-        );
+    for option in &options {
+        let selected = ctx.market_type.as_str() == option.value;
+        let item = gpui_component::menu::PopupMenuItem::new(option.label.clone())
+            .checked(selected)
+            .disabled(option.is_fixed());
+        menu = menu.item(if option.is_fixed() {
+            item
+        } else {
+            let pane_id = ctx.pane_id.clone();
+            let value = option.value.clone();
+            item.on_click(move |_event, window, cx| {
+                update_pane_config(
+                    pane_id.clone(),
+                    "market_type",
+                    serde_json::Value::String(value.clone()),
+                    window,
+                    cx,
+                );
+            })
+        });
     }
-    menu
+    menu_fixed_note(menu, &options)
 }
 
 /// `Symbol`: the instrument, already filtered by the caller's market selection.
 ///
 /// An empty list is shown as an empty list: the venue has no symbol in the
 /// pane's product, and offering another product's symbols would be a lie.
-fn menu_symbol_section(
-    mut menu: PopupMenu,
-    pane_id: &str,
-    current_symbol: &str,
-    symbols: Vec<String>,
-) -> PopupMenu {
+fn menu_symbol_section(mut menu: PopupMenu, ctx: &PaneSettingsContext) -> PopupMenu {
+    let options = crate::data::source_catalog::symbols_for(
+        ctx.source.as_ref(),
+        &ctx.exchange,
+        ctx.market_type,
+        &ctx.symbol,
+    );
     menu = menu.label("Symbol");
-    if symbols.is_empty() {
+    if options.is_empty() {
         menu = menu.item(
             gpui_component::menu::PopupMenuItem::new("No symbol in this product").disabled(true),
         );
         return menu;
     }
-    for symbol in symbols {
-        let pane_id = pane_id.to_string();
-        let selected = current_symbol == symbol;
-        let value = symbol.clone();
-        menu = menu.item(
-            gpui_component::menu::PopupMenuItem::new(symbol.clone())
-                .checked(selected)
-                .on_click(move |_event, window, cx| {
-                    update_pane_config(
-                        pane_id.clone(),
-                        "symbol",
-                        serde_json::Value::String(value.clone()),
-                        window,
-                        cx,
-                    );
-                }),
-        );
+    for option in &options {
+        let selected = ctx.symbol.eq_ignore_ascii_case(&option.value);
+        let item = gpui_component::menu::PopupMenuItem::new(option.label.clone())
+            .checked(selected)
+            .disabled(option.is_fixed());
+        menu = menu.item(if option.is_fixed() {
+            item
+        } else {
+            let pane_id = ctx.pane_id.clone();
+            let value = option.value.clone();
+            item.on_click(move |_event, window, cx| {
+                update_pane_config(
+                    pane_id.clone(),
+                    "symbol",
+                    serde_json::Value::String(value.clone()),
+                    window,
+                    cx,
+                );
+            })
+        });
     }
-    menu
+    menu_fixed_note(menu, &options)
 }
 
 /// `Chart Type`: the candle rendering, for chart panes only.
@@ -731,6 +795,8 @@ struct PaneSettingsContext {
     source_note: Option<String>,
     /// The venue whose vocabulary the pane reads.
     exchange: String,
+    /// The pane's whole saved config, which a source change has to reconcile.
+    config: serde_json::Map<String, serde_json::Value>,
     /// The resolved product family.
     market_type: crate::data::trade_store::DeskMarket,
     symbol: String,
@@ -782,22 +848,11 @@ fn pane_settings_menu(
             SettingField::Exchange => menu_exchange_section(menu, ctx),
             SettingField::Product => {
                 match crate::data::products::ModuleKind::from_pane_type(&ctx.module_type) {
-                    Some(module) => menu_product_type_section(
-                        menu,
-                        &ctx.pane_id,
-                        &ctx.exchange,
-                        module,
-                        ctx.market_type,
-                    ),
+                    Some(module) => menu_product_type_section(menu, ctx, module),
                     None => menu,
                 }
             }
-            SettingField::Symbol => menu_symbol_section(
-                menu,
-                &ctx.pane_id,
-                &ctx.symbol,
-                symbol_choices_for_market(&ctx.exchange, ctx.market_type, &ctx.symbol),
-            ),
+            SettingField::Symbol => menu_symbol_section(menu, ctx),
             SettingField::Timeframe => menu_timeframe_section(menu, ctx),
             SettingField::ChartType => {
                 menu_candle_type_section(menu, &ctx.pane_id, &ctx.chart_type)
@@ -827,18 +882,48 @@ fn menu_source_section(
     use crate::data::source_catalog;
 
     menu = menu.separator().label("Source");
+    let module = crate::data::products::ModuleKind::from_pane_type(&ctx.module_type);
     for entry in source_catalog::sources() {
+        let checked = ctx.source.as_ref() == Some(&entry.id);
         let (label, unusable) = source_row(&entry, required);
+        // A feed publishes its own universe, so choosing one may carry the pane's venue,
+        // product, symbol or interval with it. The row says which, before the click: the
+        // reconciliation is the same pure function the click then applies, so the note is
+        // a statement of what will happen rather than an advertisement.
+        let label = match module {
+            Some(module) if !checked && !unusable => {
+                let change =
+                    crate::data::pane_config::reconcile_source(&ctx.config, &entry.id, module);
+                if change.is_unchanged() {
+                    label
+                } else {
+                    format!("{label} · sets {}", change.notes.join(", "))
+                }
+            }
+            _ => label,
+        };
         let item = gpui_component::menu::PopupMenuItem::new(label)
-            .checked(ctx.source.as_ref() == Some(&entry.id))
+            .checked(checked)
             .disabled(unusable);
         menu = menu.item(if unusable {
             item
         } else {
             let pane_id = ctx.pane_id.clone();
             let source = entry.id.clone();
+            let click_module = module;
+            let config = ctx.config.clone();
             item.on_click(move |_event, window, cx| {
-                update_source_config(pane_id.clone(), source.clone(), window, cx);
+                let Some(click_module) = click_module else {
+                    return;
+                };
+                update_source_config(
+                    pane_id.clone(),
+                    source.clone(),
+                    click_module,
+                    &config,
+                    window,
+                    cx,
+                );
             })
         });
     }
@@ -891,7 +976,7 @@ fn source_row(
 /// `interval` and `timeframe` ([`crate::data::pane_config::set_timeframe`]), so the file
 /// never says two different things.
 fn menu_timeframe_section(mut menu: PopupMenu, ctx: &PaneSettingsContext) -> PopupMenu {
-    let Some(timeframes) = crate::data::source_catalog::timeframes(ctx.source.as_ref()) else {
+    let Some(timeframes) = crate::data::source_catalog::timeframes_for(ctx.source.as_ref()) else {
         return menu;
     };
     menu = menu.separator().label("Timeframe");
@@ -998,95 +1083,6 @@ fn menu_agent_conversations_section(
         }
     }
     menu
-}
-
-/// Normalize an exchange id to the spelling the `api-service` / CCXT
-/// endpoints expect. Gate.io was renamed to Gate in CCXT, so the legacy
-/// `gateio` id (still present in older saved layouts) must be sent as `gate`.
-pub(crate) fn api_exchange_id(exchange: &str) -> String {
-    let ex = exchange.trim().to_lowercase();
-    match ex.as_str() {
-        "gateio" => "gate".to_string(),
-        _ => ex,
-    }
-}
-
-/// Pairs a pane can pick before its venue's catalogue has loaded.
-///
-/// The symbol catalogue is process-cached and never persisted
-/// ([`crate::data::gateway_registry::GatewayRegistry::symbols_loaded`]), so a cold start,
-/// Guest Mode with no reachable catalogue, or an offline launch has none at all. Without
-/// a fallback the `Symbol` section of the primary module would read "No symbol in this
-/// product" on first launch and the user could not set a symbol. The list is spot-major
-/// because most panes are spot; every entry is filtered through
-/// [`crate::data::trade_store::symbol_fits_market`], so a futures pane is never offered a
-/// pair its product does not trade. This is the only copy of the list.
-const BOOTSTRAP_SYMBOLS: &[&str] = &[
-    "BTC/USDT",
-    "ETH/USDT",
-    "SOL/USDT",
-    "BNB/USDT",
-    "XRP/USDT",
-    "DOGE/USDT",
-    "ADA/USDT",
-];
-
-/// Symbols of `exchange` that belong to `market_type`.
-///
-/// Two states, deliberately distinguished:
-///
-/// - **Catalogue not loaded yet** — a cold start, Guest Mode with no reachable catalogue,
-///   or offline. The pane's current symbol comes first, then [`BOOTSTRAP_SYMBOLS`], both
-///   filtered by product class, so the pane stays configurable.
-/// - **Catalogue loaded** — the venue answered, and its list is the truth. An empty
-///   result is then honest (the venue has no instrument in that product) and is never
-///   padded with another product's symbols.
-///
-/// Filtering is [`crate::data::trade_store::symbols_for_market`] /
-/// [`crate::data::trade_store::symbol_fits_market`], the rule the trade desk applies, so
-/// the menu cannot offer a futures symbol to a spot pane.
-fn symbol_choices_for_market(
-    exchange: &str,
-    market_type: crate::data::trade_store::DeskMarket,
-    current_symbol: &str,
-) -> Vec<String> {
-    let exchange = api_exchange_id(exchange);
-    let registry = crate::data::gateway_registry::GatewayRegistry::global();
-    let loaded = registry.symbols_loaded(&exchange);
-    let infos = registry.symbol_infos(&exchange);
-    symbol_choices(&exchange, market_type, current_symbol, loaded, &infos)
-}
-
-/// [`symbol_choices_for_market`]'s rule, over an explicit catalogue state.
-///
-/// Split out so both branches are unit tests rather than claims: the registry is
-/// process-wide and cannot be put into a "loaded but empty" state from a test.
-fn symbol_choices(
-    exchange: &str,
-    market_type: crate::data::trade_store::DeskMarket,
-    current_symbol: &str,
-    loaded: bool,
-    infos: &[SymbolInfo],
-) -> Vec<String> {
-    if loaded {
-        return crate::data::trade_store::symbols_for_market(exchange, market_type, infos);
-    }
-    let mut choices: Vec<String> = Vec::new();
-    let current = current_symbol.trim();
-    if !current.is_empty()
-        && crate::data::trade_store::symbol_fits_market(exchange, market_type, current)
-    {
-        choices.push(current.to_string());
-    }
-    for symbol in BOOTSTRAP_SYMBOLS {
-        if choices.iter().any(|offered| offered == symbol) {
-            continue;
-        }
-        if crate::data::trade_store::symbol_fits_market(exchange, market_type, symbol) {
-            choices.push((*symbol).to_string());
-        }
-    }
-    choices
 }
 
 /// Title-bar text for a pane module.
@@ -1778,11 +1774,21 @@ impl PaneGridRenderer {
                 // sentence saying so.
                 let pane_source = pane_source_state(config_map);
                 let source_note = pane_source.note.clone();
+                // Two gates, one sentence each: the source does not declare the channel
+                // this module reads, or the pane names an instrument the source does not
+                // carry. Either way the pane says so instead of showing another
+                // instrument's data.
                 let unavailable: Option<gpui::AnyElement> =
                     crate::data::source_catalog::unavailable_reason(
                         &pane_source.effective,
                         crate::data::module_settings::required_channels(module_type),
                     )
+                    .or_else(|| {
+                        crate::data::source_catalog::outside_universe_reason(
+                            Some(&pane_source.effective),
+                            &config_str(config_map, "symbol", ""),
+                        )
+                    })
                     .map(|reason| {
                         div()
                             .size_full()
@@ -2344,6 +2350,7 @@ impl PaneGridRenderer {
                                                     source: Some(pane_source.effective.clone()),
                                                     source_note: source_note.clone(),
                                                     exchange: current_exchange.clone(),
+                                                    config: config_map.cloned().unwrap_or_default(),
                                                     market_type: current_market_type,
                                                     symbol: current_symbol.clone(),
                                                     timeframe: config_str(
@@ -2448,7 +2455,7 @@ impl PaneGridRenderer {
                                 "chart" => {
                                     let config = data.config.as_object();
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
-                                    let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
+                                    let exchange = crate::data::source_catalog::api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     // Older FinTer layouts used `timeframe`; web layouts use `interval`.
                                     let timeframe = config_str(config, "interval", &config_str(config, "timeframe", "1m"));
@@ -2457,6 +2464,12 @@ impl PaneGridRenderer {
                                     // the process preference exactly as it did before sources existed.
                                     let source = pane_source_state(config);
                                     let source_id = source.effective.as_str();
+                                    // What the header says: the venue the data actually
+                                    // comes from, which a feed may declare itself.
+                                    let venue = crate::data::source_catalog::effective_exchange(
+                                        Some(&source.effective),
+                                        &exchange,
+                                    );
                                     let market_type =
                                         resolve_market_type(config, &exchange, &symbol, module_type);
 
@@ -2500,7 +2513,7 @@ impl PaneGridRenderer {
                                                 let rx = bridge.subscribe_ohlcv();
                                                 let tick_rx = bridge.subscribe();
                                                 let feed = crate::data::candle_feed::CandleFeed::new(rx, Some(tick_rx), Some(timeframe.clone()));
-                                                let title = format!("{} {}", crate::data::products::exchange_display_name(&exchange), symbol);
+                                                let title = format!("{} {}", crate::data::products::exchange_display_name(&venue), symbol);
                                                 let tf = timeframe.clone();
 
                                                 let bc = bridge_config_clone.clone();
@@ -2613,7 +2626,7 @@ impl PaneGridRenderer {
                                 "ticker" => {
                                     let config = data.config.as_object();
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
-                                    let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
+                                    let exchange = crate::data::source_catalog::api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let source = pane_source_state(config);
                                     let source_id = source.effective.as_str();
@@ -2655,11 +2668,17 @@ impl PaneGridRenderer {
                                 "orderbook" => {
                                     let config = data.config.as_object();
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
-                                    let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
+                                    let exchange = crate::data::source_catalog::api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let limit = config_usize(config, "limit", 20);
                                     let source = pane_source_state(config);
                                     let source_id = source.effective.as_str();
+                                    // What the header says: the venue the data actually
+                                    // comes from, which a feed may declare itself.
+                                    let venue = crate::data::source_catalog::effective_exchange(
+                                        Some(&source.effective),
+                                        &exchange,
+                                    );
                                     let market_type =
                                         resolve_market_type(config, &exchange, &symbol, module_type);
 
@@ -2681,7 +2700,7 @@ impl PaneGridRenderer {
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::orderbook_feed::OrderBookFeed::new(bridge.subscribe_orderbook());
-                                                let title = format!("{} {}", crate::data::products::exchange_display_name(&exchange), symbol);
+                                                let title = format!("{} {}", crate::data::products::exchange_display_name(&venue), symbol);
                                                 let panel = cx.new(|cx| {
                                                     let mut p = crate::components::ui::orderbook_panel::OrderBookPanel::new(feed, title, cx);
                                                     p.set_size(content_w, content_h);
@@ -2733,10 +2752,16 @@ impl PaneGridRenderer {
                                 "trades" | "tape" => {
                                     let config = data.config.as_object();
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
-                                    let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
+                                    let exchange = crate::data::source_catalog::api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let source = pane_source_state(config);
                                     let source_id = source.effective.as_str();
+                                    // What the header says: the venue the data actually
+                                    // comes from, which a feed may declare itself.
+                                    let venue = crate::data::source_catalog::effective_exchange(
+                                        Some(&source.effective),
+                                        &exchange,
+                                    );
                                     let market_type =
                                         resolve_market_type(config, &exchange, &symbol, module_type);
                                     let mut tape_map = self.tape_views.borrow_mut();
@@ -2757,7 +2782,7 @@ impl PaneGridRenderer {
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::feed::TickFeed::new(bridge.subscribe_trades());
-                                                let title = format!("{} {} Trades", crate::data::products::exchange_display_name(&exchange), symbol);
+                                                let title = format!("{} {} Trades", crate::data::products::exchange_display_name(&venue), symbol);
                                                 let sound_alerts = self.sound_alerts_enabled;
                                                 let panel = cx.new(|cx| {
                                                     let mut p = crate::components::ui::tape_panel::TapePanel::new(feed, title, cx);
@@ -2808,11 +2833,15 @@ impl PaneGridRenderer {
                                 "execution" | "tradedesk" => {
                                     let config = data.config.as_object();
                                     // Send the CCXT/api-service id (e.g. `gate`, not `gateio`).
-                                    let exchange = api_exchange_id(&config_str(config, "exchange", "binance"));
+                                    let exchange = crate::data::source_catalog::api_exchange_id(&config_str(config, "exchange", "binance"));
                                     let symbol = config_str(config, "symbol", "BTC/USDT");
                                     let live_mode = config_bool(config, "live_mode", true);
                                     let source = pane_source_state(config);
                                     let source_id = source.effective.as_str();
+                                    let venue = crate::data::source_catalog::effective_exchange(
+                                        Some(&source.effective),
+                                        &exchange,
+                                    );
                                     let (market_type, market_fallback) =
                                         resolve_market(config, &exchange, &symbol, module_type);
                                     // The desk names the product it actually trades, so a
@@ -2851,7 +2880,7 @@ impl PaneGridRenderer {
                                         match crate::data::bridge::Bridge::start(bridge_config) {
                                             Ok(bridge) => {
                                                 let feed = crate::data::feed::TickFeed::new(bridge.subscribe());
-                                                let title = format!("{} {} · Trade Desk", crate::data::products::exchange_display_name(&exchange), symbol);
+                                                let title = format!("{} {} · Trade Desk", crate::data::products::exchange_display_name(&venue), symbol);
                                                 let panel = cx.new(|cx| {
                                                     let mut p = crate::components::ui::execution_panel::ExecutionPanel::new(feed, title, symbol.clone(), cx);
                                                     p.set_size(content_w, content_h);
@@ -3368,8 +3397,8 @@ mod tests {
     // Import explicitly rather than `use super::*`: the parent pulls in
     // `gpui::test`, which would shadow the built-in `#[test]` attribute.
     use super::{
-        BOOTSTRAP_SYMBOLS, PrecisionInfo, SymbolInfo, chart_precision_from_infos, module_title,
-        pane_source_of, resolve_market, source_row, symbol_choices,
+        PrecisionInfo, SymbolInfo, chart_precision_from_infos, module_title, pane_source_of,
+        resolve_market, source_row,
     };
 
     /// The bridge source a saved pane config resolves to, read exactly like the panes
@@ -3683,6 +3712,47 @@ mod tests {
             !popup.contains("\"binance\""),
             "the Source section must not carry a hardcoded venue list"
         );
+
+        // Every field asks the source catalog for its options; none of them reads a
+        // catalog or a venue table itself. One accessor per field, so no per-source rule
+        // can live in the renderer — and a feed that publishes its own venue, product or
+        // symbol list reaches the menu through that accessor alone.
+        let sections = [
+            ("fn menu_exchange_section", "source_catalog::exchanges_for"),
+            (
+                "fn menu_product_type_section",
+                "source_catalog::products_for",
+            ),
+            ("fn menu_symbol_section", "source_catalog::symbols_for"),
+            (
+                "fn menu_timeframe_section",
+                "source_catalog::timeframes_for",
+            ),
+            ("fn menu_source_section", "source_catalog::sources"),
+        ];
+        let mut popup_with_sections = popup.to_string();
+        for (builder, accessor) in sections {
+            let section = source_of(builder);
+            assert!(
+                section.contains(accessor),
+                "{builder} must read `{accessor}`"
+            );
+            popup_with_sections.push_str(section);
+        }
+
+        // The old per-field reads are gone: a venue list, a product menu or a symbol
+        // helper called straight from a section would bypass the source's universe.
+        for bypass in [
+            "source_catalog::venues(",
+            "product_menu::product_entries",
+            "symbol_choices_for_market",
+            "symbol_choices(",
+        ] {
+            assert!(
+                !popup_with_sections.contains(bypass),
+                "the popup must not call `{bypass}` directly"
+            );
+        }
     }
 
     /// Requirement: the chart toolbar and the pane Timeframe section offer one
@@ -3746,79 +3816,6 @@ mod tests {
         // Nothing saved at all: the provider, same as an empty config.
         assert_eq!(pane_source_of(None), None);
         assert_eq!(market_source_of(None), MarketSource::Local);
-    }
-
-    /// Requirement: the `Symbol` section works before a venue's catalogue has loaded.
-    ///
-    /// The catalogue is process-cached and never persisted, so a cold start, Guest Mode
-    /// with no reachable catalogue or an offline launch has none. The pane's own symbol
-    /// comes first, then the bootstrap list, and both are filtered by product class — a
-    /// spot pane is never offered a perpetual. A catalogue that *has* loaded stays the
-    /// truth: an empty one keeps the honest "No symbol in this product".
-    #[test]
-    fn the_symbol_section_survives_an_unloaded_catalogue() {
-        use crate::data::models::SymbolInfo;
-        use crate::data::trade_store::DeskMarket;
-
-        // Not loaded: the pane's own pair first, then the bootstrap list.
-        let unloaded = symbol_choices("binance", DeskMarket::Spot, "ETH/BTC", false, &[]);
-        assert_eq!(unloaded.first().map(String::as_str), Some("ETH/BTC"));
-        assert!(unloaded.contains(&"BTC/USDT".to_string()), "{unloaded:?}");
-        assert_eq!(
-            unloaded.len(),
-            1 + BOOTSTRAP_SYMBOLS.len(),
-            "every bootstrap pair fits a spot pane: {unloaded:?}"
-        );
-        // The current symbol is never offered twice.
-        let current_is_bootstrap =
-            symbol_choices("binance", DeskMarket::Spot, "BTC/USDT", false, &[]);
-        assert_eq!(current_is_bootstrap.len(), BOOTSTRAP_SYMBOLS.len());
-        assert_eq!(
-            current_is_bootstrap.first().map(String::as_str),
-            Some("BTC/USDT")
-        );
-        assert_eq!(
-            current_is_bootstrap
-                .iter()
-                .filter(|s| *s == "BTC/USDT")
-                .count(),
-            1
-        );
-
-        // The product class is honoured: a spot-only pair is not offered to a futures
-        // pane, so a derivatives desk shows nothing rather than the wrong instrument.
-        assert!(
-            symbol_choices("binance", DeskMarket::Futures, "BTC/USDT", false, &[]).is_empty(),
-            "a spot pair must never be offered to a futures pane on a spot venue"
-        );
-        // On a derivative venue every plain pair *is* a futures instrument, so the
-        // pane's own symbol leads the same list.
-        let futures_venue =
-            symbol_choices("binanceusdm", DeskMarket::Futures, "BTC/USDT", false, &[]);
-        assert_eq!(futures_venue.first().map(String::as_str), Some("BTC/USDT"));
-        assert_eq!(futures_venue.len(), BOOTSTRAP_SYMBOLS.len());
-        // A derivative-shaped current pair is dropped from a spot pane's list, which
-        // keeps the spot bootstrap instead of offering the wrong instrument.
-        let spot_pane = symbol_choices("binance", DeskMarket::Spot, "BTC/USDT:USDT", false, &[]);
-        assert!(
-            !spot_pane.contains(&"BTC/USDT:USDT".to_string()),
-            "a perpetual is not a spot instrument: {spot_pane:?}"
-        );
-        assert_eq!(spot_pane, BOOTSTRAP_SYMBOLS);
-
-        // Loaded but empty: the venue answered and has nothing in this product. That is
-        // the honest empty state, and the bootstrap must not paper over it.
-        assert!(symbol_choices("binance", DeskMarket::Spot, "BTC/USDT", true, &[]).is_empty());
-
-        // Loaded: the catalogue is the list, whatever the pane was showing.
-        let infos = [
-            SymbolInfo::from_symbol("ETH/USDT"),
-            SymbolInfo::from_symbol("BTC/USDT"),
-        ];
-        assert_eq!(
-            symbol_choices("binance", DeskMarket::Spot, "SOL/USDT", true, &infos),
-            vec!["ETH/USDT".to_string(), "BTC/USDT".to_string()]
-        );
     }
 
     /// Requirement: the picker and the pane agree about a source that cannot

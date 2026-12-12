@@ -4,6 +4,54 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Every pane field follows the source, and a feed can publish its own universe
+
+The pane popup's `Source` and `Timeframe` sections were source-aware; `Exchange`, `Product`
+and `Symbol` still came from the ccxt/gateway catalog of the pane's `exchange`, so a
+Polygon-equity or Databento-futures feed was offered Binance `BTC/USDT`.
+
+- **A declared feed publishes its universe, in `feeds.json`.** Four optional keys on an entry:
+  `venue` (the venue it serves), `product` (the family it carries, in the catalog's own
+  `spot`/`swap`/`future` vocabulary), `symbols` (the instruments it answers for) and
+  `asset_class` (for a non-crypto vendor, so the popup can say `Equity · Spot`). `timeframe`
+  already existed and is now the feed's interval vocabulary. **Absent keys keep today's
+  behaviour exactly** — the pane's `exchange` is the identity, the venue's matrix picks the
+  product, the venue's catalog picks the symbol — so nothing needs migrating. Validation
+  follows the file's style: an unknown product, an unusable venue id, an empty symbol or a
+  symbol declared twice refuses *that entry* with a reason and leaves the rest of the file
+  alone; unknown keys still round-trip untouched.
+- **One option provider per field.** `source_catalog` is now the only thing a section asks:
+  `exchanges_for(source)`, `products_for(source, exchange, module)`,
+  `symbols_for(source, exchange, product, current)` and `timeframes_for(source)`. The
+  provider answers with the build's venues, the venue's product matrix and the catalogue
+  (plus the not-yet-loaded bootstrap, so Guest Mode and a cold start stay configurable); a
+  feed answers with what it declares, and falls back to the venue when it declares nothing.
+  A feed that pins a field to exactly one value renders it **checked and disabled**, with a
+  `Fixed by feed …` line, so a source decision is visible as one.
+- **Changing the source reconciles the config.** `pane_config::reconcile_source` is a pure
+  rule shared by the popup and the Agent path: a value the new source can serve is left
+  alone; one it cannot is replaced by the feed's venue, then its product, then its first
+  symbol, then its first `timeframe` key. The `Source` row says what will be adjusted before
+  the click (`Desk · sets venue → databento-glbx, symbol → ES/USD`), so nothing is written
+  silently, and the pane's unknown keys are never touched.
+- **The runtime honours the declared venue.** `FeedSpec::venue_for(pane_exchange)` is the one
+  accessor: `{exchange}` in `symbol` and `rest` templates, product inference for a pane with
+  no saved `market_type`, and the pane header all read it. A feed that names
+  `databento-glbx` is no longer described as Binance.
+- **An honest empty state.** A pane whose symbol is not in its feed's list renders
+  "Feed `…` does not carry `BTC/USDT`; it serves `ES/USD`, `NQ/USD`." instead of another
+  instrument's prices.
+- **The add-feed form** gains Venue (text), Product (chips: Any/spot/swap/future) and Symbols
+  (comma or space separated) on the Custom preset's Advanced disclosure. `asset_class` stays
+  file-only; a vendor preset writes none of the four.
+
+Not verified on screen: no build was displayed. Worth a click-through: a feed with `venue`,
+`product` and `symbols` set — the three sections pinned and disabled with their
+`Fixed by feed` line; switching a Binance chart onto it — the row previewing the adjustment
+and the pane landing on the feed's venue, family, first symbol and first interval; a pane
+whose symbol is outside the list — the empty state naming the feed; and a feed with none of
+the keys, which must look exactly as it did before.
+
 ## Source is a provider (`ccxt`), and there is no app-wide switch
 
 Two corrections to the pane-source model shipped in the previous entry. The source vocabulary
