@@ -1014,8 +1014,8 @@ pub(crate) async fn fetch_history(
 ) -> anyhow::Result<Vec<OhlcvCandle>> {
     let Some(template) = spec.rest.ohlcv.as_deref() else {
         anyhow::bail!(
-            "feed {} has no ohlcv history endpoint — configure rest.ohlcv or use \
-             FINTER_MARKET_SOURCE=local",
+            "feed {} has no ohlcv history endpoint — configure rest.ohlcv, or pick the \
+             ccxt source for this pane",
             spec.id
         );
     };
@@ -1042,8 +1042,8 @@ pub(crate) async fn fetch_history(
 pub(crate) async fn fetch_ticker(spec: &FeedSpec, config: &BridgeConfig) -> Option<UnifiedTick> {
     let Some(template) = spec.rest.ticker.as_deref() else {
         warn!(
-            "feed {} has no rest.ticker endpoint — configure rest.ticker or use \
-             FINTER_MARKET_SOURCE=local",
+            "feed {} has no rest.ticker endpoint — configure rest.ticker, or pick the ccxt \
+             source for this pane",
             spec.id
         );
         return None;
@@ -1075,9 +1075,8 @@ mod tests {
     fn config() -> BridgeConfig {
         let mut config = BridgeConfig::default_dev("binance", "BTC/USDT");
         // Pin every fixture to the venue route: these tests decode and publish frames
-        // and never dispatch on the source, so pinning only keeps them independent of
-        // whatever `FINTER_MARKET_SOURCE` (or another test) left in the process-wide
-        // preference.
+        // and never dispatch on the source, so pinning keeps them independent of any
+        // feed a layout in another test might name.
         config.source = crate::data::local_market::MarketSource::Local;
         config
     }

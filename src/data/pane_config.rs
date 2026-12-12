@@ -36,13 +36,13 @@ pub fn validate_source(config: &Map<String, Value>) -> Result<Option<MarketSourc
     };
     let Some(raw) = value.as_str() else {
         return Err(format!(
-            "`{}` must be a string like `venue:binance` or `feed:my-feed`.",
+            "`{}` must be a string like `ccxt` or `feed:my-feed`.",
             source_catalog::SOURCE_KEY
         ));
     };
     let Some(source) = MarketSourceId::parse(raw) else {
         return Err(format!(
-            "`{raw}` is not a source id; use `venue:<adapter_id>` or `feed:<feed_id>`."
+            "`{raw}` is not a source id; use `ccxt` or `feed:<feed_id>`."
         ));
     };
     if let MarketSourceId::Feed(id) = &source
@@ -96,25 +96,23 @@ fn declared_feeds() -> String {
 
 /// The keys that select `source` for a pane, ready to merge into its config.
 ///
-/// A venue also writes `exchange`: the two are the same thing for a venue, and `exchange`
-/// is the key every reader — including a feed's `vendor_symbol` — still resolves. A feed
-/// writes `source` only, because the exchange it reads through is a separate choice.
+/// One key, on purpose: the source is the provider (`ccxt`) or a declared feed, and the
+/// venue is the separate `exchange` key that names the market. Choosing a source never
+/// touches `exchange`, and choosing a venue never touches `source` — a feed still spells
+/// its symbols through the venue.
 pub fn source_keys(source: &MarketSourceId) -> Map<String, Value> {
     let mut config = Map::new();
     config.insert(
         source_catalog::SOURCE_KEY.to_string(),
         Value::String(source.as_str()),
     );
-    if let MarketSourceId::Venue(venue) = source {
-        config.insert(
-            source_catalog::LEGACY_EXCHANGE_KEY.to_string(),
-            Value::String(venue.clone()),
-        );
-    }
     config
 }
 
-/// Write `source` into `config`, keeping the legacy `exchange` key in sync.
+/// Write `source` into `config`.
+///
+/// This is also what rewrites the legacy `venue:<adapter>` spelling: reading it yields
+/// [`MarketSourceId::Ccxt`] ([`MarketSourceId::parse`]) and writing it stores `ccxt`.
 pub fn set_source(config: &mut Map<String, Value>, source: &MarketSourceId) {
     config.extend(source_keys(source));
 }
@@ -170,8 +168,8 @@ mod tests {
                 Ok(Some(MarketSourceId::feed("desk")))
             );
             assert_eq!(
-                validate_source(&map(json!({"source": "venue:okx"}))),
-                Ok(Some(MarketSourceId::venue("okx")))
+                validate_source(&map(json!({"source": "ccxt"}))),
+                Ok(Some(MarketSourceId::Ccxt))
             );
         });
     }
@@ -206,10 +204,7 @@ mod tests {
             map(json!({"source": 7})),
         ] {
             let error = validate_source(&config).expect_err("an unparseable source is refused");
-            assert!(
-                error.contains("venue:") || error.contains("feed:"),
-                "{error}"
-            );
+            assert!(error.contains("ccxt") || error.contains("feed:"), "{error}");
         }
     }
 
@@ -227,18 +222,22 @@ mod tests {
             assert_eq!(config["symbol"], json!("BTC/USDT"));
 
             // A valid source is left exactly as it was.
-            let mut valid = map(json!({"source": "venue:bybit"}));
+            let mut valid = map(json!({"source": "ccxt"}));
             assert_eq!(retain_valid_source(&mut valid), None);
-            assert_eq!(valid["source"], json!("venue:bybit"));
+            assert_eq!(valid["source"], json!("ccxt"));
         });
     }
 
     #[test]
-    fn selecting_a_venue_writes_the_legacy_exchange_too() {
+    fn selecting_the_provider_leaves_the_market_untouched() {
         let mut config = map(json!({"exchange": "binance", "symbol": "BTC/USDT"}));
-        set_source(&mut config, &MarketSourceId::venue("okx"));
-        assert_eq!(config["source"], json!("venue:okx"));
-        assert_eq!(config["exchange"], json!("okx"));
+        set_source(&mut config, &MarketSourceId::ccxt());
+        assert_eq!(config["source"], json!("ccxt"));
+        assert_eq!(
+            config["exchange"],
+            json!("binance"),
+            "the venue is the market's identity, not part of the source"
+        );
         assert_eq!(config["symbol"], json!("BTC/USDT"));
     }
 
@@ -253,6 +252,26 @@ mod tests {
             "a feed is a transport, so the vendor vocabulary keeps its venue"
         );
         assert_eq!(config["market_type"], json!("swap"));
+    }
+
+    /// A layout written by the build that modelled one source per venue is valid as it
+    /// stands, and the next write stores the provider's own spelling.
+    #[test]
+    fn a_legacy_venue_source_is_kept_until_it_is_rewritten() {
+        with_test_feeds_file(|path| {
+            std::fs::write(path, r#"{"feeds":[]}"#).expect("empty feed file");
+            crate::data::feed_sources::reload();
+
+            let mut config = map(json!({"source": "venue:bybit", "exchange": "bybit"}));
+            // Readable: it means the provider, so it is not dropped as unresolvable.
+            assert_eq!(validate_source(&config), Ok(Some(MarketSourceId::Ccxt)));
+            assert_eq!(retain_valid_source(&mut config), None);
+            assert_eq!(config["source"], json!("venue:bybit"), "kept verbatim");
+
+            // Written: the persisted vocabulary is the provider's own.
+            set_source(&mut config, &MarketSourceId::ccxt());
+            assert_eq!(config["source"], json!("ccxt"));
+        });
     }
 
     #[test]

@@ -127,9 +127,10 @@ pub struct BridgeConfig {
     pub orderbook_depth: u32,
     /// Market-data source for this bridge.
     ///
-    /// Defaults to [`MarketSource::Auto`], which is the venue through ccxt (socket
-    /// where this build has one, REST otherwise). `FINTER_MARKET_SOURCE=local` forces
-    /// the venue and `feed:<id>` a declared feed; no value selects a backend relay.
+    /// Defaults to [`MarketSource::Local`], the ccxt provider (socket where this build
+    /// has one, REST otherwise); a pane that names a declared feed sets
+    /// [`MarketSource::Feed`]. There is no process-wide source to fall back on, so the
+    /// caller — always the owning pane — decides ([`crate::data::source_catalog`]).
     pub source: MarketSource,
 }
 
@@ -150,7 +151,7 @@ impl BridgeConfig {
             trade_limit: 100,
             trade_since_current_bar: false,
             orderbook_depth: 20,
-            source: MarketSource::Auto,
+            source: MarketSource::default(),
         }
     }
 
@@ -160,20 +161,11 @@ impl BridgeConfig {
 
     /// Where this bridge's market data comes from.
     ///
-    /// [`MarketSource::Auto`] — the default — is the venue through ccxt, whether or
-    /// not a backend origin is stored: the CoinWatch backend is not a market-data
-    /// source. `feed:<id>` selects a declared feed.
-    ///
-    /// Resolved per request rather than stored, so a pane that outlives a settings
-    /// change follows it on the next poll.
+    /// The pane's own choice: [`MarketSource::Local`] — the default — is the venue
+    /// through ccxt, whether or not a backend origin is stored, because the CoinWatch
+    /// backend is not a market-data source. `feed:<id>` is a declared feed.
     pub fn market_route(&self) -> MarketRoute {
-        match &self.source {
-            // `Auto` is "whatever this process is configured to use": the settings
-            // page can change the source without a restart, and a pane that kept the
-            // default follows the new choice on its next route decision.
-            MarketSource::Auto => local_market::route(),
-            source => source.resolve(),
-        }
+        self.source.resolve()
     }
 
     /// Attach the catalog product family for a resolved execution/pane market.

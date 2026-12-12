@@ -157,12 +157,6 @@ fn finter_timezones() -> Vec<(SharedString, SharedString)> {
 #[derive(Clone)]
 pub struct AppSettings {
     pub server_url: SharedString,
-    /// Where market data comes from: `local` (default) or `feed:<id>`.
-    ///
-    /// Stored so the choice survives a restart, and applied to
-    /// [`crate::data::local_market`] on every commit so it also takes effect *without*
-    /// one. An environment variable still wins, and the page says when it does.
-    pub market_source: SharedString,
     /// Local ccxt transport: `ws` (socket) or `rest` (polling).
     pub market_transport: SharedString,
     pub dark_mode: bool,
@@ -214,7 +208,6 @@ impl Default for AppSettings {
         let agent_config = resolved_agent_config();
         Self {
             server_url: crate::data::client::default_api_url().into(),
-            market_source: MARKET_SOURCE_LOCAL.into(),
             market_transport: MARKET_TRANSPORT_WS.into(),
             dark_mode: false,
             theme: "gruvbox".into(),
@@ -259,7 +252,6 @@ impl AppSettings {
                 .and_then(crate::data::client::normalize_api_origin)
                 .unwrap_or_else(crate::data::client::default_api_url)
                 .into(),
-            market_source: normalise_market_source(data.market_source.as_deref()).into(),
             market_transport: normalise_market_transport(data.market_transport.as_deref()).into(),
             dark_mode: data.dark_mode.as_deref() == Some("dark"),
             theme: data
@@ -317,12 +309,12 @@ impl AppSettings {
     /// are intentionally left untouched.
     pub fn apply_cloud_fields(&mut self, other: &AppSettings) {
         self.server_url = other.server_url.clone();
-        self.market_source = other.market_source.clone();
         self.market_transport = other.market_transport.clone();
-        // The market-data preference is read by the catalog, the empty-state
-        // predicates and every bridge start, so it is pushed here — the one place
-        // settings are committed — instead of requiring a restart.
-        self.apply_market_preference();
+        // The transport preference is read at every bridge start, so it is pushed
+        // here — the one place settings are committed — instead of requiring a
+        // restart. Which *source* a pane uses is the pane's own `source` key; there
+        // is no app-wide market source left to push.
+        self.apply_market_transport();
         self.dark_mode = other.dark_mode;
         self.theme = other.theme.clone();
         self.enable_animations = other.enable_animations;
@@ -342,13 +334,12 @@ impl AppSettings {
         self.default_timezone = other.default_timezone.clone();
     }
 
-    /// Push this editor state's market-data preference into the market layer.
+    /// Push this editor state's transport preference into the market layer.
     ///
     /// Built as a record so the normalisation happens once, in
-    /// [`apply_market_preference_from_record`], however the value got here.
-    pub fn apply_market_preference(&self) {
-        apply_market_preference_from_record(&SettingsData {
-            market_source: Some(self.market_source.to_string()),
+    /// [`apply_market_transport_from_record`], however the value got here.
+    pub fn apply_market_transport(&self) {
+        apply_market_transport_from_record(&SettingsData {
             market_transport: Some(self.market_transport.to_string()),
             ..Default::default()
         });
@@ -357,7 +348,6 @@ impl AppSettings {
     pub fn to_settings_data(&self) -> SettingsData {
         SettingsData {
             server_url: crate::data::client::normalize_api_origin(&self.server_url),
-            market_source: Some(self.market_source.to_string()),
             market_transport: Some(self.market_transport.to_string()),
             dark_mode: Some(if self.dark_mode {
                 "dark".into()
@@ -1348,10 +1338,14 @@ fn connected_ai_providers(
 // Market data: one status line, one row per source, one tiny form
 // ---------------------------------------------------------------------------
 
-/// Stored value for "read market data from the venue through ccxt": the default.
-const MARKET_SOURCE_LOCAL: &str = "local";
-/// The one sentence for the venue, used by the status line and by nothing else.
-const MARKET_STATUS_VENUE: &str = "Prices come from the venue through ccxt.";
+/// The source sentence: one static line describing the model this page implements.
+///
+/// `ccxt` is the built-in provider for every exchange and the default for every pane;
+/// a declared feed is just another source a pane may choose, and panes on different
+/// sources run side by side. Nothing here selects a source for the whole app any more,
+/// so the line explains rather than reports.
+const MARKET_STATUS_LINE: &str =
+    "Prices come from ccxt by default — each pane can pick a declared feed of its own.";
 /// Stored value for the socket transport.
 ///
 /// The connection screen has no transport control — a declared feed names its own
@@ -1361,45 +1355,14 @@ const MARKET_TRANSPORT_WS: &str = "ws";
 /// Stored value for the REST pollers. See [`MARKET_TRANSPORT_WS`].
 const MARKET_TRANSPORT_REST: &str = "rest";
 /// The built-in source's row: its label and the word that says it cannot be removed.
-const VENUE_ROW_LABEL: &str = "Exchange venue";
+///
+/// The label is the provider's own name. It is one row for the whole venue matrix,
+/// because ccxt is the provider behind every exchange and the pane's `exchange` key
+/// already names which venue it reads.
+const VENUE_ROW_LABEL: &str = "ccxt";
 const VENUE_ROW_BADGE: &str = "built in";
 /// What the account backend is for, in the words the bottom line uses.
 const BACKEND_ROLE: &str = "sign-in, credits, alerts, news — no market data";
-
-/// The stored market-source value for a declared feed.
-fn feed_source_value(id: &str) -> String {
-    format!("feed:{id}")
-}
-
-/// Normalise a stored `marketSource` to the vocabulary this page offers.
-///
-/// Anything unrecognised becomes `local`, which is also what an absent key means: a
-/// corrupt or future value must never leave the terminal with no market data. `auto`
-/// is accepted as a synonym for `local` because that is what it resolves to.
-fn normalise_market_source(raw: Option<&str>) -> String {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        // A record written by a build where the CoinWatch backend served market data.
-        // It is not a source any more: fold it to the venue and say so once.
-        Some(value) if crate::data::local_market::is_legacy_backend_source(value) => {
-            crate::data::local_market::report_legacy_backend_source();
-            MARKET_SOURCE_LOCAL.to_string()
-        }
-        Some(value)
-            if value.eq_ignore_ascii_case("local") || value.eq_ignore_ascii_case("auto") =>
-        {
-            MARKET_SOURCE_LOCAL.to_string()
-        }
-        Some(value) if value.to_ascii_lowercase().starts_with("feed:") => {
-            let id = value["feed:".len()..].trim().to_ascii_lowercase();
-            if id.is_empty() {
-                MARKET_SOURCE_LOCAL.to_string()
-            } else {
-                feed_source_value(&id)
-            }
-        }
-        _ => MARKET_SOURCE_LOCAL.to_string(),
-    }
-}
 
 /// Normalise a stored `marketTransport`; an absent or unknown value means the socket.
 fn normalise_market_transport(raw: Option<&str>) -> String {
@@ -1411,60 +1374,21 @@ fn normalise_market_transport(raw: Option<&str>) -> String {
     }
 }
 
-/// Apply the market-data preference stored in a settings record.
+/// Apply the transport preference stored in a settings record.
 ///
 /// The one implementation behind every seeding point: the startup loader (which has a
 /// [`SettingsData`] in hand and must run this **before** any pane or bridge is built),
 /// [`SettingsPage::new_with_data`], and `AppSettings::apply_cloud_fields` (the live
-/// commit path). Both values are normalised here, so a record written by a newer build
-/// cannot push an unknown vocabulary into the market layer.
-pub(crate) fn apply_market_preference_from_record(data: &SettingsData) {
+/// commit path). The *source* is not here any more: each pane carries its own `source`
+/// key, so there is no app-wide value to apply.
+pub(crate) fn apply_market_transport_from_record(data: &SettingsData) {
     // An absent key stays absent: the market layer then reports the built-in default,
-    // which is the truth for a record written before these settings existed. A present
-    // but unrecognised value normalises to the default *as a setting*, because someone
-    // did store something.
-    let source = data
-        .market_source
-        .as_deref()
-        .map(|raw| normalise_market_source(Some(raw)));
+    // which is the truth for a record written before these settings existed.
     let transport = data
         .market_transport
         .as_deref()
         .map(|raw| normalise_market_transport(Some(raw)));
-    crate::data::local_market::apply_settings(source.as_deref(), transport.as_deref());
-}
-
-/// What to fall back to when the selected feed is deleted.
-///
-/// Removing the feed that is currently selected must not leave every pane pointed at
-/// a source that no longer exists, so the stored preference resets to the venue.
-fn source_after_removing(selected: &str, removed_id: &str) -> String {
-    if selected
-        .trim()
-        .eq_ignore_ascii_case(&feed_source_value(removed_id))
-    {
-        MARKET_SOURCE_LOCAL.to_string()
-    } else {
-        selected.to_string()
-    }
-}
-
-/// The status line: one sentence saying where prices come from.
-///
-/// A declared feed is named with the format it decodes, in the same word the row and
-/// `feeds.json` use. A feed id the file no longer declares resolves to the venue, so it
-/// gets the venue sentence instead of a feed that is not there.
-fn market_status_line(
-    source: &crate::data::local_market::MarketSource,
-    feed: Option<&crate::data::feed_sources::FeedSpec>,
-) -> String {
-    use crate::data::local_market::MarketSource;
-    match (source, feed) {
-        (MarketSource::Feed(_), Some(spec)) => {
-            format!("{} ({}).", spec.label, spec.format.as_str())
-        }
-        _ => MARKET_STATUS_VENUE.to_string(),
-    }
+    crate::data::local_market::apply_settings(transport.as_deref());
 }
 
 /// What a feed row says about its handshake credential.
@@ -2187,13 +2111,12 @@ fn dataset_row_visible(format: PayloadFormat) -> bool {
 
 /// One row of the source list: a label, the words that describe it, and its actions.
 ///
-/// The venue and every declared feed are laid out the same way, so "Use" means one thing
-/// wherever it appears.
+/// The built-in provider and every declared feed are laid out the same way. There is no
+/// selection to show: the rows describe what is available, and a pane picks from them.
 fn market_row(
     label: String,
     badges: Vec<AnyElement>,
     actions: Vec<AnyElement>,
-    active: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -2214,9 +2137,6 @@ fn market_row(
         );
     for badge in badges {
         line = line.child(badge);
-    }
-    if active {
-        line = line.child(market_pill("in use", MarketBadge::Choice, cx));
     }
 
     h_flex()
@@ -2242,25 +2162,20 @@ fn market_row(
         .into_any_element()
 }
 
-/// The market-data section: one status line, the venue, every declared feed, and the
-/// form when it is open.
-fn market_data_section(
-    settings: Entity<AppSettings>,
-    cloud: CloudSync,
-    state: Entity<MarketUiState>,
-    cx: &mut App,
-) -> AnyElement {
+/// The market-data section: one status line, the built-in provider, and every declared
+/// feed.
+///
+/// Nothing here selects a source for the whole app. `ccxt` is the provider behind every
+/// exchange and the default source of every pane; a declared feed is one more source a
+/// pane may point at, and panes on different sources run side by side. The rows are
+/// therefore informational — what a feed is called, what it decodes, whether its
+/// handshake key is stored — plus the two actions that belong to the *file*: add and
+/// remove. Which source a module actually uses is the pane's own `source` key, set from
+/// that module's settings popup.
+fn market_data_section(state: Entity<MarketUiState>, cx: &mut App) -> AnyElement {
     use crate::data::feed_sources;
-    use crate::data::local_market::{self, MarketSource};
 
-    let effective = local_market::source_preference();
     let registry = feed_sources::registry();
-    let active_feed = match &effective.value {
-        MarketSource::Feed(id) => Some(id.clone()),
-        _ => None,
-    };
-    let feed_spec = active_feed.as_deref().and_then(|id| registry.get(id));
-    let status = market_status_line(&effective.value, feed_spec);
     let (adding, feedback) = {
         let ui = state.read(cx);
         (ui.adding, ui.feedback.clone())
@@ -2272,38 +2187,19 @@ fn market_data_section(
             .min_w_0()
             .text_sm()
             .text_color(cx.theme().foreground)
-            .child(status),
+            .child(MARKET_STATUS_LINE),
     );
 
     if let Some((is_error, message)) = feedback {
         section = section.child(market_feedback_banner(is_error, message, cx));
     }
 
-    // A feed id the file no longer declares resolves to the venue, so the venue row is
-    // the one in use whenever no declared feed serves the panes.
-    let venue_active = active_feed.is_none();
-    let mut venue_actions = Vec::new();
-    if !venue_active {
-        let select_settings = settings.clone();
-        let select_cloud = cloud.clone();
-        venue_actions.push(
-            Button::new("use-market-source-local")
-                .small()
-                .outline()
-                .label("Use")
-                .on_click(move |_, _, cx| {
-                    select_settings.update(cx, |s, _| s.market_source = MARKET_SOURCE_LOCAL.into());
-                    select_cloud.commit(cx);
-                    cx.refresh_windows();
-                })
-                .into_any_element(),
-        );
-    }
+    // The built-in provider: read-only. It cannot be removed and it is not something the
+    // user added, so it carries a badge and no buttons at all.
     section = section.child(market_row(
         VENUE_ROW_LABEL.to_string(),
         vec![market_pill(VENUE_ROW_BADGE, MarketBadge::Row, cx)],
-        venue_actions,
-        venue_active,
+        Vec::new(),
         cx,
     ));
 
@@ -2326,29 +2222,10 @@ fn market_data_section(
                 cx,
             ));
         }
-        let row_active = active_feed.as_deref() == Some(feed.id.as_str());
-        let value = feed_source_value(&feed.id);
+        // The id is the value a pane's `source` key stores, so the row spells it out:
+        // that is how a user connects this row to the popup's Source section.
+        let value = crate::data::source_catalog::MarketSourceId::Feed(feed.id.clone()).as_str();
         let mut actions = Vec::new();
-        if !row_active {
-            let select_settings = settings.clone();
-            let select_cloud = cloud.clone();
-            let select_value = value.clone();
-            actions.push(
-                Button::new(SharedString::from(format!("use-market-source-{value}")))
-                    .small()
-                    .outline()
-                    .label("Use")
-                    .on_click(move |_, _, cx| {
-                        select_settings
-                            .update(cx, |s, _| s.market_source = select_value.clone().into());
-                        select_cloud.commit(cx);
-                        cx.refresh_windows();
-                    })
-                    .into_any_element(),
-            );
-        }
-        let remove_settings = settings.clone();
-        let remove_cloud = cloud.clone();
         let remove_state = state.clone();
         let remove_id = feed.id.clone();
         actions.push(
@@ -2358,32 +2235,20 @@ fn market_data_section(
                 .icon(Icon::default().path(crate::components::ui::TRASH_ICON))
                 .tooltip("Remove feed")
                 .on_click(move |_, _, cx| {
-                    remove_market_feed(
-                        &remove_settings,
-                        &remove_state,
-                        &remove_cloud,
-                        remove_id.clone(),
-                        cx,
-                    );
+                    remove_market_feed(&remove_state, remove_id.clone(), cx);
                 })
                 .into_any_element(),
         );
         section = section.child(market_row(
-            feed.label.clone(),
+            format!("{} ({value})", feed.label),
             badges,
             actions,
-            row_active,
             cx,
         ));
     }
 
     if adding {
-        section = section.child(market_add_form(
-            settings.clone(),
-            cloud.clone(),
-            state.clone(),
-            cx,
-        ));
+        section = section.child(market_add_form(state.clone(), cx));
     } else {
         let add_state = state.clone();
         section = section.child(
@@ -2409,12 +2274,7 @@ fn market_data_section(
 /// A preset supplies the endpoint, the dialect and the channels, leaving the API key —
 /// the only thing reaching a vendor needs. Custom hands all of it back, behind one
 /// disclosure, because nothing about that feed is knowable in advance.
-fn market_add_form(
-    settings: Entity<AppSettings>,
-    cloud: CloudSync,
-    state: Entity<MarketUiState>,
-    cx: &mut App,
-) -> AnyElement {
+fn market_add_form(state: Entity<MarketUiState>, cx: &mut App) -> AnyElement {
     let (preset, advanced, format, error) = {
         let ui = state.read(cx);
         (ui.preset, ui.advanced, ui.format, ui.error.clone())
@@ -2722,8 +2582,6 @@ fn market_add_form(
     }
 
     let save_state = state.clone();
-    let save_settings = settings.clone();
-    let save_cloud = cloud.clone();
     let cancel_state = state.clone();
     form.child(
         h_flex()
@@ -2754,7 +2612,7 @@ fn market_add_form(
                     .icon(Icon::new(IconName::Check))
                     .label("Save")
                     .on_click(move |_, _, cx| {
-                        save_source(&save_settings, &save_state, &save_cloud, cx);
+                        save_source(&save_state, cx);
                     }),
             ),
     )
@@ -2766,12 +2624,7 @@ fn market_add_form(
 /// The feed is written first and the key second: a key without a feed would be a secret
 /// nothing can reach. A preset saved without a key is allowed — its row then says
 /// "needs a key" — but the vendor will refuse the handshake until one is saved.
-fn save_source(
-    settings: &Entity<AppSettings>,
-    state: &Entity<MarketUiState>,
-    cloud: &CloudSync,
-    cx: &mut App,
-) {
+fn save_source(state: &Entity<MarketUiState>, cx: &mut App) {
     let (preset, key) = {
         let ui = state.read(cx);
         (ui.preset, ui.api_key.trim().to_string())
@@ -2804,26 +2657,24 @@ fn save_source(
             spec.id
         ));
     }
-    // A feed is added to be used, so it becomes the source — unless it is a vendor preset
-    // with no key stored: that feed cannot handshake yet, and pointing every pane at it
-    // would replace working data with nothing. It is saved and listed instead.
-    let select = select_after_saving(preset, crate::data::feed_keys::has(&spec.id));
-    if select {
-        let value = feed_source_value(&spec.id);
-        settings.update(cx, |s, _| s.market_source = value.clone().into());
-        cloud.commit(cx);
-    }
+    // Adding a feed does not point anything at it: there is no app-wide source, and a
+    // pane's `source` is the pane's own key. The row says where to pick it instead.
+    let ready = !preset.requires_key() || crate::data::feed_keys::has(&spec.id);
+    let value = crate::data::source_catalog::MarketSourceId::Feed(spec.id.clone()).as_str();
 
     state.update(cx, |state, _| {
         state.feedback = Some(match &key_error {
             Some(err) => (true, err.clone()),
             None => (
                 false,
-                match select {
-                    true => format!("Added feed `{}` and selected it.", spec.label),
+                match ready {
+                    true => format!(
+                        "Added feed `{}`. Pick `{value}` in a pane's settings to use it.",
+                        spec.label
+                    ),
                     false => format!(
-                        "Added feed `{}`. It needs a key before it can serve market data, so \
-                         prices still come from the venue.",
+                        "Added feed `{}`. It needs a key before it can serve market data; \
+                         until then its panes will say so.",
                         spec.label
                     ),
                 },
@@ -2835,52 +2686,36 @@ fn save_source(
     cx.refresh_windows();
 }
 
-/// Whether a feed that was just saved should become the source.
-///
-/// A custom endpoint may be public, so it is selected the moment it is added. A vendor
-/// preset signs every connection with its key: without one the feed cannot handshake, so
-/// it is saved and listed — and left for the user to `Use` once the key is stored.
-fn select_after_saving(preset: FeedPreset, has_stored_key: bool) -> bool {
-    !preset.requires_key() || has_stored_key
-}
-
 /// True when a feed on this format cannot handshake without a key, so its row reports the
 /// key state. Other formats say nothing: a missing key is not a problem for them.
 fn format_requires_key(format: PayloadFormat) -> bool {
     matches!(format, PayloadFormat::Polygon | PayloadFormat::Databento)
 }
 
-/// Delete a feed, its stored key, and reset the stored source if it was the selected one.
+/// Delete a feed and its stored key.
 ///
 /// The credential belongs to that feed alone, so it goes with it: a key nothing can reach
-/// is a secret left behind.
-fn remove_market_feed(
-    settings: &Entity<AppSettings>,
-    state: &Entity<MarketUiState>,
-    cloud: &CloudSync,
-    id: String,
-    cx: &mut App,
-) {
+/// is a secret left behind. Panes still naming the removed feed are not rewritten here —
+/// a layout is a user file, so the fallback happens at read time and the pane says so.
+fn remove_market_feed(state: &Entity<MarketUiState>, id: String, cx: &mut App) {
     match crate::data::feed_sources::remove_feed(&id) {
         Ok(removed) => {
             if removed {
                 let _ = crate::data::feed_keys::remove(&id);
             }
-            let selected = settings.read(cx).market_source.to_string();
-            let next = source_after_removing(&selected, &id);
-            let reset = next != selected;
-            if reset {
-                settings.update(cx, |s, _| s.market_source = next.clone().into());
-                cloud.commit(cx);
-            }
             state.update(cx, |state, _| {
                 state.feedback = Some(if !removed {
                     (true, format!("Feed `{id}` was not in feeds.json."))
-                } else if reset {
-                    // The selection pointed at the removed feed: say where it went.
-                    (false, format!("Removed feed `{id}`. {MARKET_STATUS_VENUE}"))
                 } else {
-                    (false, format!("Removed feed `{id}`."))
+                    // Any pane still naming it falls back to ccxt and says why; the
+                    // layout itself is left alone because it is the user's file.
+                    (
+                        false,
+                        format!(
+                            "Removed feed `{id}`. Panes that used it now read from ccxt and \
+                             say so in their settings."
+                        ),
+                    )
                 });
             });
         }
@@ -3074,9 +2909,9 @@ fn account_backend_line(
 
 /// Write the account backend origin the line's editor holds.
 ///
-/// The origin is validated like any other settings value, and saving it never touches
-/// `market_source`: the backend carries sign-in, credits, alerts and news, and where
-/// market data comes from is a separate choice made above.
+/// The origin is validated like any other settings value, and saving it never touches a
+/// pane's source: the backend carries sign-in, credits, alerts and news, and where market
+/// data comes from is each pane's own `source` key.
 fn commit_backend_origin(
     settings: &Entity<AppSettings>,
     state: &Entity<MarketUiState>,
@@ -3140,11 +2975,12 @@ impl SettingsPage {
         profile: crate::data::tab_settings::TabProfile,
         cx: &mut App,
     ) -> Self {
-        // The settings record is the source of truth for the market-data preference
+        // The settings record is the source of truth for the transport preference
         // until the page commits a change. Startup already applies it before any pane
         // is built; doing it again here keeps a page opened against a refreshed record
-        // consistent with itself.
-        apply_market_preference_from_record(data);
+        // consistent with itself. The market *source* is not in that record any more:
+        // it lives in each pane's own `source` key.
+        apply_market_transport_from_record(data);
         Self {
             settings: cx.new(|_| AppSettings::from_settings_data(data, profile)),
             committed: cx.new(|_| AppSettings::from_settings_data(data, profile)),
@@ -3249,23 +3085,12 @@ impl SettingsPage {
     ///
     /// One group because that is one decision — where prices come from — and the rows it
     /// offers for it stay on the same surface as the form that adds another.
-    fn build_market_data_group(
-        &self,
-        settings: Entity<AppSettings>,
-        cloud: CloudSync,
-    ) -> SettingGroup {
-        let row_settings = settings;
-        let row_cloud = cloud;
+    fn build_market_data_group(&self) -> SettingGroup {
         let row_state = self.market.clone();
         SettingGroup::new()
             .title("Market data")
             .item(SettingItem::render(move |_, _, cx| {
-                market_data_section(
-                    row_settings.clone(),
-                    row_cloud.clone(),
-                    row_state.clone(),
-                    cx,
-                )
+                market_data_section(row_state.clone(), cx)
             }))
     }
 
@@ -3435,9 +3260,6 @@ impl SettingsPage {
     ) -> SettingPage {
         let view = self.api_management.clone();
 
-        let market_settings = settings.clone();
-        let market_cloud = cloud.clone();
-
         let backend_settings = settings;
         let backend_cloud = cloud;
         let backend_state = self.market.clone();
@@ -3447,7 +3269,7 @@ impl SettingsPage {
                 "Connections, smallest first: the venue, a feed and its key, your exchange \
                  keys, and the account backend. Everything here stays on this machine.",
             )
-            .group(self.build_market_data_group(market_settings, market_cloud))
+            .group(self.build_market_data_group())
             .group(
                 SettingGroup::new().item(SettingItem::render(move |_, _, _| {
                     gpui_component::v_flex()
@@ -3972,11 +3794,10 @@ mod tests {
     // Avoid `use super::*`: it re-exports `gpui::test` and shadows `#[test]`.
     use super::AppSettings;
     use super::{
-        FeedPreset, MARKET_SOURCE_LOCAL, MARKET_TRANSPORT_REST, MARKET_TRANSPORT_WS, PayloadFormat,
-        agent_provider_name, mask_agent_key, move_startup_id_step, normalise_market_source,
-        normalise_market_transport, reorder_startup_id, source_after_removing,
+        FeedPreset, MARKET_TRANSPORT_REST, MARKET_TRANSPORT_WS, PayloadFormat, agent_provider_name,
+        mask_agent_key, move_startup_id_step, normalise_market_transport, reorder_startup_id,
     };
-    use crate::data::local_market::{MarketSource, PrefOrigin};
+    use crate::data::local_market::PrefOrigin;
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -4039,37 +3860,16 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_record_without_market_keys_means_local_and_websocket() {
-        // Absent = the built-in default, which is what a guest record looks like.
-        assert_eq!(normalise_market_source(None), MARKET_SOURCE_LOCAL);
-        assert_eq!(normalise_market_source(Some("   ")), MARKET_SOURCE_LOCAL);
+    fn a_settings_record_without_a_transport_means_the_socket() {
+        // Absent = the built-in default, which is what a guest record looks like. There
+        // is no market-source key to normalise: the source is per pane now.
         assert_eq!(normalise_market_transport(None), MARKET_TRANSPORT_WS);
         assert_eq!(normalise_market_transport(Some("")), MARKET_TRANSPORT_WS);
+        assert_eq!(normalise_market_transport(Some("   ")), MARKET_TRANSPORT_WS);
     }
 
     #[test]
     fn stored_market_values_are_normalised_to_the_offered_vocabulary() {
-        assert_eq!(normalise_market_source(Some("local")), MARKET_SOURCE_LOCAL);
-        // `auto` is how the environment words the same choice.
-        assert_eq!(normalise_market_source(Some("AUTO")), MARKET_SOURCE_LOCAL);
-        // The retired backend value is not a source any more: a record written by a
-        // build where it was one folds onto the venue rather than reaching the market
-        // layer.
-        assert_eq!(
-            normalise_market_source(Some("gateway")),
-            MARKET_SOURCE_LOCAL
-        );
-        assert_eq!(
-            normalise_market_source(Some("feed:My-Feed")),
-            "feed:my-feed"
-        );
-        // A value from a newer build must not leave the terminal without data.
-        assert_eq!(
-            normalise_market_source(Some("carrier-pigeon")),
-            MARKET_SOURCE_LOCAL
-        );
-        assert_eq!(normalise_market_source(Some("feed:")), MARKET_SOURCE_LOCAL);
-
         assert_eq!(
             normalise_market_transport(Some("REST")),
             MARKET_TRANSPORT_REST
@@ -4082,67 +3882,40 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_selected_feed_resets_the_source_to_local() {
-        // The selected feed goes: the stored source must follow, or every pane would
-        // point at a feed the file no longer lists.
-        assert_eq!(
-            source_after_removing("feed:my-feed", "my-feed"),
-            MARKET_SOURCE_LOCAL
-        );
-        assert_eq!(
-            source_after_removing("feed:MY-FEED", "my-feed"),
-            MARKET_SOURCE_LOCAL
-        );
-        // Removing some other feed leaves the selection alone.
-        assert_eq!(source_after_removing("feed:other", "my-feed"), "feed:other");
-        // The venue is never disturbed by a feed being removed.
-        assert_eq!(
-            source_after_removing(MARKET_SOURCE_LOCAL, "my-feed"),
-            MARKET_SOURCE_LOCAL
-        );
-    }
+    fn the_status_line_describes_the_provider_model() {
+        use crate::data::source_catalog::{self, MarketSourceId};
 
-    #[test]
-    fn the_status_line_says_where_prices_come_from() {
-        use crate::data::feed_sources;
-
-        // The venue, in one sentence, with no transport and no origin in it: the
-        // connection screen has no control for either.
-        assert_eq!(
-            super::market_status_line(&MarketSource::Local, None),
-            "Prices come from the venue through ccxt."
+        // One static sentence, and it says the three things the page's rows now mean:
+        // ccxt is the default, the choice is per pane, and a declared feed is the
+        // alternative. No app-wide selection is claimed, because there is none.
+        let line = super::MARKET_STATUS_LINE;
+        assert!(line.contains("ccxt"), "the default is named: {line}");
+        assert!(
+            line.contains("pane"),
+            "the choice belongs to a pane, not the app: {line}"
         );
-        assert_eq!(
-            super::market_status_line(&MarketSource::Auto, None),
-            super::MARKET_STATUS_VENUE
+        assert!(
+            line.contains("feed"),
+            "a declared feed is the alternative source: {line}"
         );
 
-        // A declared feed is named with the format it decodes, in the words the row and
-        // `feeds.json` use.
-        let registry = feed_sources::parse_registry(
-            r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws",
-                 "url":"wss://desk.example/stream","channels":["ticker"],
-                 "format":"polygon"}]}"#,
-        );
-        let desk = registry.get("desk").expect("the feed parses");
+        // The rows the line describes come from the catalog, so the page and the pane
+        // popup cannot disagree about what a source is called.
+        assert_eq!(super::VENUE_ROW_LABEL, MarketSourceId::Ccxt.as_str());
         assert_eq!(
-            super::market_status_line(&MarketSource::Feed("desk".to_string()), Some(desk)),
-            "Desk (polygon)."
-        );
-
-        // An id the file does not declare resolves to the venue, so the line says so
-        // instead of claiming a feed that is not there.
-        assert_eq!(
-            super::market_status_line(&MarketSource::Feed("gone".to_string()), None),
-            super::MARKET_STATUS_VENUE
+            source_catalog::sources()
+                .first()
+                .map(|entry| entry.id.as_str()),
+            Some(MarketSourceId::Ccxt.as_str())
         );
     }
 
     #[test]
     fn the_list_starts_with_the_venue_and_a_feed_row_says_whether_it_has_a_key() {
-        // The first row is the built-in source, and the word on it says it is not
-        // something the user added.
-        assert_eq!(super::VENUE_ROW_LABEL, "Exchange venue");
+        // The first row is the built-in provider, and the word on it says it is not
+        // something the user added. One row covers every exchange: ccxt is the provider
+        // behind all of them, and the pane's `exchange` names the venue.
+        assert_eq!(super::VENUE_ROW_LABEL, "ccxt");
         assert_eq!(super::VENUE_ROW_BADGE, "built in");
 
         // Every other row carries the state of its handshake credential, and nothing
@@ -4203,34 +3976,42 @@ mod tests {
         assert!(super::backend_forget_visible("http://127.0.0.1:8080"));
     }
     #[test]
-    fn market_settings_round_trip_through_the_shared_record_without_eating_keys() {
+    fn a_retired_market_source_loads_and_is_never_written_again() {
         use crate::data::models::SettingsData;
 
-        // A record written by the web client: one shared key, one key this build has
-        // never heard of.
+        // A record written by a build that still had an app-wide market source: the
+        // value must load without error, must not reach any part of the app, and must
+        // stop being written. The transport beside it is still real.
         let raw = r#"{
             "marketSource": "feed:desk",
             "marketTransport": "rest",
             "theme": "gruvbox",
             "someFutureKey": {"nested": [1, 2, 3]}
         }"#;
-        let data: SettingsData = serde_json::from_str(raw).expect("parse");
-        assert_eq!(data.market_source.as_deref(), Some("feed:desk"));
+        let data: SettingsData = serde_json::from_str(raw).expect("an old record must load");
         assert_eq!(data.market_transport.as_deref(), Some("rest"));
+        // The retired key lands in the pass-through map, which is where every unknown key
+        // goes — nothing reads it as a preference.
         assert!(data.additional.contains_key("someFutureKey"));
 
         let written = serde_json::to_value(&data).expect("serialise");
-        assert_eq!(written["marketSource"], "feed:desk");
         assert_eq!(written["marketTransport"], "rest");
         assert_eq!(
             written["someFutureKey"]["nested"],
             serde_json::json!([1, 2, 3])
         );
+        // The page's own write path is what drops the retired key: it is built from the
+        // settings the editor holds, which has no source field at all.
+        let editor = AppSettings::default();
+        let fresh = serde_json::to_value(editor.to_settings_data()).expect("serialise");
+        assert!(
+            fresh.get("marketSource").is_none(),
+            "the settings record no longer carries a market source: {fresh}"
+        );
 
-        // A record from before this change has neither key, and a write adds them
-        // without dropping anything else.
+        // A record from before the key existed has neither, and a write adds only what
+        // this build owns.
         let legacy: SettingsData = serde_json::from_str(r#"{"theme":"nord"}"#).expect("parse");
-        assert_eq!(legacy.market_source, None);
         assert_eq!(legacy.market_transport, None);
         let written = serde_json::to_value(&legacy).expect("serialise");
         assert_eq!(written["theme"], "nord");
@@ -4238,106 +4019,59 @@ mod tests {
     }
 
     #[test]
-    fn the_startup_path_applies_the_stored_market_preference() {
-        use crate::data::feed_sources;
-        use crate::data::local_market::{self, MarketRoute, TransportChoice};
+    fn the_startup_path_applies_the_stored_transport() {
+        use crate::data::local_market::{self, TransportChoice};
         use crate::data::models::SettingsData;
 
         // The preference is process-wide, so this test serialises on the guard every
         // module shares (a private lock here would not exclude `local_market`'s own
         // preference test) and restores the default before returning.
         let _guard = crate::data::test_support::market_globals();
-        if std::env::var(local_market::SOURCE_ENV).is_ok()
-            || std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok()
-        {
+        if std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok() {
             // The environment outranks the record by design, and it is read once per
             // process; `local_market`'s precedence matrix covers that case purely.
             return;
         }
 
         // The exact call `MainView::start_restore` makes, and nothing else: no settings
-        // page, no commit. Before this, the process would still be on the default and a
-        // saved choice would be ignored until Settings was opened.
-        local_market::apply_settings(None, None);
-        assert_eq!(
-            local_market::source_preference().value,
-            MarketSource::Local,
-            "the process starts on the built-in default"
-        );
-
-        // A record written where the CoinWatch backend served market data still names
-        // it. The word is not a source any more: it folds onto the venue and the stored
-        // transport is applied as usual, so an old record never leaves the panes with
-        // nothing to read.
-        let retired = SettingsData {
-            market_source: Some("gateway".to_string()),
-            market_transport: Some("rest".to_string()),
-            ..SettingsData::default()
-        };
-        super::apply_market_preference_from_record(&retired);
-
-        assert_eq!(local_market::source_preference().value, MarketSource::Local);
-        assert_eq!(
-            local_market::source_preference().origin,
-            PrefOrigin::Settings
-        );
-        assert_eq!(local_market::route(), MarketRoute::Local);
+        // page, no commit. A record written by an older build still carries
+        // `marketSource`; it must load, be ignored, and leave no trace in the market
+        // layer — the transport beside it is the only field still applied.
+        let old: SettingsData =
+            serde_json::from_str(r#"{"marketSource":"feed:desk","marketTransport":"rest"}"#)
+                .expect("a record with the retired key must still load");
+        super::apply_market_transport_from_record(&old);
         assert_eq!(
             local_market::transport_preference().value,
             TransportChoice::Rest
         );
+        assert_eq!(
+            local_market::transport_preference().origin,
+            PrefOrigin::Settings
+        );
 
-        // A declared feed resolves to itself, so a pane built after startup streams the
-        // feed the user added — not ccxt.
-        feed_sources::with_test_feeds_file(|path| {
-            std::fs::write(
-                path,
-                r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws",
-                     "url":"wss://desk.example/stream","channels":["ticker"]}]}"#,
-            )
-            .expect("seed feed file");
-            feed_sources::reload();
-
-            let feed = SettingsData {
-                market_source: Some("feed:desk".to_string()),
-                ..SettingsData::default()
-            };
-            super::apply_market_preference_from_record(&feed);
-            assert_eq!(
-                local_market::source_preference().value,
-                MarketSource::Feed("desk".to_string())
-            );
-            assert_eq!(local_market::route(), MarketRoute::Feed("desk".to_string()));
-
-            // The next start where the file no longer lists it: the venue answers
-            // rather than a source that cannot.
-            std::fs::remove_file(path).expect("remove feed file");
-            feed_sources::reload();
-            super::apply_market_preference_from_record(&feed);
-            assert_eq!(local_market::source_preference().value, MarketSource::Local);
-        });
+        // A record from before this setting existed means the defaults — not "whatever
+        // was applied last".
+        super::apply_market_transport_from_record(&SettingsData::default());
+        assert_eq!(
+            local_market::transport_preference().value,
+            TransportChoice::Ws
+        );
+        assert_eq!(
+            local_market::transport_preference().origin,
+            PrefOrigin::Default
+        );
 
         // The editor state uses the same implementation: `apply_cloud_fields` on every
         // commit, and this method for anything that holds an `AppSettings`.
         let editor = AppSettings {
-            market_source: "gateway".into(),
             market_transport: "rest".into(),
             ..AppSettings::default()
         };
-        editor.apply_market_preference();
-        assert_eq!(local_market::source_preference().value, MarketSource::Local);
-
-        // A record written before this setting existed means the defaults — not
-        // "whatever was applied last".
-        super::apply_market_preference_from_record(&SettingsData::default());
-        assert_eq!(local_market::source_preference().value, MarketSource::Local);
-        assert_eq!(
-            local_market::source_preference().origin,
-            PrefOrigin::Default
-        );
+        editor.apply_market_transport();
         assert_eq!(
             local_market::transport_preference().value,
-            TransportChoice::Ws
+            TransportChoice::Rest
         );
     }
 
@@ -4412,103 +4146,90 @@ mod tests {
         assert!(draft.headers.is_empty());
     }
 
-    #[test]
-    fn a_saved_feed_becomes_the_source_only_when_it_can_handshake() {
-        // A vendor answers a handshake with its key: without one the feed is saved and
-        // listed as "needs a key", and the panes keep the data they have.
-        assert!(!super::select_after_saving(FeedPreset::Polygon, false));
-        assert!(!super::select_after_saving(FeedPreset::Databento, false));
-        assert!(super::select_after_saving(FeedPreset::Polygon, true));
-        assert!(super::select_after_saving(FeedPreset::Databento, true));
-        // A custom endpoint may be public, so it is used as soon as it is added.
-        assert!(super::select_after_saving(FeedPreset::Custom, false));
-        assert!(super::select_after_saving(FeedPreset::Custom, true));
+    /// Source of this file before its test module, compiled in so the checks below need
+    /// no filesystem.
+    fn production_source() -> &'static str {
+        const SETTINGS_SOURCE: &str = include_str!("settings.rs");
+        let end = SETTINGS_SOURCE
+            .find("#[cfg(test)]")
+            .expect("the test module is where the production source ends");
+        &SETTINGS_SOURCE[..end]
     }
 
     #[test]
-    fn the_custom_preset_takes_its_transport_from_the_url() {
-        use crate::data::feed_sources::{FeedChannel, FeedKind};
+    fn the_page_has_no_app_wide_source_switch() {
+        // The source is per pane, so this page must not offer a global one: no `Use`
+        // button, no stored field, no process-wide preference. A source scan is the only
+        // way to hold a UI builder to that — the buttons are anonymous elements with no
+        // handle to assert against.
+        let source = production_source();
+        for retired in [
+            "use-market-source",
+            "market_source",
+            "MARKET_SOURCE_LOCAL",
+            "source_preference",
+            "feed_source_value",
+            "normalise_market_source",
+            "source_after_removing",
+            "select_after_saving",
+            "in use",
+        ] {
+            assert!(
+                !source.contains(retired),
+                "settings.rs still carries the retired app-wide source (`{retired}`)"
+            );
+        }
 
-        // One URL and no transport chip: the scheme already says how the endpoint is
-        // reached, so asking twice would invite the pair that cannot work.
-        assert_eq!(
-            super::feed_kind_for_url("wss://desk.example/stream"),
-            FeedKind::Ws
-        );
-        assert_eq!(
-            super::feed_kind_for_url("ws://127.0.0.1:9000"),
-            FeedKind::Ws
-        );
-        assert_eq!(
-            super::feed_kind_for_url("https://desk.example/candles"),
-            FeedKind::Rest
-        );
-        assert_eq!(
-            super::feed_kind_for_url("HTTP://desk.example"),
-            FeedKind::Rest
-        );
-        // Anything else is a socket until the validator says otherwise, with the scheme
-        // rule in its message.
-        assert_eq!(super::feed_kind_for_url("desk.example"), FeedKind::Ws);
-
-        // Nothing is decided for Custom, so a half-filled form is refused rather than
-        // saved as a feed with no endpoint.
-        let mut state = super::MarketUiState {
-            preset: FeedPreset::Custom,
-            label: "Desk".into(),
-            ..super::MarketUiState::default()
-        };
-        assert_eq!(
-            match state.draft() {
-                Ok(_) => panic!("a custom feed needs a URL"),
-                Err(err) => err,
-            },
-            "Give the feed a WebSocket URL (ws:// or wss://)."
-        );
-
-        // The advanced fields are what reaches the file.
-        state.url = "https://desk.example/candles".into();
-        state.format = PayloadFormat::Ccxt;
-        state.channels = [true, false, false, false];
-        state.symbol = "{exchange}:{symbol}".into();
-        // Left behind by a format change: only `databento` reads one.
-        state.dataset = "GLBX.MDP3".into();
-        let draft = match state.draft() {
-            Ok(draft) => draft,
-            Err(err) => panic!("a filled custom form should validate, got `{err}`"),
-        };
-        assert_eq!(draft.label, "Desk");
-        assert_eq!(draft.kind, Some(FeedKind::Rest));
-        assert_eq!(draft.url, "https://desk.example/candles");
-        assert_eq!(draft.format, PayloadFormat::Ccxt);
-        assert_eq!(draft.channels, vec![FeedChannel::Ticker]);
-        assert_eq!(draft.symbol, "{exchange}:{symbol}");
-        assert!(
-            draft.dataset.is_empty(),
-            "a stale dataset must not be written back"
-        );
-        assert!(draft.mapping.is_none());
+        // What the page still owns: the feed file (add, save, remove) and the badges that
+        // describe a row. Only the buttons changed.
+        for kept in [
+            "add-market-source",
+            "save-market-source",
+            "cancel-market-source",
+            "remove-market-source-",
+            "feed_key_state",
+        ] {
+            assert!(source.contains(kept), "the feed list still needs `{kept}`");
+        }
+        // No button writes a source: the only source value on the page is the read-only
+        // provider label and the `feed:<id>` a row prints.
+        assert!(!source.contains(".market_source"), "no field left to write");
     }
+
     #[test]
     fn the_account_backend_never_becomes_a_market_source() {
-        // There is no market-source value that names the backend: the only values this
-        // page writes are the venue and `feed:<id>`, so pointing the account origin
-        // somewhere else cannot leave a pane without a market-data source.
-        assert_eq!(super::feed_source_value("Desk"), "feed:Desk");
-        assert_eq!(MARKET_SOURCE_LOCAL, "local");
-        for stored in [
-            "",
-            "  ",
-            "local",
-            "auto",
-            "gateway",
-            "carrier-pigeon",
-            "feed:",
-        ] {
-            let normalised = normalise_market_source(Some(stored));
+        use crate::data::source_catalog::{self, MarketSourceId};
+
+        // There is no market-source value that names the account backend: the catalog
+        // offers the provider and the declared feeds, and a pane's `source` is only ever
+        // one of those. Pointing the account origin somewhere else therefore cannot
+        // leave a pane without a market-data source.
+        for entry in source_catalog::sources() {
             assert!(
-                normalised == MARKET_SOURCE_LOCAL || normalised.starts_with("feed:"),
-                "`{stored}` must normalise to the venue or a declared feed, got `{normalised}`"
+                matches!(entry.id, MarketSourceId::Ccxt | MarketSourceId::Feed(_)),
+                "`{}` is not a market-data source",
+                entry.id.as_str()
+            );
+        }
+        // Every spelling a settings file or a layout might carry, and what each means:
+        // the provider's own names (and the retired settings spellings) read as ccxt,
+        // everything else names nothing and the pane keeps the provider by default.
+        for (stored, expected) in [
+            ("", None),
+            ("  ", None),
+            ("ccxt", Some(MarketSourceId::Ccxt)),
+            ("local", Some(MarketSourceId::Ccxt)),
+            ("auto", Some(MarketSourceId::Ccxt)),
+            ("venue:binance", Some(MarketSourceId::Ccxt)),
+            ("feed:desk", Some(MarketSourceId::feed("desk"))),
+            ("feed:", None),
+            ("gateway", None),
+            ("carrier-pigeon", None),
+        ] {
+            assert_eq!(
+                MarketSourceId::parse(stored),
+                expected,
+                "`{stored}` must never name anything but the provider or a feed"
             );
         }
     }

@@ -496,7 +496,7 @@ Rules:
 - Supported module types: chart, ticker, orderbook, trades, watchlist, positions, execution, marketcap, newsfeed, time, feargreed, agent, empty. Unknown names become empty panes.
 - A dashboard keeps at most one agent pane. It cannot be closed, replaced, or swapped while it is the only one, and `set_layout`/`apply_preset` preserve it.
 - Market panes inherit exchange/symbol/timeframe from the dashboard when omitted; chart panes also get an interval. Do not invent symbols.
-- `source` picks the market-data transport: `"venue:<adapter_id>"` (e.g. `venue:binanceusdm`) reads the venue through ccxt, `"feed:<feed_id>"` reads a feed the operator declared in feeds.json. Omit it to keep the venue the dashboard already uses. A feed keeps `exchange` — it uses that venue's symbol spelling — so never drop `exchange` when you set a feed. A feed id that is not declared is refused, with the receipt naming it: do not retry it. Selecting `venue:` also sets `exchange`.
+- `source` picks the market-data source: `"ccxt"` (the built-in provider, the default for every pane) or `"feed:<feed_id>"` for a feed the operator declared in feeds.json. It never names a venue — `exchange` does, and it stays set whichever source is chosen, because a feed still spells its symbols through that venue. Omit `source` to keep what the pane already uses. Panes on different sources run side by side, so set it per pane and never as an app-wide value. A feed id that is not declared is refused, with the receipt naming it: do not retry it.
 - After the blocks, say in one or two sentences what changed. The receipts are the authoritative record; never claim a change the receipts do not confirm.
 - A reply may combine `ui`, `terminal`, `trade`, and `chart` blocks.
 

@@ -894,6 +894,78 @@ mod tests {
         });
     }
 
+    /// Requirement: both source kinds live in one layout, at the same time.
+    ///
+    /// ccxt and a declared feed are two sources, not two modes: one dashboard can hold a
+    /// chart on `ccxt` beside a tape on `feed:desk`, and neither is rewritten to match the
+    /// other — no app-wide value exists to leak between them.
+    #[test]
+    fn the_provider_and_a_feed_coexist_in_one_layout() {
+        use crate::data::feed_sources::with_test_feeds_file;
+        use crate::data::source_catalog::{self, MarketSourceId};
+
+        with_test_feeds_file(|path| {
+            std::fs::write(
+                path,
+                r#"{"feeds":[{"id":"desk","label":"Desk","kind":"ws","url":"wss://feed.example/s","channels":["ticker","ohlcv"]}]}"#,
+            )
+            .expect("feed file");
+            crate::data::feed_sources::reload();
+
+            let mut tree = PaneNode::Split {
+                id: "root".into(),
+                axis: Axis::Vertical,
+                ratio: 0.5,
+                a: Box::new(PaneNode::Pane {
+                    id: "p1".into(),
+                    data: ModuleData {
+                        module_type: Some("chart".into()),
+                        config: json!({
+                            "source": "ccxt",
+                            "exchange": "binance",
+                            "symbol": "BTC/USDT",
+                        }),
+                    },
+                }),
+                b: Box::new(PaneNode::Pane {
+                    id: "p2".into(),
+                    data: ModuleData {
+                        module_type: Some("trades".into()),
+                        config: json!({
+                            "source": "feed:desk",
+                            "exchange": "binance",
+                            "symbol": "ETH/USDT",
+                        }),
+                    },
+                }),
+            };
+
+            // Installing the layout keeps both, and each pane reads its own bridge.
+            normalize_layout(&mut tree, &json!({})).unwrap();
+            let panes = tree.describe_panes();
+            assert_eq!(panes.len(), 2);
+            let chart = panes.iter().find(|pane| pane.module_type == "chart");
+            let tapes = panes.iter().find(|pane| pane.module_type == "trades");
+            let (Some(chart), Some(tapes)) = (chart, tapes) else {
+                panic!("both panes survive: {panes:?}");
+            };
+            let chart_config = chart.config.as_object().expect("a pane config object");
+            let tapes_config = tapes.config.as_object().expect("a pane config object");
+            let provider = MarketSourceId::from_pane_config(chart_config).expect("the provider");
+            let feed = MarketSourceId::from_pane_config(tapes_config).expect("the feed");
+            assert_eq!(provider, MarketSourceId::Ccxt);
+            assert_eq!(feed, MarketSourceId::feed("desk"));
+            assert_ne!(
+                source_catalog::market_source(Some(&provider)),
+                source_catalog::market_source(Some(&feed)),
+                "one layout, two bridges"
+            );
+            // The venue is the market's identity in both panes, whatever the source is.
+            assert_eq!(chart.config["exchange"], "binance");
+            assert_eq!(tapes.config["exchange"], "binance");
+        });
+    }
+
     #[test]
     fn preset_contains_expected_modules_and_is_under_the_limit() {
         let mut tree = build_preset("trading", &base(), &json!({"exchange": "bybit"})).unwrap();

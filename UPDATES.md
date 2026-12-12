@@ -4,6 +4,51 @@ Automatic update checks and downloads are disabled unless `FINTER_VERSION_URL` i
 
 Updates require explicit user action to download and install. Downloads are bounded, require a SHA-256 checksum from metadata, and are reverified before installation. Installation replaces the current executable; restart remains user-controlled. SHA-256 detects corruption but does not authenticate metadata or publishers. Treat the configured HTTPS update host as trusted code distribution infrastructure; consider adding signed metadata before enabling updates for public releases.
 
+## Source is a provider (`ccxt`), and there is no app-wide switch
+
+Two corrections to the pane-source model shipped in the previous entry. The source vocabulary
+was at the wrong level, and the global switch should never have existed.
+
+- **`ccxt` is the source; the venue is not.** `source_catalog::sources()` used to list every
+  exchange as its own source (`venue:binance`, `venue:bybit`, …) beside the declared feeds.
+  The pane's `source` now reads `ccxt` (one built-in provider that reaches every exchange this
+  build compiles, and the default for every pane) or `feed:<id>` — nothing else. `exchange`
+  is the market's identity: the venue whose catalog, product matrix and symbol spelling the
+  pane uses. Per-venue gaps are the venue's business, not the provider's, so `ccxt`'s
+  capabilities are every channel, history and the whole product matrix.
+- **`venue:<adapter>` still reads, and rewrites itself.** A layout written by the previous
+  build is read as `ccxt` (the venue is already in `exchange`, so nothing is lost) and is
+  rewritten as `ccxt` the next time that pane's source is written. A layout with only
+  `exchange` reads as `ccxt` too. Reading never edits the file: an untouched layout keeps its
+  bytes, unknown keys included.
+- **The `Exchange` section is back for every market module.** A feed is a transport and still
+  spells the pair through a venue (`FeedSpec::vendor_symbol`), so "Exchange only when the
+  source is a venue" was wrong; it renders regardless of source.
+- **No app-wide market source.** The `Use` buttons, the `in use` pill, the selection styling
+  and the plumbing behind them are gone from `Settings → APIs Management`. The page keeps the
+  add-feed form, remove, key-state badges and format badges; the built-in row is a read-only
+  `ccxt` row carrying `built in`, and the status line is a static sentence describing the
+  model (`Prices come from ccxt by default — each pane can pick a declared feed of its own.`).
+  Two panes in one layout can read from different sources at the same time; nothing is
+  selected globally, so nothing has to be.
+- **`FINTER_MARKET_SOURCE` and `marketSource` are removed — breaking change.** The variable
+  does nothing, and the settings record no longer has the field: an old file or a synced
+  record that still carries it loads without error, is ignored, and is not written back. The
+  *transport* preference is untouched (`FINTER_MARKET_TRANSPORT`, `ws`/`rest`, applied at
+  startup before the first pane is built) — only the source preference was removed.
+- **Every bridge takes the pane's source.** Chart, ticker, order book, trades, trade desk and
+  the watchlist's per-symbol bridges all pass it; the watchlist was missed last time and its
+  rows all followed ccxt.
+- **A pane naming a removed feed falls back visibly.** It resolves to `ccxt` with a reason —
+  a muted line above the pane's content and a disabled row in its `Source` section naming the
+  missing feed — instead of opening an empty pane or failing quietly.
+
+Not verified on screen: no build was displayed. Worth a click-through: the `Source` section
+showing exactly one provider row plus the declared feeds, the `Exchange` section still present
+on a pane pointed at a feed, the static status line on the settings page (and no `Use`
+buttons anywhere), and a pane whose feed was deleted — the muted reason line above the content
+and the disabled row naming it.
+
 ## The pane settings popup is data-driven, and every pane can pick its own source
 
 The pane settings popup used to decide a pane's sections with a `match` on the pane's

@@ -151,33 +151,29 @@ FinTer runs in **Guest Mode** without a backend: it persists your layouts and se
 
 Each of the four channels is supervised on its own. If a socket cannot be created, or one channel fails three times in a row, *that channel* moves to its REST poller — one warning, then data keeps flowing — while the other three keep streaming; the pane never hands the whole thing over and a channel never upgrades back to a socket. A `ChecksumError` (Binance) or `InvalidNonce` (OKX) means the cached book skipped an update: that is ccxt's "subscribe again" signal, so the channel drops its client and resubscribes without counting a failure. A channel that keeps *needing* that is not healthy either — measured on OKX `SOL/USDT`, which published one book per resubscribe every six seconds — so resubscribes are also budgeted over a channel's whole life, and past that budget the channel is polled. Two deliberate limits, both per venue and documented in `src/data/pro_stream.rs`: the book is always subscribed at the venue's own default depth and trimmed to the pane's depth locally (venues accept a fixed depth menu and `ccxt-pro` panics outside it), and the Binance family's book is polled from the start instead of subscribed, because its diff stream drops a sequence on a busy pair within seconds and a book that silently freezes is worse than one two seconds old. Ticker, tape and candles on Binance still stream.
 
-`FINTER_MARKET_SOURCE` selects the source:
+**The market-data source is a provider, not a venue.** `ccxt` is the built-in provider and the default for every pane: one source that reaches every exchange this build compiles. A [custom feed](#custom-data-feeds) you declare is one more source, beside it. Which exchange a pane reads is the pane's `exchange` key — the venue whose catalog, product matrix and symbol spelling it uses — and that key stays set whichever source is chosen, because a feed still spells `BTC/USDT` through a venue.
 
-| Value | Behaviour |
-| --- | --- |
-| `local` (built-in default) | Read market data from the venue through ccxt: WebSocket where this build has a socket adapter for the venue, REST polling otherwise. |
-| `auto` | Accepted and folded onto `local`, which is what it always meant. |
-| `feed` / `feed:<id>` | Read market data from a custom feed declared in `feeds.json` — see [Custom data feeds](#custom-data-feeds). A bare `feed` uses the file's `default` entry. |
+**There is no app-wide source.** Every pane carries its own `source`: `ccxt` (the default when the key is absent) or `feed:<id>`. Two panes in one layout can read different sources at the same time — a chart on `ccxt` beside a tape on `feed:desk` — and neither changes the other. Pick it in a pane's settings popup, under **Source**; nothing in Settings → APIs Management selects a source for the whole terminal.
 
-The retired `gateway` value is not a source any more: a stored or exported `"gateway"` (and `FINTER_MARKET_SOURCE=gateway`) folds onto the venue with one log line, so an upgrade leaves no pane empty and no request goes to a CoinWatch relay.
+**`FINTER_MARKET_SOURCE` is gone (breaking change).** The variable and the `marketSource` settings field are retired: a record that still carries `marketSource` from an older build loads without error, is ignored, and stops being written. There is no replacement variable — the source lives in the layout file, per pane. `FINTER_MARKET_TRANSPORT` is unchanged: `rest` forces the pollers on a venue that has a socket adapter, `ws` asks for the socket and keeps REST where the build has none.
 
-An unknown value does not fall back to anything: `local_market::resolve_source` logs `FINTER_MARKET_SOURCE=... is not one of auto|local|feed:<id>; ignoring it` and moves on, so the stored setting decides and the built-in `local` decides when that is unset too. A typo cannot disable market data, but it cannot override a saved choice either. `FINTER_MARKET_TRANSPORT=rest` forces the pollers on a venue that has a socket adapter; `ws` asks for the socket and keeps REST where the build has none.
+**A pane that names a feed the file no longer declares** falls back to `ccxt` and says so — a muted line above the pane and a disabled row in its Source section naming the missing feed — so a stale layout never opens an empty pane and never fails silently.
 
 ### Market data in Settings → APIs Management
 
-`Settings → APIs Management` is the **only** connection screen — one page, one nav entry, and nothing anywhere else in the app configures a market-data source or a transport. The page reads top to bottom in the order the questions get asked — **Market data** (where prices come from), your **exchange API keys**, and one line for the **account backend** — because reaching a vendor needs a key and this is where keys live, so a source and its credential are set up in one place. **local ccxt is the out-of-the-box default**: a fresh install reads market data from the venues with no backend, no account and no API key.
+`Settings → APIs Management` is the **only** connection screen — one page, one nav entry, and nothing anywhere else in the app declares a feed or a transport. The page reads top to bottom in the order the questions get asked — **Market data** (where prices come from), your **exchange API keys**, and one line for the **account backend** — because reaching a vendor needs a key and this is where keys live, so a source and its credential are set up in one place. **local ccxt is the out-of-the-box default**: a fresh install reads market data from the venues with no backend, no account and no API key.
 
 **Market data** is one group holding one decision:
 
-- **One status line**, one sentence: `Prices come from the venue through ccxt.`, or the selected feed's label and format — `Polygon crypto (polygon).`. That sentence is the whole answer to "what is serving my market data right now?".
-- **One row per source, venue first.** `Exchange venue` carries the `built in` badge, because it is the default behind everything and cannot be removed, and a `Use` action while another source is serving. Under it, one row per feed declared in `feeds.json`: the label, the `format` (`native`, `ccxt`, `polygon`, `databento`, `mapped`) and, for the two vendors that refuse an unauthenticated connection, either `key saved` or `needs a key`, with `Use` and `Remove`. A public endpoint carries no key state, because it has none to report. The row serving the panes carries an `in use` pill and no `Use` action. Removing the feed that is selected puts the source back on the venue and says so.
+- **One status line**, one static sentence: `Prices come from ccxt by default — each pane can pick a declared feed of its own.` It explains the model rather than reporting a selection, because there is no app-wide one to report.
+- **One read-only provider row, then a row per declared feed.** `ccxt` carries the `built in` badge and no actions: it is the default behind every pane and cannot be removed. Under it, one row per feed declared in `feeds.json`: the label, the `feed:<id>` value a pane stores, the `format` (`native`, `ccxt`, `polygon`, `databento`, `mapped`) and, for the two vendors that refuse an unauthenticated connection, either `key saved` or `needs a key`. A public endpoint carries no key state, because it has none to report. There is **no `Use` button and no `in use` pill** — no row is selected, because the selection belongs to each pane. `Remove` deletes the feed and its key; a pane still naming it falls back to `ccxt` and says so.
 - **One tiny form.** `Add feed` opens it under the rows: provider chips first — `Polygon`, `Databento`, `Custom`. A preset answers the rest itself (endpoint, channels, format, dataset), so the only field left is `API key`, followed by one note naming the endpoint and the channels it filled in. `Custom` asks for the per-feed fields instead, behind one **Advanced** disclosure: label, URL, format chips with the format's one-line description, channel chips, a **Vendor symbol** template, a **Dataset** row on `databento`, and a **Mapping** document on `mapped`. The URL's scheme decides the transport — `ws`/`wss` is a socket, `http`/`https` is polled — and a `rest` feed reuses that one URL for every channel it ticked. Any absolute `ws`/`wss`/`http`/`https` URL is accepted, several feeds may share a host, and nothing assumes a vendor.
-- **The key is saved in the store, not in `feeds.json`.** A feed's API key is an encrypted credential in the same AES-256-GCM store your exchange keys use, filed as `feed:<feed id>`; the header its vendor wants is composed when the feed connects. Every type of feed can be given a key, `Custom` included — a self-hosted endpoint may sit behind one. A vendor preset saved without a key still adds the feed and lists it as `needs a key`, but leaves the source where it was, because the vendor refuses the handshake until a key is stored; a `Custom` feed is selected the moment it is added whether or not it has one.
+- **The key is saved in the store, not in `feeds.json`.** A feed's API key is an encrypted credential in the same AES-256-GCM store your exchange keys use, filed as `feed:<feed id>`; the header its vendor wants is composed when the feed connects. Every type of feed can be given a key, `Custom` included — a self-hosted endpoint may sit behind one. Adding a feed selects nothing: the row says the feed can be picked in a pane's settings, and a vendor preset saved without a key additionally says it will not serve data until one is stored.
 - **What the form leaves alone:** poll cadence (`poll_ms`), per-channel URL overrides (the `rest` block), the `timeframe` map and any custom `headers`. Those are `feeds.json` keys — set them in the file (see [the field table](#custom-data-feeds)).
 - **Then your exchange API keys**, the group that was already on this page and has not moved: the `Add key` form and the vault card, same encryption, same file. Feed keys share that store but not that list: a vendor key is not a tradable exchange account, so it is shown on its feed row instead.
 - **The account backend is the last line of the page**, not a market source: the API origin (`serverUrl`) with `Edit URL`, `Forget` when an origin is stored, and `Save`/`Cancel` while it is being edited, described in one muted line as sign-in, credits, alerts, news — no market data. It has no "use for market data" choice to make and no effect on a pane.
 
-The precedence is **environment variable → settings file → built-in default** (`local` and `ws`) for both source and transport. The stored choice is applied **at startup, before the first pane is built** — a saved feed is what the chart subscribes to on the next launch, not only after the Settings page has been opened — and a change in the page (`Use`, `Remove`, a saved feed) is applied immediately, so the catalog, the empty-state predicates and the next bridge start follow it without restarting FinTer. The values are stored in the shared settings record as `marketSource` (`local` | `feed:<id>`) and `marketTransport` (`ws` | `rest`); feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns. The transport has no control on the page: a feed names its own transport with its URL, the venue prefers a socket, and `marketTransport` or `FINTER_MARKET_TRANSPORT` is the only way to ask for the REST pollers. A stored or exported `gateway` from an older build is folded onto the venue once, with a log line, so an upgrade never leaves panes empty.
+The transport still has a precedence — **environment variable → settings file → built-in default** (`ws`) — and it is applied **at startup, before the first pane is built**, so a stored `marketTransport` is in force when the first bridge opens without opening Settings. It is stored in the shared settings record as `marketTransport` (`ws` | `rest`); there is no source field beside it any more. The source has no precedence to resolve: it is the pane's `source`, read from the layout, defaulting to `ccxt`. Feeds themselves stay in `feeds.json`, which FinTer edits atomically and never rewrites beyond the entries it owns. The transport has no control on the page: a feed names its own transport with its URL, the venue prefers a socket, and `marketTransport` or `FINTER_MARKET_TRANSPORT` is the only way to ask for the REST pollers.
 
 Point it at a different backend in **Settings → APIs Management** (the last line of the page, `Edit URL`), or set the environment variable before launch:
 
@@ -191,7 +187,7 @@ A locally configured endpoint is preserved across restarts and is not cleared by
 | --- | --- |
 | `FINTER_API_URL` | Backend API origin for account features and defaults. Unset means guest mode; a signed-in session with no explicit origin falls back to the hosted staging origin. |
 | `FINTER_REST_URL` | Origin used instead of `FINTER_API_URL` for the backend's REST content calls — credits, market cap and news. It is never read for market data, and there is no market-data gateway URL to set. |
-| `FINTER_MARKET_SOURCE` | Market-data source: `local` (built-in default, the venue through ccxt), `auto` (the same, folded onto `local`) or `feed:<id>` / `feed` (a custom feed in `feeds.json`). Overrides the same setting in the app. See above. |
+| ~~`FINTER_MARKET_SOURCE`~~ | **Removed.** There is no app-wide market-data source: `ccxt` is every pane's default and a pane may name a declared feed in its own `source` key. Setting this variable now does nothing. |
 | `FINTER_MARKET_TRANSPORT` | `ws` (default where the venue has a socket adapter) or `rest`, which polls the venue instead of subscribing. Overrides the stored `marketTransport`; the settings page has no control that sets one. |
 | `FINTER_FEEDS_FILE` | Path to the custom-feed declaration file. Defaults to `<config>/finter/feeds.json`. |
 | `FINTER_CREDENTIALS_FILE` | Path to the encrypted credential file. Defaults to `<config>/finter/api_providers.json`. Exchange keys and feed keys live in that one file, so this keeps a checkout's credentials apart from the installed app's; the tests use it too. |
@@ -245,7 +241,7 @@ That `headers` line is a token of your own — a `Bearer` in front of a proxy. A
 
 | Field | Meaning |
 | --- | --- |
-| `id` | Slug (`a–z`, `0–9`, `-`), unique, non-empty. Selected with `FINTER_MARKET_SOURCE=feed:<id>`. |
+| `id` | Slug (`a–z`, `0–9`, `-`), unique, non-empty. A pane selects it with `source: "feed:<id>"`. |
 | `label` | Optional display name; defaults to the id. |
 | `kind` | `ws` (a socket) or `rest` (polled HTTP). |
 | `url` | On a `ws` feed: the socket FinTer connects to, for every channel. On a `rest` feed: not requested at all — every channel is read from its `rest.<channel>` template, and the add form writes this URL as the template for each channel it ticked, so a `rest` feed needs no `rest` block in the file. The scheme must match the kind (`ws`/`wss`, `http`/`https`); anything else is refused. |
@@ -262,22 +258,24 @@ That `headers` line is a token of your own — a `Bearer` in front of a proxy. A
 
 The add form writes a new entry: an `id` from the label (suffixed if taken), then label, kind, url, channels, and whichever of `format`, `symbol` and `dataset` it asked for (plus `mapping` on a `mapped` feed). It never writes `headers`, `poll_ms`, `rest` or `timeframe` — those keys are yours to set in the file — and it never writes a key. A file edited by hand stays readable to the app, and the app keeps every key it does not own. If you insist on a header in the file, declare it (or `apikey`) as in the field list above; a non-empty `apikey` or `Authorization` declared there wins over the key stored in the app.
 
-A feed that already exists is not editable in the app — its row offers `Use` and `Remove` — so change its entry here (or remove it and add it again). The file is read at startup and after the app itself adds or removes a feed; nothing watches it, so restart FinTer to pick up a hand edit.
+A feed that already exists is not editable in the app — its row offers `Remove` — so change its entry here (or remove it and add it again). The file is read at startup and after the app itself adds or removes a feed; nothing watches it, so restart FinTer to pick up a hand edit.
 
-A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. `FINTER_MARKET_SOURCE=feed` (no id) uses the file's `default`. An id the file does not declare — or a bare `feed` when no entry is marked `default` — is logged as a warning and falls back to the venue (`local_market::resolve_feed`), so a stale `feed:<id>` never leaves a pane empty. The status line then reads `Prices come from the venue through ccxt.`, because the variable still won.
+A missing or unparseable file yields no feeds and logs once; a bad entry is logged (with the reason) and skipped, never fatal. A pane whose `source` names an id the file no longer declares resolves to `ccxt` with a visible reason — a muted line above the pane and a disabled row in its Source section naming the missing feed — so a stale `feed:<id>` never leaves a pane empty and never fails silently. The file's `default` is only used by tools that ask for it; a pane always names a concrete `feed:<id>`.
 
 ### Choosing a source per pane
 
-Every market pane can be pointed at its own source from the pane's settings popup (⚙ in the pane title bar), not only from the app-wide setting. The `Source` section lists the venues this build can open, then one row per feed declared in `feeds.json`; picking one writes the pane's `source` key:
+Every market pane carries its own source, set from the pane's settings popup (⚙ in the pane title bar) — this is the **only** place a source is chosen, and it is per pane. The `Source` section lists the one provider, `ccxt`, then one row per feed declared in `feeds.json`; picking one writes the pane's `source` key:
 
 | `source` | Meaning |
 | --- | --- |
-| `venue:<adapter_id>` | The venue through ccxt (`venue:binanceusdm`). Also sets `exchange`, so the file keeps naming the venue it reads. |
+| `ccxt` (default) | The built-in provider: the pane's `exchange` through ccxt — WebSocket where this build has a socket adapter for the venue, REST polling otherwise. |
 | `feed:<feed_id>` | A declared feed. `exchange`, `symbol` and `market_type` are kept: a feed is a transport, so it still spells the pair through the venue (`vendor_symbol`), and the product family still classifies the pane. |
 
-A layout with no `source` key keeps behaving exactly as it did: the popup shows its `exchange` as the venue, and the pane keeps following the app-wide source (`FINTER_MARKET_SOURCE` / the stored `marketSource`) until a source is picked for it — an upgrade never starts ignoring a configured feed. `source` is part of the market context a preset inherits, so an Agent-built layout on a feed stays on that feed.
+A layout with no `source` key reads as `ccxt` and behaves exactly as it did — an upgrade changes nothing. A layout written by the build that spelled the source `venue:<adapter_id>` is read as `ccxt` too (the venue is already in `exchange`) and is rewritten as `ccxt` on the next write. `source` is part of the market context a preset inherits, so an Agent-built layout on a feed stays on that feed.
 
-The popup offers only what a source can actually serve. A module declares the channels it needs — chart `ohlcv`, ticker and trade desk `ticker`, order book `orderbook`, trades `trades`; the watchlist and positions own no bridge — and a source that does not declare them is shown **disabled**, labelled with the channels it does declare (`Desk feed · declares ticker, trades`). A pane already pointed at such a source renders the same sentence instead of an empty spinner. A feed that declares a `timeframe` map offers those intervals; a venue offers the same list as the chart toolbar.
+The `Exchange` section is offered for **every** market module whatever the source is: a feed is a transport, and the venue is still what spells the pair, supplies the catalog and classifies the product. `positions` has no `Source` section because it reads the position store and owns no bridge.
+
+The popup offers only what a source can actually serve. A module declares the channels it needs — chart `ohlcv`, ticker and trade desk `ticker`, order book `orderbook`, trades `trades`; the watchlist and positions own no bridge — and a *declared feed* that does not declare them is shown **disabled**, labelled with the channels it does declare (`Desk feed · declares ticker, trades`). A pane already pointed at such a feed renders the same sentence instead of an empty spinner. `ccxt` is never gated by channel: a per-venue gap is the venue's own business, and the pane's own empty state covers it. A feed that declares a `timeframe` map offers those intervals; `ccxt` offers the same list as the chart toolbar.
 
 The Agent's `ui` actions accept the same `source` value and validate it the same way: an undeclared feed id is refused with a receipt naming it rather than written into the layout.
 
@@ -439,7 +437,7 @@ On a tick only `price` and `amount` are required. A body that omits `exchange`/`
 Any socket that emits the three shapes will drive every pane. With Python's `websockets` package:
 
 ```python
-# python3 feed.py  (pip install websockets)  ->  FINTER_MARKET_SOURCE=feed:demo
+# python3 feed.py  (pip install websockets)  ->  pick feed:demo in a pane's Source section
 import asyncio, json, time, websockets
 
 async def feed(ws):
@@ -476,9 +474,9 @@ asyncio.run(main())
   "channels":["ticker","trades","orderbook","ohlcv"]}]}
 ```
 
-```
-FINTER_MARKET_SOURCE=feed:demo cargo run
-```
+Then declare the feed above in `feeds.json`, start FinTer, and pick `feed:demo` in a pane's
+settings popup (**Source**). The pane keeps its `exchange` — the feed only carries the
+transport.
 
 That feed streams, but it has no history: the chart starts with the note that `demo` has no `ohlcv` history endpoint and fills only the live candle. Add a `rest.ohlcv` template when you want a populated chart.
 

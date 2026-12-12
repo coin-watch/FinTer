@@ -376,8 +376,9 @@ impl FeedRegistry {
 
     /// Feed named by a market source, resolving an empty id to the file's default.
     ///
-    /// `FINTER_MARKET_SOURCE=feed` means "whatever the file declares as `default`", so
-    /// an empty id must not be read as a missing feed.
+    /// A bare `feed` (no id) means "whatever the file declares as `default`", so an
+    /// empty id must not be read as a missing feed. Panes always name a concrete
+    /// `feed:<id>`; the fallback is for a hand-written entry and for the `default` key.
     pub fn resolve(&self, id: &str) -> Option<&FeedSpec> {
         let id = id.trim();
         if id.is_empty() {
@@ -854,8 +855,8 @@ pub fn update_feed(id: &str, draft: &FeedDraft) -> Result<FeedSpec, String> {
 /// Remove a feed from the file and publish the result.
 ///
 /// Returns whether anything was removed. A `default` that named the removed feed is
-/// dropped with it, otherwise `FINTER_MARKET_SOURCE=feed` would resolve to a feed that
-/// no longer exists.
+/// dropped with it, otherwise a bare `feed` source would resolve to a feed that no longer
+/// exists.
 pub fn remove_feed(id: &str) -> Result<bool, String> {
     let id = id.trim();
     if id.is_empty() {
@@ -1649,7 +1650,7 @@ mod tests {
                  "rest":{"trades":"https://feed.example/trades?ex={exchange}&sym={symbol}"}}
             ]}"#,
         );
-        // `FINTER_MARKET_SOURCE=feed` carries no id; it means the file's default.
+        // A bare `feed` carries no id; it means the file's default.
         assert_eq!(
             registry.resolve("").map(|feed| feed.id.as_str()),
             Some("my-feed")

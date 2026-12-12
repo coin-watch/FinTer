@@ -435,14 +435,11 @@ pub struct SettingsData {
     #[serde(rename = "serverUrl", default)]
     pub server_url: Option<String>,
 
-    // Market-data source. Absent means the built-in default: the venue through ccxt.
-    //
-    // `local` | `feed:<id>`; `FINTER_MARKET_SOURCE` still wins over this when it is
-    // set, which is why the settings page reports the override instead of pretending
-    // the stored value is in effect. The retired `gateway` value is folded onto `local`
-    // when a record still carries it.
-    #[serde(rename = "marketSource", default)]
-    pub market_source: Option<String>,
+    // There is no app-wide market source any more: the built-in provider (`ccxt`) is
+    // every pane's default and a declared feed is a pane's own choice, stored in that
+    // pane's `source` key in the layout file. A record written by an older build still
+    // carries `marketSource`; unknown keys are ignored on load and it is simply never
+    // written again, so the value retires itself.
     // Local ccxt transport: `ws` (socket) or `rest` (polling). Absent means `ws`.
     #[serde(rename = "marketTransport", default)]
     pub market_transport: Option<String>,

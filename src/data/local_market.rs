@@ -53,41 +53,6 @@ use crate::data::trade_store::DeskMarket;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Environment variable that selects where market data comes from.
-///
-/// `auto` (default), `local` or `feed:<id>`; see [`MarketSource::resolve`]. The
-/// historical `gateway` value selects nothing: the CoinWatch backend does not serve
-/// market data, so it is reported once and folded onto the venue.
-pub const SOURCE_ENV: &str = "FINTER_MARKET_SOURCE";
-
-/// The value older builds used to read market data through the CoinWatch backend.
-///
-/// Not a source any more. It is recognised only so a settings record or an
-/// environment written by an older build falls back deliberately — one log line,
-/// never a panic and never a pane pointed at nothing.
-const LEGACY_BACKEND_SOURCE: &str = "gateway";
-
-/// True when `raw` is the retired backend value.
-pub(crate) fn is_legacy_backend_source(raw: &str) -> bool {
-    raw.trim().eq_ignore_ascii_case(LEGACY_BACKEND_SOURCE)
-}
-
-/// Say, once per process, that the retired value now means the venue.
-///
-/// Several places can meet the value (the settings loader, a commit, the page's own
-/// normaliser) and each of them would otherwise print the same explanation; a user
-/// reading the log wants the reason, once.
-pub(crate) fn report_legacy_backend_source() {
-    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    tracing::info!(
-        "market source `{LEGACY_BACKEND_SOURCE}` is not a market-data source any more; \
-         market data comes from the venue through ccxt"
-    );
-}
-
 /// How long a venue's market list is trusted before `load_markets` runs again.
 ///
 /// Eight hours is the compromise between two costs: refetching thousands of
@@ -132,40 +97,31 @@ const REQUEST_TIMEOUT_MS: i64 = 10_000;
 // Source selection
 // ---------------------------------------------------------------------------
 
-/// Which market-data source a build should use.
+/// The transport one market-data request is served from.
 ///
-/// Parsed from [`SOURCE_ENV`]. Everything that is not a declared feed is the venue:
-/// market data comes from ccxt — WebSockets through [`crate::data::pro_stream`] where
-/// the build has a socket adapter, REST polling through [`crate::data::local_feed`]
-/// otherwise. A backend origin never changes that, and no value selects a relay.
+/// There is no process-wide choice any more: every pane carries its own source
+/// ([`crate::data::source_catalog`]), which is the ccxt provider by default and a
+/// declared feed when the pane names one. Two panes may therefore read two different
+/// sources at the same time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MarketSource {
-    /// Read market data straight from the venue through ccxt (socket or REST).
-    ///
-    /// The default, whatever the account settings say: the venue is the only
-    /// market-data source there is.
+    /// The venue through ccxt — WebSockets through [`crate::data::pro_stream`] where the
+    /// build has a socket adapter, REST polling through [`crate::data::local_feed`]
+    /// otherwise. The default for every pane.
     #[default]
-    Auto,
-    /// Always read market data straight from the venue through ccxt.
     Local,
-    /// Read market data from a declared custom feed
-    /// ([`crate::data::feed_sources`]), by id.
-    ///
-    /// An empty id means "the file's `default` entry"; [`configured_source`]
-    /// resolves it once at startup so the rest of the app never has to.
+    /// A declared custom feed ([`crate::data::feed_sources`]), by id.
     Feed(String),
 }
 
 /// Where one market-data request is served from.
 ///
 /// [`MarketSource::resolve`] produces this; consumers should match on it rather
-/// than re-deriving the rule, so a forced source keeps meaning the same thing
-/// everywhere.
+/// than re-deriving the rule, so a source keeps meaning the same thing everywhere.
 ///
-/// Owned rather than borrowed: the source is a live preference now (the settings page
-/// can change it under a running pane), so a route may outlive the value it came from.
+/// Owned rather than borrowed: a bridge outlives the pane config it was built from.
 /// Only the feed variant carries a string, so a render-path decision allocates nothing
-/// in the two common cases.
+/// in the common case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarketRoute {
     /// The venue through ccxt (see [`super::local_feed`] and [`super::pro_stream`]).
@@ -175,47 +131,21 @@ pub enum MarketRoute {
 }
 
 impl MarketSource {
-    /// Parse a [`SOURCE_ENV`] value.
-    ///
-    /// Case-insensitive. `feed:<id>` selects a declared custom feed and a bare
-    /// `feed` selects the file's `default` entry (see [`configured_source`]).
-    /// Anything unrecognised (including an empty value and the retired `gateway`
-    /// value) means [`MarketSource::Auto`] so a typo cannot silently disable market
-    /// data.
-    pub fn parse(raw: &str) -> Self {
-        let raw = raw.trim();
-        let lowered = raw.to_ascii_lowercase();
-        match lowered.as_str() {
-            "local" => MarketSource::Local,
-            "" | "auto" => MarketSource::Auto,
-            "feed" => MarketSource::Feed(String::new()),
-            other => match other.strip_prefix("feed:") {
-                // Feed ids are slugs (`[a-z0-9-]`), so lower-casing cannot lose
-                // information the validator would have accepted.
-                Some(id) => MarketSource::Feed(id.trim().to_string()),
-                None => MarketSource::Auto,
-            },
-        }
-    }
-
     /// Serde-ish name used in logs and diagnostics.
     pub fn as_str(&self) -> String {
         match self {
-            MarketSource::Auto => "auto".to_string(),
-            MarketSource::Local => "local".to_string(),
-            MarketSource::Feed(id) if id.is_empty() => "feed".to_string(),
+            MarketSource::Local => "ccxt".to_string(),
             MarketSource::Feed(id) => format!("feed:{id}"),
         }
     }
 
-    /// Decide the source.
+    /// Decide the route.
     ///
-    /// Deliberately not a function of the backend URL: `auto` means the venue, always
-    /// ([`MarketSource::Auto`]). Market data never depends on account settings, and
-    /// there is no variant that names the CoinWatch backend.
+    /// Deliberately not a function of the backend URL: there is no variant that names
+    /// the CoinWatch backend, because it serves no market data.
     pub fn resolve(&self) -> MarketRoute {
         match self {
-            MarketSource::Auto | MarketSource::Local => MarketRoute::Local,
+            MarketSource::Local => MarketRoute::Local,
             MarketSource::Feed(id) => MarketRoute::Feed(id.clone()),
         }
     }
@@ -279,83 +209,41 @@ impl TransportChoice {
     }
 }
 
-/// The settings-file half of the preference, updated when settings commit.
+/// The settings-file half of the transport preference, updated when settings commit.
 ///
 /// Behind a plain mutex: it is written a handful of times per session and read on
 /// render paths, so an uncontended lock is cheaper than the atomics it would replace.
 #[derive(Debug, Default)]
 struct SettingsPrefs {
-    source: Option<String>,
     transport: Option<String>,
 }
 
 fn settings_prefs() -> &'static std::sync::Mutex<SettingsPrefs> {
-    static PREFS: std::sync::Mutex<SettingsPrefs> = std::sync::Mutex::new(SettingsPrefs {
-        source: None,
-        transport: None,
-    });
+    static PREFS: std::sync::Mutex<SettingsPrefs> =
+        std::sync::Mutex::new(SettingsPrefs { transport: None });
     &PREFS
 }
 
-/// Apply the market preferences stored in the settings record.
+/// Apply the market transport stored in the settings record.
 ///
-/// Called when settings load and on every commit, so a change in the settings page
-/// takes effect without a restart: the next route decision, catalog load and bridge
-/// start see the new value. `None`/an empty string means "not configured", which keeps
-/// the built-in default.
-pub fn apply_settings(source: Option<&str>, transport: Option<&str>) {
+/// Called when settings load and on every commit, so a change takes effect without a
+/// restart: the next route decision and bridge start see the new value. `None`/an empty
+/// string means "not configured", which keeps the built-in default.
+///
+/// The market *source* is not here on purpose: it belongs to each pane
+/// ([`crate::data::source_catalog`]), so there is no process-wide value to apply.
+pub fn apply_settings(transport: Option<&str>) {
     let mut prefs = settings_prefs()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    // A record written by a build where the CoinWatch backend served market data can
-    // still say `gateway`. It is not a source any more, so it normalises to the venue
-    // here — at the one place a settings value enters the market layer — with a single
-    // line saying why. Nothing downstream ever sees the retired value.
-    let source = source.map(str::trim).filter(|value| !value.is_empty());
-    let source = match source {
-        Some(raw) if is_legacy_backend_source(raw) => {
-            report_legacy_backend_source();
-            Some("local")
-        }
-        other => other,
-    };
-    let next = SettingsPrefs {
-        source: source
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        transport: transport
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-    };
-    if prefs.source != next.source || prefs.transport != next.transport {
-        tracing::info!(
-            "market preferences: source={:?} transport={:?}",
-            next.source,
-            next.transport
-        );
-        *prefs = next;
+    let transport = transport
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if prefs.transport != transport {
+        tracing::info!("market transport: {:?}", transport);
+        prefs.transport = transport;
     }
-}
-
-/// The environment's source override, read once (the process env cannot change here).
-fn env_source() -> Option<&'static str> {
-    static ENV: OnceLock<Option<String>> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let raw = std::env::var(SOURCE_ENV)
-            .ok()
-            .map(|raw| raw.trim().to_string())
-            .filter(|raw| !raw.is_empty())?;
-        if is_legacy_backend_source(&raw) {
-            // `FINTER_MARKET_SOURCE=gateway` used to select the backend. It selects
-            // nothing now, so it is reported (once, by the shared reporter) and ignored.
-            report_legacy_backend_source();
-            return None;
-        }
-        Some(raw)
-    })
-    .as_deref()
 }
 
 /// The environment's transport override, read once.
@@ -370,51 +258,8 @@ fn env_transport() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Resolve the source preference: env, then settings, then the built-in default.
-///
-/// Pure over its two inputs so the precedence matrix is a unit test instead of a
-/// claim. An *unrecognised* env value does not win: [`MarketSource::parse`] folds it
-/// to `auto`, and a typo must not look like a deliberate choice in the UI.
-pub fn resolve_source(env: Option<&str>, settings: Option<&str>) -> Preference<MarketSource> {
-    if let Some(raw) = env.map(str::trim).filter(|raw| !raw.is_empty()) {
-        if let Some(value) = parse_source_choice(raw) {
-            return Preference {
-                value,
-                origin: PrefOrigin::Environment,
-                env_value: Some(raw.to_string()),
-            };
-        }
-        tracing::warn!("{SOURCE_ENV}=`{raw}` is not one of auto|local|feed:<id>; ignoring it");
-    }
-    if let Some(raw) = settings.map(str::trim).filter(|raw| !raw.is_empty())
-        && let Some(value) = parse_source_choice(raw)
-    {
-        return Preference {
-            value,
-            origin: PrefOrigin::Settings,
-            env_value: None,
-        };
-    }
-    Preference {
-        value: MarketSource::Local,
-        origin: PrefOrigin::Default,
-        env_value: None,
-    }
-}
-
-/// Parse a stored/env source, folding `auto` onto the venue it means.
-///
-/// `None` is an unrecognised value: [`MarketSource::parse`] folds a typo to `auto`,
-/// which would otherwise look deliberate.
-fn parse_source_choice(raw: &str) -> Option<MarketSource> {
-    match MarketSource::parse(raw) {
-        MarketSource::Auto if raw.trim().eq_ignore_ascii_case("auto") => Some(MarketSource::Local),
-        MarketSource::Auto => None,
-        other => Some(other),
-    }
-}
-
-/// Resolve the transport preference, with the same precedence.
+/// Resolve the transport preference: env (`FINTER_MARKET_TRANSPORT`), then settings,
+/// then the built-in default (`ws`).
 pub fn resolve_transport(env: Option<&str>, settings: Option<&str>) -> Preference<TransportChoice> {
     if let Some(raw) = env.map(str::trim).filter(|raw| !raw.is_empty()) {
         match TransportChoice::parse(raw) {
@@ -452,22 +297,6 @@ pub fn resolve_transport(env: Option<&str>, settings: Option<&str>) -> Preferenc
     }
 }
 
-/// The source this process will use right now, resolved from the live preference.
-///
-/// A bare `feed` and a `feed:<id>` whose file no longer lists it both fall back to the
-/// venue: removing a feed in the settings page must not leave every pane pointed at a
-/// source that cannot answer.
-pub fn source_preference() -> Preference<MarketSource> {
-    let settings = settings_prefs()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .source
-        .clone();
-    let mut preference = resolve_source(env_source(), settings.as_deref());
-    preference.value = normalise_feed(preference.value);
-    preference
-}
-
 /// The transport this process will use right now.
 pub fn transport_preference() -> Preference<TransportChoice> {
     let settings = settings_prefs()
@@ -476,68 +305,6 @@ pub fn transport_preference() -> Preference<TransportChoice> {
         .transport
         .clone();
     resolve_transport(env_transport(), settings.as_deref())
-}
-
-/// Resolve a bare `feed` and a vanished feed id against the feed file.
-fn normalise_feed(source: MarketSource) -> MarketSource {
-    let MarketSource::Feed(id) = &source else {
-        return source;
-    };
-    let registry = super::feed_sources::registry();
-    let declared: Vec<String> = registry
-        .feeds()
-        .iter()
-        .map(|feed| feed.id.clone())
-        .collect();
-    resolve_feed(id, &declared, registry.default_id())
-}
-
-/// Resolve a feed id against the ids the file actually declares.
-///
-/// Pure over the declared list so the fallback rules are unit tests rather than
-/// claims. An empty id means the file's `default`. A feed that is not declared — the
-/// usual case after the settings page deletes it — falls back to the venue instead of
-/// leaving every pane pointed at a source that cannot answer.
-fn resolve_feed(id: &str, declared: &[String], default: Option<&str>) -> MarketSource {
-    let wanted = if id.trim().is_empty() {
-        default
-    } else {
-        Some(id.trim())
-    };
-    match wanted {
-        Some(id) if declared.iter().any(|candidate| candidate == id) => {
-            MarketSource::Feed(id.to_string())
-        }
-        Some(id) => {
-            tracing::warn!(
-                "market data source names feed `{id}`, which the feed file does not list; \
-                 using the venue"
-            );
-            MarketSource::Local
-        }
-        None => {
-            tracing::warn!(
-                "market data source is `feed` but no feed file declares a `default`; \
-                 using the venue"
-            );
-            MarketSource::Local
-        }
-    }
-}
-
-/// The process-wide source, for callers that only need the value.
-pub fn current_source() -> MarketSource {
-    source_preference().value
-}
-
-/// Where market data for this process comes from right now.
-///
-/// The process-level view of [`MarketSource::resolve`], for callers that have no
-/// pane config: the symbol catalog and the data-source status block. Every route
-/// addresses a venue — the catalogue comes from ccxt `load_markets` — so there is no
-/// relay state to fold in and no "backend is what serves market data" case.
-pub fn route() -> MarketRoute {
-    current_source().resolve()
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,30 +1264,11 @@ mod tests {
         }
     }
 
-    // -- source parsing / routing ------------------------------------------
-
-    #[test]
-    fn parses_the_source_environment_vocabulary() {
-        assert_eq!(MarketSource::parse("local"), MarketSource::Local);
-        assert_eq!(MarketSource::parse("  LOCAL "), MarketSource::Local);
-        assert_eq!(MarketSource::parse("auto"), MarketSource::Auto);
-        // A declared feed, by id or by the file's default.
-        assert_eq!(
-            MarketSource::parse("feed:My-Feed"),
-            MarketSource::Feed("my-feed".to_string())
-        );
-        assert_eq!(
-            MarketSource::parse("feed"),
-            MarketSource::Feed(String::new())
-        );
-        // Anything unknown must not disable market data.
-        assert_eq!(MarketSource::parse("ccxt"), MarketSource::Auto);
-        assert_eq!(MarketSource::parse(""), MarketSource::Auto);
-        // The retired backend value names no source: it folds onto the venue default
-        // rather than selecting a relay that no longer carries market data.
-        assert_eq!(MarketSource::parse("gateway"), MarketSource::Auto);
-        assert_eq!(MarketSource::parse(" gateway "), MarketSource::Auto);
-    }
+    // -- routing -----------------------------------------------------------
+    //
+    // There is no process-wide source any more: the ccxt provider is the default every
+    // pane starts on, and a pane that names a declared feed routes there. See
+    // `crate::data::source_catalog` for the pane-level vocabulary and its fallbacks.
 
     #[test]
     fn a_feed_source_routes_to_that_feed_whatever_the_backend_says() {
@@ -1528,98 +1276,17 @@ mod tests {
         assert_eq!(feed.resolve(), MarketRoute::Feed("my-feed".to_string()));
         // The label survives a round trip through the logs' vocabulary.
         assert_eq!(feed.as_str(), "feed:my-feed");
+        assert_eq!(MarketSource::Local.as_str(), "ccxt");
     }
 
     #[test]
-    fn routing_never_consults_the_backend_url() {
-        // `auto` is the venue whether or not an origin is configured: that is the
-        // whole point of making ccxt the default source, and it is why `resolve` takes
-        // no "is a gateway configured?" argument any more.
-        assert_eq!(MarketSource::Auto.resolve(), MarketRoute::Local);
-        assert_eq!(MarketSource::Local.resolve(), MarketRoute::Local);
-        assert_eq!(
-            MarketSource::Feed("my-feed".to_string()).resolve(),
-            MarketRoute::Feed("my-feed".to_string())
-        );
-    }
-
-    #[test]
-    fn no_source_value_yields_a_backend_route() {
-        // Every value the environment, a settings record or the settings page can
-        // produce, including the retired one and a typo.
-        for raw in [
-            "",
-            "auto",
-            "local",
-            "LOCAL",
-            "gateway",
-            "Gateway",
-            "ccxt",
-            "feed",
-            "feed:desk",
-        ] {
-            match MarketSource::parse(raw).resolve() {
-                MarketRoute::Local | MarketRoute::Feed(_) => {}
-            }
-        }
-        // And the default a fresh install runs on.
+    fn the_default_source_is_the_ccxt_provider() {
+        assert_eq!(MarketSource::default(), MarketSource::Local);
         assert_eq!(MarketSource::default().resolve(), MarketRoute::Local);
     }
 
     #[test]
-    fn the_source_precedence_is_env_then_settings_then_default() {
-        use PrefOrigin::{Default, Environment, Settings};
-
-        // (env, settings, expected value, expected origin)
-        let matrix = [
-            // The retired backend value selects nothing, wherever it is written: the
-            // next configured value, or the venue default, wins instead.
-            (
-                Some("gateway"),
-                Some("local"),
-                MarketSource::Local,
-                Settings,
-            ),
-            (
-                Some("local"),
-                Some("gateway"),
-                MarketSource::Local,
-                Environment,
-            ),
-            (None, Some("gateway"), MarketSource::Local, Default),
-            (None, Some("local"), MarketSource::Local, Settings),
-            (
-                None,
-                Some("feed:my-feed"),
-                MarketSource::Feed("my-feed".to_string()),
-                Settings,
-            ),
-            (None, None, MarketSource::Local, Default),
-            (Some("   "), Some(""), MarketSource::Local, Default),
-            // A typo must neither win nor look like a deliberate choice in the UI.
-            (Some("ccxt"), Some("gateway"), MarketSource::Local, Default),
-            (Some("ccxt"), None, MarketSource::Local, Default),
-            // `auto` is an explicit environment choice even though it means the venue.
-            (Some("auto"), None, MarketSource::Local, Environment),
-        ];
-        for (env, settings, value, origin) in matrix {
-            let preference = resolve_source(env, settings);
-            assert_eq!(preference.value, value, "env={env:?} settings={settings:?}");
-            assert_eq!(
-                preference.origin, origin,
-                "env={env:?} settings={settings:?}"
-            );
-            // The UI reads this to explain the override, so it must name the value
-            // that actually won — and only when the environment won.
-            match origin {
-                Environment => assert_eq!(preference.env_value.as_deref(), env),
-                _ => assert_eq!(preference.env_value, None),
-            }
-        }
-    }
-
-    #[test]
-    fn the_transport_precedence_matches_the_source_one() {
+    fn the_transport_precedence_is_env_then_settings_then_default() {
         use PrefOrigin::{Default, Environment, Settings};
         use TransportChoice::{Rest, Ws};
 
@@ -1645,67 +1312,31 @@ mod tests {
     }
 
     #[test]
-    fn applying_settings_changes_the_route_without_a_restart() {
-        // The preference is process-wide by design (the catalog and every pane read it),
-        // so this test restores it and skips when the environment is already forcing a
-        // source — the env wins over settings, which is the point of the matrix above.
-        // The guard is the shared one: the settings tests write this same preference.
+    fn applying_settings_changes_the_transport_without_a_restart() {
+        // The preference is process-wide by design (every bridge reads it), so this test
+        // restores it and skips when the environment is already forcing a transport.
         let _guard = crate::data::test_support::market_globals();
-        if std::env::var(SOURCE_ENV).is_ok()
-            || std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok()
-        {
+        if std::env::var(crate::data::pro_stream::TRANSPORT_ENV).is_ok() {
             return;
         }
 
         // Nothing stored: the built-in default, which is what a fresh install has.
-        apply_settings(None, None);
-        assert_eq!(source_preference().value, MarketSource::Local);
-        assert_eq!(source_preference().origin, PrefOrigin::Default);
-        assert_eq!(route(), MarketRoute::Local);
+        apply_settings(None);
         assert_eq!(transport_preference().value, TransportChoice::Ws);
+        assert_eq!(transport_preference().origin, PrefOrigin::Default);
 
         // A commit takes effect on the very next decision — no restart, no cache to
-        // clear. A record that still says `gateway` (written before the backend stopped
-        // serving market data) normalises to the venue instead of pointing every pane at
-        // a source that does not exist.
-        apply_settings(Some("gateway"), Some("rest"));
-        assert_eq!(source_preference().value, MarketSource::Local);
-        assert_eq!(source_preference().origin, PrefOrigin::Settings);
-        assert_eq!(route(), MarketRoute::Local);
+        // clear.
+        apply_settings(Some("rest"));
         assert_eq!(transport_preference().value, TransportChoice::Rest);
         assert_eq!(transport_preference().origin, PrefOrigin::Settings);
 
-        // Back to the venue, which is where the test leaves the process.
-        apply_settings(Some("local"), None);
-        assert_eq!(route(), MarketRoute::Local);
+        // An unknown stored value keeps the socket rather than the typo.
+        apply_settings(Some("carrier-pigeon"));
         assert_eq!(transport_preference().value, TransportChoice::Ws);
-        apply_settings(None, None);
-    }
+        assert_eq!(transport_preference().origin, PrefOrigin::Default);
 
-    #[test]
-    fn a_feed_source_falls_back_to_the_venue_when_it_is_not_declared() {
-        let declared = vec!["my-feed".to_string(), "other".to_string()];
-        // Declared: kept, including through a bare `feed` that resolves the default.
-        assert_eq!(
-            resolve_feed("my-feed", &declared, Some("other")),
-            MarketSource::Feed("my-feed".to_string())
-        );
-        assert_eq!(
-            resolve_feed("", &declared, Some("other")),
-            MarketSource::Feed("other".to_string())
-        );
-        // Deleted by the settings page: the venue answers instead of an empty pane.
-        assert_eq!(
-            resolve_feed("gone", &declared, Some("other")),
-            MarketSource::Local
-        );
-        assert_eq!(resolve_feed("", &declared, None), MarketSource::Local);
-        assert_eq!(resolve_feed("my-feed", &[], None), MarketSource::Local);
-    }
-
-    #[test]
-    fn default_source_is_auto() {
-        assert_eq!(MarketSource::default(), MarketSource::Auto);
+        apply_settings(None);
     }
 
     // -- symbol resolution -------------------------------------------------

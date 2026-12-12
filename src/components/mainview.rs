@@ -795,7 +795,7 @@ impl MainView {
                     apply_theme(&theme_name, dark_mode, cx);
                     // Same rule as the cloud path: the guest file is the record the
                     // panes are about to be built from.
-                    crate::components::pages::settings::apply_market_preference_from_record(
+                    crate::components::pages::settings::apply_market_transport_from_record(
                         &settings,
                     );
                     self.user_settings = Some(settings);
@@ -1078,7 +1078,7 @@ impl MainView {
                     // Before any pane exists: the saved layout below builds bridges that
                     // read this preference once, at start. Without it a stored feed or
                     // gateway choice would only take effect after opening Settings.
-                    crate::components::pages::settings::apply_market_preference_from_record(
+                    crate::components::pages::settings::apply_market_transport_from_record(
                         &settings,
                     );
                     self.user_settings = Some(settings);
@@ -3379,28 +3379,23 @@ impl MainView {
             .as_ref()
             .and_then(|settings| settings.server_url.as_deref())
             .and_then(crate::data::client::normalize_api_origin);
-        // The market source is machine state like the API origin: an account switch
-        // must not silently drop a configured feed before the new record arrives.
-        let market_source = self
-            .user_settings
-            .as_ref()
-            .and_then(|settings| settings.market_source.clone());
+        // The transport is machine state like the API origin: an account switch must not
+        // silently reset it before the new record arrives. The market *source* is not:
+        // it is per pane, in the layout, so nothing here carries it.
         let market_transport = self
             .user_settings
             .as_ref()
             .and_then(|settings| settings.market_transport.clone());
-        self.user_settings = match (local_server_url, market_source) {
-            (Some(server_url), market_source) => Some(SettingsData {
+        self.user_settings = match (local_server_url, market_transport) {
+            (Some(server_url), market_transport) => Some(SettingsData {
                 server_url: Some(server_url),
-                market_source,
                 market_transport,
                 ..Default::default()
             }),
-            // No origin but a stored market source: keep that, or the switch would
-            // silently reset it to the built-in default.
-            (None, Some(market_source)) => Some(SettingsData {
-                market_source: Some(market_source),
-                market_transport,
+            // No origin but a stored transport: keep that, or the switch would silently
+            // reset it to the built-in default.
+            (None, Some(market_transport)) => Some(SettingsData {
+                market_transport: Some(market_transport),
                 ..Default::default()
             }),
             (None, None) => None,
@@ -4187,7 +4182,7 @@ impl MainView {
                 // loaded at startup. Apply the market preference from whatever record
                 // this view now holds — before the panes below ask for market data.
                 if let Some(settings) = view.user_settings.clone() {
-                    crate::components::pages::settings::apply_market_preference_from_record(
+                    crate::components::pages::settings::apply_market_transport_from_record(
                         &settings,
                     );
                 }
@@ -4671,7 +4666,6 @@ impl MainView {
                 }
             }
         }
-
     }
 
     /// Apply a channel selected from the Settings UI and immediately install

@@ -16,7 +16,7 @@ use gpui_component::button::Button;
 use gpui_component::dock::{Panel, PanelEvent, PanelInfo, PanelState};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::theme::ActiveTheme;
-use gpui_component::{h_flex, v_flex, Sizable};
+use gpui_component::{Sizable, h_flex, v_flex};
 use tokio_util::sync::CancellationToken;
 
 use crate::data::client::tokio_runtime;
@@ -106,12 +106,26 @@ pub struct WatchlistPanel {
 
 impl WatchlistPanel {
     pub fn new(title: impl Into<String>, cx: &mut App) -> Self {
-        Self::new_with_market(title, None, cx)
+        Self::new_with_market(
+            title,
+            None,
+            crate::data::local_market::MarketSource::Local,
+            cx,
+        )
     }
 
     /// A configured pane seeds its own tracked market before the syncer starts.
     /// This does not rewrite the user's global favorites file.
-    pub fn new_with_market(title: impl Into<String>, market: Option<(&str, &str)>, cx: &mut App) -> Self {
+    ///
+    /// `source` is the pane's own choice ([`crate::data::source_catalog`]): the watchlist
+    /// starts one bridge per tracked symbol, so it is the one panel that has to carry the
+    /// source to every one of them — the provider, or a declared feed.
+    pub fn new_with_market(
+        title: impl Into<String>,
+        market: Option<(&str, &str)>,
+        source: crate::data::local_market::MarketSource,
+        cx: &mut App,
+    ) -> Self {
         let default_entries = Arc::new(Mutex::new(Self::initial_catalog()));
         let favorites = if let Some((exchange, symbol)) = market {
             [Self::favorite_key(exchange, symbol)].into_iter().collect()
@@ -119,7 +133,9 @@ impl WatchlistPanel {
             Self::load_favorites()
         } else {
             ["binance:BTC/USDT", "binance:ETH/USDT", "binance:SOL/USDT"]
-                .into_iter().map(str::to_string).collect()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
         };
 
         let tracked = Arc::new(Mutex::new(favorites.clone()));
@@ -129,7 +145,7 @@ impl WatchlistPanel {
         let token_clone = cancel_token.clone();
 
         tokio_runtime().spawn(async move {
-            run_watchlist_syncer(entries_clone, tracked_clone, token_clone).await;
+            run_watchlist_syncer(entries_clone, tracked_clone, token_clone, source).await;
         });
 
         Self {
@@ -171,16 +187,31 @@ impl WatchlistPanel {
     }
 
     fn load_favorites() -> HashSet<String> {
-        let Some(path) = Self::favorites_path() else { return HashSet::new() };
-        let Ok(data) = std::fs::read_to_string(path) else { return HashSet::new() };
-        let Ok(values) = serde_json::from_str::<Vec<String>>(&data) else { return HashSet::new() };
-        values.into_iter().map(|value| {
-            if value.contains(':') { value } else { Self::favorite_key("binance", &value) }
-        }).collect()
+        let Some(path) = Self::favorites_path() else {
+            return HashSet::new();
+        };
+        let Ok(data) = std::fs::read_to_string(path) else {
+            return HashSet::new();
+        };
+        let Ok(values) = serde_json::from_str::<Vec<String>>(&data) else {
+            return HashSet::new();
+        };
+        values
+            .into_iter()
+            .map(|value| {
+                if value.contains(':') {
+                    value
+                } else {
+                    Self::favorite_key("binance", &value)
+                }
+            })
+            .collect()
     }
 
     fn save_favorites(&self) {
-        let Some(path) = Self::favorites_path() else { return };
+        let Some(path) = Self::favorites_path() else {
+            return;
+        };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -235,7 +266,8 @@ impl WatchlistPanel {
                 this.search_query = input.read(cx).value().to_string();
                 cx.notify();
             }
-        }).detach();
+        })
+        .detach();
         self.search_input = Some(input);
         // Coalesce live prices and catalog arrivals instead of rebuilding the
         // entire watchlist on every display frame. Weak entity access stops the
@@ -249,7 +281,8 @@ impl WatchlistPanel {
                     break;
                 }
             }
-        }).detach();
+        })
+        .detach();
     }
 
     pub fn toggle_sort(&mut self, col: SortColumn) {
@@ -266,7 +299,11 @@ impl WatchlistPanel {
         registry.prefetch_all_symbols();
         let mut entries = Vec::new();
         for exchange in registry.exchanges() {
-            for info in registry.symbol_infos(&exchange).into_iter().filter(|info| info.active) {
+            for info in registry
+                .symbol_infos(&exchange)
+                .into_iter()
+                .filter(|info| info.active)
+            {
                 let base = if info.base.is_empty() {
                     info.base_asset.clone().unwrap_or_default()
                 } else {
@@ -291,7 +328,11 @@ impl WatchlistPanel {
                     change_24h: None,
                     volume_24h_usd: None,
                     feed: None,
-                    sparkline: if initial_price > 0.0 { vec![initial_price] } else { Vec::new() },
+                    sparkline: if initial_price > 0.0 {
+                        vec![initial_price]
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
@@ -309,7 +350,11 @@ impl WatchlistPanel {
         let mut refreshed = Vec::new();
 
         for exchange in registry.exchanges() {
-            for info in registry.symbol_infos(&exchange).into_iter().filter(|info| info.active) {
+            for info in registry
+                .symbol_infos(&exchange)
+                .into_iter()
+                .filter(|info| info.active)
+            {
                 let key = (exchange.clone(), info.symbol.clone());
                 if let Some(mut entry) = existing.remove(&key) {
                     if entry.initial_price <= 0.0 {
@@ -343,7 +388,11 @@ impl WatchlistPanel {
                     name: base.clone(),
                     exchange: exchange.clone(),
                     category: Self::category_for(&base),
-                    quote: if info.quote.is_empty() { info.quote_asset.unwrap_or_default() } else { info.quote },
+                    quote: if info.quote.is_empty() {
+                        info.quote_asset.unwrap_or_default()
+                    } else {
+                        info.quote
+                    },
                     initial_price,
                     open_24h: None,
                     high_24h: None,
@@ -351,7 +400,11 @@ impl WatchlistPanel {
                     change_24h: None,
                     volume_24h_usd: None,
                     feed: None,
-                    sparkline: if initial_price > 0.0 { vec![initial_price] } else { Vec::new() },
+                    sparkline: if initial_price > 0.0 {
+                        vec![initial_price]
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
@@ -442,7 +495,8 @@ impl Render for WatchlistPanel {
         search_matches.sort_by(|a, b| {
             let a_fav = self.is_favorite(&a.exchange, &a.symbol);
             let b_fav = self.is_favorite(&b.exchange, &b.symbol);
-            b_fav.cmp(&a_fav)
+            b_fav
+                .cmp(&a_fav)
                 .then_with(|| a.symbol.cmp(&b.symbol))
                 .then_with(|| a.exchange.cmp(&b.exchange))
         });
@@ -452,9 +506,20 @@ impl Render for WatchlistPanel {
         filtered.sort_by(|a, b| {
             let ordering = match self.sort_column {
                 SortColumn::Asset => a.symbol.cmp(&b.symbol),
-                SortColumn::Price => a.effective_price().partial_cmp(&b.effective_price()).unwrap_or(std::cmp::Ordering::Equal),
-                SortColumn::Change24h => a.effective_change_24h().unwrap_or(f64::NEG_INFINITY).partial_cmp(&b.effective_change_24h().unwrap_or(f64::NEG_INFINITY)).unwrap_or(std::cmp::Ordering::Equal),
-                SortColumn::Volume24h => a.volume_24h_usd.unwrap_or(f64::NEG_INFINITY).partial_cmp(&b.volume_24h_usd.unwrap_or(f64::NEG_INFINITY)).unwrap_or(std::cmp::Ordering::Equal),
+                SortColumn::Price => a
+                    .effective_price()
+                    .partial_cmp(&b.effective_price())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortColumn::Change24h => a
+                    .effective_change_24h()
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .partial_cmp(&b.effective_change_24h().unwrap_or(f64::NEG_INFINITY))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SortColumn::Volume24h => a
+                    .volume_24h_usd
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .partial_cmp(&b.volume_24h_usd.unwrap_or(f64::NEG_INFINITY))
+                    .unwrap_or(std::cmp::Ordering::Equal),
             };
             if self.sort_ascending {
                 ordering
@@ -631,17 +696,40 @@ impl WatchlistPanel {
             .border_b_1()
             .border_color(colors.border.opacity(0.5))
             .hover(|style| style.bg(colors.table_hover))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                this.toggle_favorite(&exchange, &symbol);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_favorite(&exchange, &symbol);
+                    cx.notify();
+                }),
+            )
             .child(
                 v_flex()
                     .min_w_0()
-                    .child(div().text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(colors.foreground).child(item.symbol.clone()))
-                    .child(div().text_size(px(9.0)).text_color(colors.muted_foreground).child(item.exchange.to_uppercase())),
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(colors.foreground)
+                            .child(item.symbol.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(colors.muted_foreground)
+                            .child(item.exchange.to_uppercase()),
+                    ),
             )
-            .child(div().text_size(px(13.0)).text_color(if is_fav { colors.warning } else { colors.muted_foreground }).child(if is_fav { "★" } else { "☆" }))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(if is_fav {
+                        colors.warning
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .child(if is_fav { "★" } else { "☆" }),
+            )
     }
 
     fn render_item_row(
@@ -749,17 +837,31 @@ impl WatchlistPanel {
                             .px_1p5()
                             .py(px(0.5))
                             .bg(match change_opt {
-                                Some(_) => if is_positive { colors.bullish.opacity(0.15) } else { colors.bearish.opacity(0.15) },
+                                Some(_) => {
+                                    if is_positive {
+                                        colors.bullish.opacity(0.15)
+                                    } else {
+                                        colors.bearish.opacity(0.15)
+                                    }
+                                }
                                 None => colors.muted.opacity(0.2),
                             })
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(match change_opt {
-                                Some(_) => if is_positive { colors.bullish } else { colors.bearish },
+                                Some(_) => {
+                                    if is_positive {
+                                        colors.bullish
+                                    } else {
+                                        colors.bearish
+                                    }
+                                }
                                 None => colors.muted_foreground,
                             })
                             .child(match change_opt {
-                                Some(change) => format!("{}{:.2}%", if is_positive { "+" } else { "" }, change),
+                                Some(change) => {
+                                    format!("{}{:.2}%", if is_positive { "+" } else { "" }, change)
+                                }
                                 None => "—".to_string(),
                             }),
                     ),
@@ -786,12 +888,22 @@ impl WatchlistPanel {
 // GPUI dock integration
 // ---------------------------------------------------------------------------
 
-async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked: Arc<Mutex<HashSet<String>>>, cancel: CancellationToken) {
-    type Stream = (Arc<crate::data::bridge::Bridge>, tokio::sync::broadcast::Receiver<Arc<crate::data::tick::UnifiedTick>>);
+async fn run_watchlist_syncer(
+    entries: Arc<Mutex<Vec<WatchlistEntry>>>,
+    tracked: Arc<Mutex<HashSet<String>>>,
+    cancel: CancellationToken,
+    source: crate::data::local_market::MarketSource,
+) {
+    type Stream = (
+        Arc<crate::data::bridge::Bridge>,
+        tokio::sync::broadcast::Receiver<Arc<crate::data::tick::UnifiedTick>>,
+    );
     let mut streams: HashMap<String, Stream> = HashMap::new();
 
     loop {
-        if cancel.is_cancelled() { return; }
+        if cancel.is_cancelled() {
+            return;
+        }
 
         let target_pairs: Vec<(String, String, String)> = {
             let tracked_set = tracked.lock().unwrap();
@@ -813,8 +925,13 @@ async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked:
         streams.retain(|key, _| target_keys.contains(key.as_str()));
 
         for (key, exchange, symbol) in target_pairs {
-            if streams.contains_key(&key) { continue; }
+            if streams.contains_key(&key) {
+                continue;
+            }
             let mut config = crate::data::bridge::BridgeConfig::default_dev(&exchange, &symbol);
+            // Every track reads the owning pane's source, so a watchlist on a feed prices
+            // all of its symbols from that feed.
+            config.source = source.clone();
             config.set_inferred_market_type();
             config.trades = false;
             config.orderbook = false;
@@ -843,8 +960,12 @@ async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked:
                             if tick.price > 0.0 {
                                 row.initial_price = tick.price;
                                 row.sparkline.push(tick.price);
-                                if row.sparkline.len() > 60 { row.sparkline.remove(0); }
-                                if let Ok(mut store) = crate::data::trade_store::TradeStore::global().lock() {
+                                if row.sparkline.len() > 60 {
+                                    row.sparkline.remove(0);
+                                }
+                                if let Ok(mut store) =
+                                    crate::data::trade_store::TradeStore::global().lock()
+                                {
                                     store.set_mark_price(&row.symbol, tick.price);
                                 }
                             }
@@ -854,9 +975,15 @@ async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked:
                             if let Some(volume) = tick.quote_volume_24h {
                                 row.volume_24h_usd = Some(volume);
                             }
-                            if tick.open_24h.is_some() { row.open_24h = tick.open_24h; }
-                            if tick.high_24h.is_some() { row.high_24h = tick.high_24h; }
-                            if tick.low_24h.is_some() { row.low_24h = tick.low_24h; }
+                            if tick.open_24h.is_some() {
+                                row.open_24h = tick.open_24h;
+                            }
+                            if tick.high_24h.is_some() {
+                                row.high_24h = tick.high_24h;
+                            }
+                            if tick.low_24h.is_some() {
+                                row.low_24h = tick.low_24h;
+                            }
                         }
                     }
                 }
@@ -871,7 +998,9 @@ async fn run_watchlist_syncer(entries: Arc<Mutex<Vec<WatchlistEntry>>>, tracked:
 }
 
 impl Drop for WatchlistPanel {
-    fn drop(&mut self) { self._cancel_token.cancel(); }
+    fn drop(&mut self) {
+        self._cancel_token.cancel();
+    }
 }
 
 impl Panel for WatchlistPanel {
